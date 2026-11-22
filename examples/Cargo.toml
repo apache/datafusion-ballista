@@ -42,6 +42,8 @@ required-features = ["ballista/standalone"]
 name = "standalone_dataframe_cache"
 path = "examples/standalone-dataframe-cache.rs"
 required-features = ["ballista/standalone"]
+# `cargo test` runs the example's test, so CI notices if it breaks.
+test = true
 
 [[example]]
 name = "mtls-cluster"
