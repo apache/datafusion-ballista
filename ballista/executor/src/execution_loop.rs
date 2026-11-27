@@ -27,11 +27,12 @@ use crate::executor_process::remove_job_data;
 use crate::{TaskCompletionExtras, TaskExecutionTimes, as_task_status};
 use ballista_core::JobId;
 use ballista_core::error::BallistaError;
-use ballista_core::extension::SessionConfigHelperExt;
+use ballista_core::execution_plans::runtime_filter::RuntimeFilterSource;
+use ballista_core::extension::{SessionConfigExt, SessionConfigHelperExt};
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::{
-    PollWorkParams, PollWorkResult, TaskDefinition, TaskStatus,
-    scheduler_grpc_client::SchedulerGrpcClient,
+    FetchRuntimeFilterParams, PollWorkParams, PollWorkResult, RuntimeFilterPayload,
+    TaskDefinition, TaskStatus, scheduler_grpc_client::SchedulerGrpcClient,
 };
 use ballista_core::serde::scheduler::{ExecutorSpecification, TaskKey};
 use ballista_core::utils::redact_key_value_pairs;
@@ -44,7 +45,7 @@ use log::{debug, error, info, trace, warn};
 use std::any::Any;
 use std::convert::TryInto;
 use std::error::Error;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -123,7 +124,8 @@ pub async fn poll_loop<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan,
     health: crate::health::ExecutorHealth,
 ) -> Result<(), BallistaError>
 where
-    C: tonic::client::GrpcService<tonic::body::Body>,
+    C: tonic::client::GrpcService<tonic::body::Body> + Clone + Send + Sync + 'static,
+    C::Future: Send,
     C::Error: Into<StdError>,
     C::ResponseBody: Body<Data = Bytes> + Send + 'static,
     <C::ResponseBody as Body>::Error: Into<StdError> + Send,
@@ -227,7 +229,8 @@ where
                 }
 
                 for task in tasks {
-                    let task_status_sender = task_status_sender.clone();
+                    let sender = task_status_sender.clone();
+                    let finished = task_finished.clone();
 
                     // Hold the task's vcores until it finishes.
                     let permit = free_vcores
@@ -246,11 +249,20 @@ where
                     match run_received_task(
                         executor.clone(),
                         permit,
-                        task_status_sender.clone(),
-                        task_finished.clone(),
+                        move |status| {
+                            let _ = sender.send(status);
+                            finished.notify_one();
+                        },
                         task.clone(),
                         &codec,
                         &dedicated_executor,
+                        |job: JobId| {
+                            let scheduler = scheduler.clone();
+                            RuntimeFilterSource::new(move |id| {
+                                fetch_runtime_filter(scheduler.clone(), job.clone(), id)
+                                    .boxed()
+                            })
+                        },
                     )
                     .await
                     {
@@ -363,14 +375,40 @@ pub(crate) fn any_to_string(any: &Box<dyn Any + Send>) -> String {
     }
 }
 
+pub(crate) async fn fetch_runtime_filter<C>(
+    mut scheduler: SchedulerGrpcClient<C>,
+    job_id: JobId,
+    filter_id: u64,
+) -> Option<RuntimeFilterPayload>
+where
+    C: tonic::client::GrpcService<tonic::body::Body>,
+    C::Error: Into<StdError>,
+    C::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <C::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    match scheduler
+        .fetch_runtime_filter(FetchRuntimeFilterParams {
+            job_id: job_id.clone().into(),
+            filter_id,
+        })
+        .await
+    {
+        Ok(response) => response.into_inner().payload,
+        Err(error) => {
+            debug!("Runtime filter {job_id}/{filter_id} unavailable: {error}");
+            None
+        }
+    }
+}
+
 async fn run_received_task<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan>(
     executor: Arc<Executor>,
     permit: OwnedSemaphorePermit,
-    task_status_sender: Sender<TaskStatus>,
-    task_finished: Arc<Notify>,
+    report_status: impl FnOnce(TaskStatus) + Send + 'static,
     task: TaskDefinition,
     codec: &BallistaCodec<T, U>,
     dedicated_executor: &DedicatedExecutor,
+    delivery_source: impl FnOnce(JobId) -> RuntimeFilterSource,
 ) -> Result<(), BallistaError> {
     let task_id = task.task_id;
     let task_attempt_num = task.task_attempt_num;
@@ -393,7 +431,11 @@ async fn run_received_task<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
         redact_key_value_pairs(&task.props)
     );
     let session_config = executor.produce_config();
-    let session_config = session_config.update_from_key_value_pair(&task.props);
+    let mut session_config = session_config.update_from_key_value_pair(&task.props);
+    if session_config.ballista_config().runtime_filter_enabled() {
+        session_config =
+            session_config.with_extension(Arc::new(delivery_source(job_id.clone())));
+    }
 
     let task_scalar_functions = ballista_core::extension::scalar_functions_with_config(
         executor.function_registry.scalar_functions.clone(),
@@ -506,7 +548,7 @@ async fn run_received_task<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
             end_exec_time,
         };
 
-        let _ = task_status_sender.send(as_task_status(
+        report_status(as_task_status(
             execution_result,
             executor.metadata.id.clone(),
             stage_attempt_num as usize,
@@ -520,7 +562,6 @@ async fn run_received_task<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
                 runtime_filters,
             },
         ));
-        task_finished.notify_one();
 
         // Release the permit after the work is done
         drop(permit);
@@ -570,10 +611,11 @@ mod tests {
         CancelJobParams, CancelJobResult, CleanJobDataParams, CleanJobDataResult,
         CreateUpdateSessionParams, CreateUpdateSessionResult, ExecuteQueryParams,
         ExecuteQueryResult, ExecutorRegistration, ExecutorStoppedParams,
-        ExecutorStoppedResult, GetJobMetricsParams, GetJobMetricsResult,
-        GetJobStatusParams, GetJobStatusResult, HeartBeatParams, HeartBeatResult,
-        PollWorkParams, PollWorkResult, RegisterExecutorParams, RegisterExecutorResult,
-        RemoveSessionParams, RemoveSessionResult, ShuffleWritePartition, TaskDefinition,
+        ExecutorStoppedResult, FetchRuntimeFilterParams, FetchRuntimeFilterResult,
+        GetJobMetricsParams, GetJobMetricsResult, GetJobStatusParams, GetJobStatusResult,
+        HeartBeatParams, HeartBeatResult, PollWorkParams, PollWorkResult,
+        RegisterExecutorParams, RegisterExecutorResult, RemoveSessionParams,
+        RemoveSessionResult, ShuffleWritePartition, TaskDefinition,
         UpdateTaskStatusParams, UpdateTaskStatusResult,
     };
     use ballista_core::serde::scheduler::ExecutorSpecification;
@@ -731,6 +773,13 @@ mod tests {
             &self,
             _: Request<GetJobStatusParams>,
         ) -> GrpcResult<GetJobStatusResult> {
+            not_called()
+        }
+
+        async fn fetch_runtime_filter(
+            &self,
+            _: Request<FetchRuntimeFilterParams>,
+        ) -> GrpcResult<FetchRuntimeFilterResult> {
             not_called()
         }
 

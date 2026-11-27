@@ -22,10 +22,11 @@
 
 use super::runtime_filter_planner::ProbeBinding;
 use crate::physical_optimizer::filter_pushdown::FilterPushdown;
-use crate::state::execution_stage::ExecutionStage;
+use crate::state::execution_stage::{ExecutionStage, TaskInfo};
 use ballista_core::execution_plans::runtime_filter::RuntimeFilter;
 use ballista_core::execution_plans::runtime_filter::{
-    RuntimeFilterBloomExpr, exact_in_predicate,
+    PendingFilterKind, PendingRuntimeFilterExpr, RuntimeFilterBloomExpr,
+    exact_in_predicate,
 };
 use ballista_core::execution_plans::{RuntimeFilterApplyExec, RuntimeFilterBuildExec};
 use ballista_core::serde::protobuf::{RuntimeFilterPayload, task_status};
@@ -43,12 +44,35 @@ use datafusion::prelude::SessionConfig;
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use tokio::sync::watch;
 
-#[derive(Debug, Clone, Default)]
+type FilterSubscription = watch::Receiver<Option<RuntimeFilterPayload>>;
+
+#[derive(Debug, Default)]
 pub(super) struct RuntimeFilterRegistry {
     producers: HashMap<u64, usize>,
+    pending: HashMap<u64, watch::Sender<Option<RuntimeFilterPayload>>>,
+    // Late task waves reuse the final decision for this producer attempt.
+    published: HashMap<u64, (usize, FilterSubscription)>,
     // Consumed once before dispatch; retries keep the specialized plan.
     probes: HashMap<usize, Vec<ProbeBinding>>,
+}
+
+// A graph snapshot must not publish to tasks running on the original graph.
+// Completed subscriptions are immutable and can safely share their payload.
+impl Clone for RuntimeFilterRegistry {
+    fn clone(&self) -> Self {
+        Self {
+            producers: self.producers.clone(),
+            probes: self.probes.clone(),
+            pending: self
+                .pending
+                .keys()
+                .map(|&id| (id, watch::channel(None).0))
+                .collect(),
+            published: self.published.clone(),
+        }
+    }
 }
 
 impl RuntimeFilterRegistry {
@@ -73,8 +97,7 @@ impl RuntimeFilterRegistry {
         }
     }
 
-    /// Freeze available complete filters before this stage's first dispatch.
-    /// Bypass missing, unfinished, and nearly saturated filters.
+    /// Bind ready filters and subscribe to unfinished producers before dispatch.
     pub fn prepare(
         &mut self,
         stage_id: usize,
@@ -124,32 +147,48 @@ impl RuntimeFilterRegistry {
                     else {
                         continue;
                     };
-                    let Some(payload) = completed_filter(
-                        binding.filter_id,
-                        self.producers
-                            .get(&binding.filter_id)
-                            .and_then(|id| stages.get(id)),
-                    )?
-                    else {
+                    let id = binding.filter_id;
+                    let producer =
+                        self.producers.get(&id).and_then(|stage| stages.get(stage));
+                    let payload = if let Some((attempt, tasks)) =
+                        producer.and_then(completed_attempt)
+                    {
+                        let result = self.finalized(id, attempt, tasks)?;
+                        let Some(payload) = result.borrow().clone() else {
+                            continue;
+                        };
+                        Some(payload)
+                    } else if matches!(producer, Some(ExecutionStage::Failed(_))) {
                         continue;
+                    } else {
+                        self.pending
+                            .entry(id)
+                            .or_insert_with(|| watch::channel(None).0);
+                        None
                     };
                     let key: Arc<dyn PhysicalExpr> =
                         Arc::new(Column::new(field.name(), binding.column));
-                    if binding.reader_only && !has_exact_in(&payload) {
+                    if binding.reader_only
+                        && payload.as_ref().is_some_and(|p| !has_exact_in(p))
+                    {
                         continue;
                     }
-                    if push_into_parquet(&mut scan, &key, &payload, config, codec)? {
+                    if push_into_parquet(
+                        &mut scan,
+                        &key,
+                        id,
+                        payload.as_ref(),
+                        config,
+                        codec,
+                    )? {
                         scan = order_reader_predicates(scan, true, &mut probe_scans)?;
                     } else if !binding.reader_only {
-                        fallback.push((key, payload));
+                        fallback.push((id, key, payload));
                     }
                 }
-                for (key, payload) in fallback {
+                for (id, key, payload) in fallback {
                     scan = Arc::new(RuntimeFilterApplyExec::try_new(
-                        scan,
-                        payload.filter_id,
-                        key,
-                        Some(payload),
+                        scan, id, key, payload,
                     )?);
                 }
                 Ok(if Arc::ptr_eq(&scan, &node) {
@@ -160,6 +199,81 @@ impl RuntimeFilterRegistry {
             })?
             .data;
         Ok(plan)
+    }
+
+    fn finalized(
+        &mut self,
+        id: u64,
+        attempt: usize,
+        tasks: &[TaskInfo],
+    ) -> Result<FilterSubscription> {
+        if let Some((published_attempt, result)) = self.published.get(&id)
+            && *published_attempt == attempt
+        {
+            return Ok(result.clone());
+        }
+        // A closed watch with no value signals a final bypass to every subscriber.
+        let result = watch::channel(completed_filter(id, tasks)?).1;
+        self.published.insert(id, (attempt, result.clone()));
+        Ok(result)
+    }
+
+    pub(super) fn subscribe(
+        &mut self,
+        id: u64,
+        stages: &HashMap<usize, ExecutionStage>,
+    ) -> Result<Option<FilterSubscription>> {
+        if let Some(sender) = self.pending.get(&id) {
+            return Ok(Some(sender.subscribe()));
+        }
+        let Some(stage) = self.producers.get(&id).and_then(|id| stages.get(id)) else {
+            return Ok(None);
+        };
+        if let Some((attempt, tasks)) = completed_attempt(stage) {
+            return self.finalized(id, attempt, tasks).map(Some);
+        }
+        if matches!(stage, ExecutionStage::Failed(_)) {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.pending
+                .entry(id)
+                .or_insert_with(|| watch::channel(None).0)
+                .subscribe(),
+        ))
+    }
+
+    pub(super) fn publish(&mut self, stage_id: usize, stage: &ExecutionStage) {
+        let Some((attempt, tasks)) = completed_attempt(stage) else {
+            return;
+        };
+        self.pending.retain(|&id, sender| {
+            if self.producers.get(&id) != Some(&stage_id) {
+                return true;
+            }
+            if sender.receiver_count() == 0 {
+                return false;
+            }
+            let payload = completed_filter(id, tasks).unwrap_or_else(|error| {
+                log::warn!("Could not publish runtime filter {id}: {error}");
+                None
+            });
+            sender.send_replace(payload);
+            self.published.insert(id, (attempt, sender.subscribe()));
+            false
+        });
+    }
+}
+
+fn completed_attempt(stage: &ExecutionStage) -> Option<(usize, &[TaskInfo])> {
+    match stage {
+        ExecutionStage::Successful(stage) => {
+            Some((stage.stage_attempt_num, &stage.task_infos))
+        }
+        ExecutionStage::Running(stage) if stage.is_successful() => {
+            Some((stage.stage_attempt_num, &stage.task_infos))
+        }
+        _ => None,
     }
 }
 
@@ -183,7 +297,8 @@ fn leads_to_probe_scan(
 fn push_into_parquet(
     child: &mut Arc<dyn ExecutionPlan>,
     key: &Arc<dyn PhysicalExpr>,
-    payload: &RuntimeFilterPayload,
+    id: u64,
+    payload: Option<&RuntimeFilterPayload>,
     config: &SessionConfig,
     codec: &dyn PhysicalExtensionCodec,
 ) -> Result<bool> {
@@ -196,10 +311,9 @@ fn push_into_parquet(
     let Some(parquet) = files.file_source.downcast_ref::<ParquetSource>() else {
         return Ok(false);
     };
-    if !has_exact_in(payload)
-        && !parquet.table_parquet_options().global.pushdown_filters
-        && !config.options().execution.parquet.pushdown_filters
-    {
+    let filter_rows = parquet.table_parquet_options().global.pushdown_filters
+        || config.options().execution.parquet.pushdown_filters;
+    if !filter_rows && payload.is_some_and(|p| !has_exact_in(p)) {
         return Ok(false);
     }
     let reader_schema = files
@@ -231,9 +345,28 @@ fn push_into_parquet(
         return Ok(false);
     }
     // FileScanConfig remaps keys for projected scans and reports unsupported predicates.
-    let Some(predicate) = probe_predicate(key, payload, child.schema().as_ref(), codec)?
-    else {
-        return Ok(false);
+    let predicate = if let Some(payload) = payload {
+        let Some(predicate) =
+            probe_predicate(key, payload, child.schema().as_ref(), codec)?
+        else {
+            return Ok(false);
+        };
+        predicate
+    } else {
+        let pending: Arc<dyn PhysicalExpr> = Arc::new(PendingRuntimeFilterExpr::new(
+            key.clone(),
+            id,
+            // Even without row filtering, late IN sets can prune unread row groups.
+            if filter_rows {
+                PendingFilterKind::Either
+            } else {
+                PendingFilterKind::In
+            },
+        ));
+        if !can_serialize(&pending, codec) {
+            return Ok(false);
+        }
+        pending
     };
     let result = files.try_pushdown_filters(vec![predicate], config.options())?;
     let Some(source) = result.updated_node else {
@@ -245,6 +378,14 @@ fn push_into_parquet(
 
 fn has_exact_in(payload: &RuntimeFilterPayload) -> bool {
     payload.has_in_set && payload.in_values.len() == payload.in_hashes.len()
+}
+
+fn can_serialize(
+    predicate: &Arc<dyn PhysicalExpr>,
+    codec: &dyn PhysicalExtensionCodec,
+) -> bool {
+    datafusion_proto::physical_plan::to_proto::serialize_physical_expr(predicate, codec)
+        .is_ok()
 }
 
 fn probe_predicate(
@@ -266,11 +407,7 @@ fn probe_predicate(
             key.clone(),
             payload.clone(),
         )?);
-        if datafusion_proto::physical_plan::to_proto::serialize_physical_expr(
-            &bloom, codec,
-        )
-        .is_err()
-        {
+        if !can_serialize(&bloom, codec) {
             return Ok(None);
         }
         bloom
@@ -301,22 +438,44 @@ fn order_reader_predicates(
         // ParquetSource appends the remapped runtime predicate to the scan's
         // existing conjunction. Give a new exact set first use of the rows.
         if added_runtime_predicate
-            && predicates
-                .last()
-                .is_some_and(|p| !p.is::<RuntimeFilterBloomExpr>())
+            && predicates.last().is_some_and(|p| {
+                !p.is::<RuntimeFilterBloomExpr>() && !p.is::<PendingRuntimeFilterExpr>()
+            })
         {
             predicates.rotate_right(1);
         }
-        // Stable ordering keeps SQL predicates (including SQL IN lists) in
-        // their original order and also handles a later ordinary pushdown.
-        predicates.sort_by_key(|p| p.is::<RuntimeFilterBloomExpr>());
+        // A single late predicate needs only one reader pass. Reserve separate
+        // positions only when another predicate must run between IN and Bloom.
+        let mut ordered = Vec::with_capacity(predicates.len());
         let mut seen = HashSet::new();
-        let predicates = predicates
-            .into_iter()
-            .filter(|p| seen.insert((*p).clone()))
-            .cloned();
+        for &expr in &predicates {
+            if !seen.insert(expr.clone()) {
+                continue;
+            }
+            if predicates.len() > 1
+                && !parquet.table_parquet_options().global.reorder_filters
+                && let Some(pending) = expr.downcast_ref::<PendingRuntimeFilterExpr>()
+                && pending.kind() == PendingFilterKind::Either
+            {
+                ordered.push(pending.with_kind(PendingFilterKind::In));
+                ordered.push(pending.with_kind(PendingFilterKind::Bloom));
+            } else {
+                ordered.push(expr.clone());
+            }
+        }
+        ordered.sort_by_key(|expr| {
+            match expr
+                .downcast_ref::<PendingRuntimeFilterExpr>()
+                .map(|p| p.kind())
+            {
+                Some(PendingFilterKind::In) => 0,
+                Some(PendingFilterKind::Bloom) => 2,
+                _ if expr.is::<RuntimeFilterBloomExpr>() => 2,
+                _ => 1,
+            }
+        });
         let mut files = files.clone();
-        files.file_source = Arc::new(parquet.with_predicate(conjunction(predicates)));
+        files.file_source = Arc::new(parquet.with_predicate(conjunction(ordered)));
         let scan: Arc<dyn ExecutionPlan> =
             Arc::new(exec.clone().with_data_source(Arc::new(files)));
         probe_scans.push(scan.clone());
@@ -325,17 +484,7 @@ fn order_reader_predicates(
     .map(|t| t.data)
 }
 
-fn completed_filter(
-    id: u64,
-    stage: Option<&ExecutionStage>,
-) -> Result<Option<RuntimeFilterPayload>> {
-    let tasks = match stage {
-        Some(ExecutionStage::Successful(stage)) => &stage.task_infos,
-        Some(ExecutionStage::Running(stage)) if stage.is_successful() => {
-            &stage.task_infos
-        }
-        _ => return Ok(None),
-    };
+fn completed_filter(id: u64, tasks: &[TaskInfo]) -> Result<Option<RuntimeFilterPayload>> {
     let mut merged = RuntimeFilter::default();
     for task in tasks {
         // Existing retry/loss handling invalidates old successful slices.
@@ -358,7 +507,7 @@ fn completed_filter(
 mod tests {
     use super::*;
     use crate::state::execution_graph::create_task_info;
-    use crate::state::execution_stage::{RunningStage, TaskInfo};
+    use crate::state::execution_stage::RunningStage;
     use ballista_core::execution_plans::runtime_filter::collect_reports;
     use ballista_core::serde::BallistaPhysicalExtensionCodec;
     use ballista_core::serde::protobuf::SuccessfulTask;
@@ -417,7 +566,8 @@ mod tests {
             !push_into_parquet(
                 &mut scan,
                 &key,
-                &payload,
+                3,
+                Some(&payload),
                 &SessionConfig::new(),
                 &BallistaPhysicalExtensionCodec::default()
             )
@@ -466,11 +616,20 @@ mod tests {
         let native_only =
             datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec {};
         assert!(
-            !push_into_parquet(&mut scan, &key, &payload, &config, &native_only).unwrap()
+            !push_into_parquet(&mut scan, &key, 3, Some(&payload), &config, &native_only)
+                .unwrap()
         );
         for payload in [payload, small] {
             assert!(
-                push_into_parquet(&mut scan, &key, &payload, &config, &codec).unwrap()
+                push_into_parquet(
+                    &mut scan,
+                    &key,
+                    payload.filter_id,
+                    Some(&payload),
+                    &config,
+                    &codec
+                )
+                .unwrap()
             );
             scan = order_reader_predicates(scan, true, &mut vec![]).unwrap();
         }
@@ -483,6 +642,72 @@ mod tests {
         assert_eq!(expressions.len(), 4);
         assert_eq!(&expressions[..3], [&expected_in, &range, &sql_in]);
         assert!(expressions[3].is::<RuntimeFilterBloomExpr>());
+    }
+
+    #[test]
+    fn dispatch_installs_pending_predicates_in_the_reader() {
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        let schema = source([]).schema();
+        let ordinary: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 0)),
+            datafusion::logical_expr::Operator::Gt,
+            lit(0_i64),
+        ));
+        let parquet = ParquetSource::new(schema)
+            .with_pushdown_filters(true)
+            .with_predicate(ordinary.clone());
+        let files = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(parquet),
+        )
+        .build();
+        let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(files);
+        let mut hub = RuntimeFilterRegistry::default();
+        hub.register(
+            2,
+            scan.as_ref(),
+            vec![ProbeBinding {
+                scan_index: 0,
+                filter_id: 3,
+                reader_only: false,
+                column: 0,
+                field: scan.schema().fields()[0].clone(),
+            }],
+        );
+        let prepared = hub
+            .prepare(
+                2,
+                scan,
+                &HashMap::new(),
+                &SessionConfig::new(),
+                &BallistaPhysicalExtensionCodec::default(),
+            )
+            .unwrap();
+        let reader = prepared.downcast_ref::<DataSourceExec>().unwrap();
+        let files = reader
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .unwrap();
+        let predicate = files.file_source.filter().unwrap();
+        let predicates = split_conjunction(&predicate);
+        let [first, existing, last] = predicates.as_slice() else {
+            panic!("{predicate}");
+        };
+        assert_eq!(
+            first
+                .downcast_ref::<PendingRuntimeFilterExpr>()
+                .unwrap()
+                .kind(),
+            PendingFilterKind::In
+        );
+        assert_eq!(*existing, &ordinary);
+        assert_eq!(
+            last.downcast_ref::<PendingRuntimeFilterExpr>()
+                .unwrap()
+                .kind(),
+            PendingFilterKind::Bloom
+        );
     }
 
     fn task(
@@ -559,7 +784,9 @@ mod tests {
                 &BallistaPhysicalExtensionCodec::default(),
             )
             .unwrap();
-        assert!(Arc::ptr_eq(&bypass, &probe));
+        assert!(bypass.is::<RuntimeFilterApplyExec>());
+        let delivery = hub.subscribe(3, &stages).unwrap().unwrap();
+        assert!(!delivery.has_changed().unwrap());
         assert_eq!(keys(bypass.clone()).await, [1, 2, 3, 4]);
         let ExecutionStage::Running(stage) = stages.get_mut(&1).unwrap() else {
             unreachable!()
@@ -569,7 +796,19 @@ mod tests {
         stage.task_infos[1] = task(1, 1, Some(report([2]).await));
         stage.pending.next_slice(1);
         stage.task_infos.push(task(2, 0, Some(report([3]).await)));
-        // A stage already dispatched without a filter stays unchanged.
+        let mut snapshot = hub.clone();
+        snapshot.publish(1, &stages[&1]);
+        assert!(!delivery.has_changed().unwrap());
+        hub.publish(1, &stages[&1]);
+        let arrived = delivery.borrow().clone().unwrap();
+        let late = hub.subscribe(3, &stages).unwrap().unwrap();
+        assert!(delivery.same_channel(&late));
+        let apply = bypass.downcast_ref::<RuntimeFilterApplyExec>().unwrap();
+        assert_eq!(
+            keys(Arc::new(apply.with_payload(arrived).unwrap())).await,
+            [2, 3]
+        );
+        // The pending stage plan survives retries and can subscribe again.
         let frozen = hub
             .prepare(
                 2,
@@ -631,22 +870,7 @@ mod tests {
     async fn runtime_filter_hub_skips_a_nearly_saturated_payload() {
         let payload = report(0..120_000).await;
         assert!(!RuntimeFilter::from_proto(&payload).unwrap().is_saturated());
-        let mut stage = RunningStage::new(
-            1,
-            0,
-            source([]),
-            1,
-            vec![],
-            HashMap::new(),
-            Arc::new(SessionConfig::new()),
-        );
-        stage.pending.next_slice(1);
-        stage.task_infos = vec![task(0, 0, Some(payload))];
-
-        assert!(
-            completed_filter(3, Some(&ExecutionStage::Running(stage)))
-                .unwrap()
-                .is_none()
-        );
+        let tasks = [task(0, 0, Some(payload))];
+        assert!(completed_filter(3, &tasks).unwrap().is_none());
     }
 }

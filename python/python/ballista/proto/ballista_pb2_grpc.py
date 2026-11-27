@@ -84,6 +84,11 @@ class SchedulerGrpcStub:
                 request_serializer=ballista__pb2.GetJobMetricsParams.SerializeToString,
                 response_deserializer=ballista__pb2.GetJobMetricsResult.FromString,
                 _registered_method=True)
+        self.FetchRuntimeFilter = channel.unary_unary(
+                '/ballista.protobuf.SchedulerGrpc/FetchRuntimeFilter',
+                request_serializer=ballista__pb2.FetchRuntimeFilterParams.SerializeToString,
+                response_deserializer=ballista__pb2.FetchRuntimeFilterResult.FromString,
+                _registered_method=True)
         self.ExecutorStopped = channel.unary_unary(
                 '/ballista.protobuf.SchedulerGrpc/ExecutorStopped',
                 request_serializer=ballista__pb2.ExecutorStoppedParams.SerializeToString,
@@ -167,6 +172,13 @@ class SchedulerGrpcServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def FetchRuntimeFilter(self, request, context):
+        """Executors may request a pending filter without blocking task execution.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def ExecutorStopped(self, request, context):
         """Used by Executor to tell Scheduler it is stopped.
         """
@@ -238,6 +250,11 @@ def add_SchedulerGrpcServicer_to_server(servicer, server):
                     servicer.GetJobMetrics,
                     request_deserializer=ballista__pb2.GetJobMetricsParams.FromString,
                     response_serializer=ballista__pb2.GetJobMetricsResult.SerializeToString,
+            ),
+            'FetchRuntimeFilter': grpc.unary_unary_rpc_method_handler(
+                    servicer.FetchRuntimeFilter,
+                    request_deserializer=ballista__pb2.FetchRuntimeFilterParams.FromString,
+                    response_serializer=ballista__pb2.FetchRuntimeFilterResult.SerializeToString,
             ),
             'ExecutorStopped': grpc.unary_unary_rpc_method_handler(
                     servicer.ExecutorStopped,
@@ -525,6 +542,33 @@ class SchedulerGrpc:
             '/ballista.protobuf.SchedulerGrpc/GetJobMetrics',
             ballista__pb2.GetJobMetricsParams.SerializeToString,
             ballista__pb2.GetJobMetricsResult.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FetchRuntimeFilter(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ballista.protobuf.SchedulerGrpc/FetchRuntimeFilter',
+            ballista__pb2.FetchRuntimeFilterParams.SerializeToString,
+            ballista__pb2.FetchRuntimeFilterResult.FromString,
             options,
             channel_credentials,
             insecure,
