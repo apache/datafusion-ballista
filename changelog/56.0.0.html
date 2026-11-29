@@ -1,0 +1,752 @@
+<!DOCTYPE html>
+
+
+<html lang="en" data-content_root="../" >
+
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>Apache DataFusion Ballista 56.0.0 Changelog &#8212; Apache DataFusion Ballista  documentation</title>
+  
+  
+  
+  <script data-cfasync="false">
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+  </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
+  
+  <!-- Loaded before other Sphinx assets -->
+  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+
+    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
+    <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=3f0bb95a" />
+  
+  <!-- So that users can add custom icons -->
+  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <!-- Pre-loaded scripts that we'll load fully later -->
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+
+    <script src="../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+    <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script>DOCUMENTATION_OPTIONS.pagename = 'changelog/56.0.0';</script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Apache DataFusion Ballista 55.0.0 Changelog" href="55.0.0.html" />
+    <link rel="prev" title="Changelog" href="index.html" />
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="color-scheme" content="light dark"/>
+  <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
+  
+    
+    <script src="../_static/searchtools.js"></script>
+    <script src="../_static/language_data.js"></script>
+    <script src="../searchindex.js"></script>
+  
+  </head>
+  <body data-default-mode="">
+  
+  
+  <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
+  
+  <div id="pst-scroll-pixel-helper"></div>
+  
+  <button type="button" class="btn rounded-pill" id="pst-back-to-top">
+    <i class="fa-solid fa-arrow-up"></i>Back to top</button>
+  
+  
+  
+  
+  <dialog id="pst-search-dialog">
+    
+<form class="bd-search d-flex align-items-center"
+      action="../search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form>
+  </dialog>
+
+  <div class="pst-async-banner-revealer d-none">
+  <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
+</div>
+
+  
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+<div class="bd-header__inner bd-page-width">
+  <button type="button" class="pst-navbar-icon sidebar-toggle primary-toggle" aria-label="Site navigation" aria-expanded="false" aria-controls="pst-primary-sidebar-modal">
+    <span class="fa-solid fa-bars"></span>
+  </button>
+  
+  
+  <div class="col-lg-3 navbar-header-items__start">
+    
+      <div class="navbar-item">
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="../index.html">
+  
+  
+  
+  
+  
+    
+    
+      
+    
+    
+    <img src="../_static/ballista_black.svg" class="logo__image only-light" alt="Apache DataFusion Ballista  documentation - Home"/>
+    <img src="../_static/ballista_white.svg" class="logo__image only-dark pst-js-only" alt="Apache DataFusion Ballista  documentation - Home"/>
+  
+  
+</a></div>
+    
+  </div>
+  
+  <div class="col-lg-9 navbar-header-items">
+    
+    
+    <div class="navbar-header-items__end">
+      
+        <div class="navbar-item navbar-persistent--container">
+          
+
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+        </div>
+      
+      
+        <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button type="button" class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg me-1"></i>System Settings</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg me-1"></i>Light</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+      
+    </div>
+    
+  </div>
+  
+  
+    <div class="navbar-persistent--mobile">
+
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+    </div>
+  
+
+  
+    <button type="button" class="pst-navbar-icon sidebar-toggle secondary-toggle" aria-label="On this page" aria-expanded="false" aria-controls="pst-secondary-sidebar-modal">
+      <span class="fa-solid fa-outdent"></span>
+    </button>
+  
+</div>
+
+    </header>
+  
+
+  <div class="bd-container">
+    <div class="bd-container__inner bd-page-width">
+      
+      
+      
+      <dialog id="pst-primary-sidebar-modal" tabindex="-1"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
+        
+
+  
+  <div class="sidebar-header-items sidebar-primary__section">
+    
+    
+    
+    
+      <div class="sidebar-header-items__end">
+        
+          <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button type="button" class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg me-1"></i>System Settings</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg me-1"></i>Light</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+        
+      </div>
+    
+  </div>
+  
+    <div class="sidebar-primary-items__start sidebar-primary__section">
+        <div class="sidebar-primary-item"><nav class="bd-links" id="bd-docs-nav" aria-label="Main navigation">
+
+  <div class="bd-toc-item active">
+    
+    <p aria-level="2" class="caption" role="heading"><span class="caption-text">User Guide</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/introduction.html">Introduction</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Cluster Deployment</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1 has-children"><a class="reference internal" href="../user-guide/deployment/index.html">Deployment</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../user-guide/deployment/quick-start.html">Quick Start</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../user-guide/deployment/cargo-install.html">Cargo Install</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../user-guide/deployment/docker.html">Docker</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../user-guide/deployment/docker-compose.html">Docker Compose</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../user-guide/deployment/kubernetes.html">Kubernetes</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/scheduler.html">Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/history-server.html">History Server</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Clients</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1 has-children"><a class="reference internal" href="../user-guide/python/index.html">Python</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../user-guide/python/quickstart.html">Quick Start</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../user-guide/python/cloud-storage.html">Querying S3 Data</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../user-guide/python/jupyter.html">Jupyter Notebooks</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/rust.html">Rust</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/cli.html">SQL CLI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/flightsql.html">Arrow Flight SQL</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Reference</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/configs.html">Configuration</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/tuning-guide.html">Tuning Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/pipelined-execution.html">Pipelined Execution (experimental)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/metrics.html">Ballista Scheduler Metrics</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/faq.html">Frequently Asked Questions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/versioning.html">Versioning and Compatibility</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/extending-components.html">Extending Ballista Scheduler And Executors</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/extensions-example.html">Extensions Example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user-guide/iceberg.html">Apache Iceberg (experimental)</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Changelog</span></p>
+<ul class="current nav bd-sidenav">
+<li class="toctree-l1 current active has-children"><a class="reference internal" href="index.html">Changelog</a><details open="open"><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul class="current">
+<li class="toctree-l2 current active"><a aria-current="page" class="current reference internal" href="#">Apache DataFusion Ballista 56.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="55.0.0.html">Apache DataFusion Ballista 55.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="54.1.0.html">Apache DataFusion Ballista 54.1.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="54.0.0.html">Apache DataFusion Ballista 54.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="53.0.0.html">Apache DataFusion Ballista 53.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="52.0.0.html">Apache DataFusion Ballista 52.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="51.0.0.html">Apache DataFusion Ballista 51.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="50.0.0.html">Apache DataFusion Ballista 50.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="49.0.0.html">Apache DataFusion Ballista 49.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="48.0.0.html">Apache DataFusion Ballista 48.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="47.0.0.html">Apache DataFusion Ballista 47.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="46.0.0.html">Apache DataFusion Ballista 46.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="45.0.0.html">Apache DataFusion Ballista 45.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="44.0.0.html">Apache DataFusion Ballista 44.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="43.0.0.html">Apache DataFusion Ballista 43.0.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="0.12.0.html">Apache DataFusion Ballista 0.12.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="0.11.0.html">Apache DataFusion Ballista 0.11.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="0.10.0.html">Apache DataFusion Ballista 0.10.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="0.9.0.html">Apache DataFusion Ballista 0.9.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="0.8.0.html">Apache DataFusion Ballista 0.8.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="0.7.0.html">Apache DataFusion Ballista 0.7.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="0.6.0.html">Apache DataFusion Ballista 0.6.0 Changelog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="0.5.0.html">Apache DataFusion Ballista 0.5.0 Changelog</a></li>
+</ul>
+</details></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Upgrade Guides</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1 has-children"><a class="reference internal" href="../upgrading/index.html">Upgrade Guides</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../upgrading/56.0.0.html">Ballista 56.0.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../upgrading/55.0.0.html">Ballista 55.0.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../upgrading/54.0.0.html">Ballista 54.0.0</a></li>
+</ul>
+</details></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Contributors Guide</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../contributors-guide/architecture.html">Ballista Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../contributors-guide/shuffle.html">Shuffle Design</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../contributors-guide/dataframe-cache.html">DataFrame Cache Design (<code class="docutils literal notranslate"><span class="pre">DataFrame::cache()</span></code>)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../contributors-guide/code-organization.html">Ballista Code Organization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../contributors-guide/user-personas.html">User Personas</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../contributors-guide/development.html">Ballista Development</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../contributors-guide/benchmarking/index.html">Benchmarking</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../contributors-guide/benchmarking/environment.html">Environment</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../contributors-guide/benchmarking/memory.html">Memory usage</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../contributors-guide/benchmarking/ballista.html">Ballista</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../contributors-guide/benchmarking/spark.html">Spark</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../contributors-guide/benchmarking/comet.html">Spark + Comet</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../contributors-guide/benchmarking/trino.html">Trino</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../contributors-guide/benchmarking/datafusion-distributed.html">DataFusion Distributed</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/apache/datafusion-ballista/">Source code</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">About</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../about/datafusion-distributed-comparison.html">Comparison with DataFusion Distributed</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Community</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../community/communication.html">Communication</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../community/adopters.html">Who Uses Ballista</a></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/apache/datafusion-ballista/issues">Issue tracker</a></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/apache/datafusion-ballista/blob/main/CODE_OF_CONDUCT.md">Code of conduct</a></li>
+</ul>
+
+    
+  </div>
+</nav></div>
+    </div>
+  
+  
+  <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
+  </div>
+
+
+      </div>
+      
+      <main id="main-content" class="bd-main" role="main">
+        
+        
+          <div class="bd-content">
+            <div class="bd-article-container">
+              
+              <div class="bd-header-article d-print-none">
+<div class="header-article-items header-article__inner">
+  
+    <div class="header-article-items__start">
+      
+        <div class="header-article-item">
+
+<nav aria-label="Breadcrumb" class="d-print-none">
+  <ul class="bd-breadcrumbs">
+    
+    <li class="breadcrumb-item breadcrumb-home">
+      <a href="../index.html" class="nav-link" aria-label="Home">
+        <i class="fa-solid fa-house"></i>
+      </a>
+    </li>
+    
+    <li class="breadcrumb-item"><a href="index.html" class="nav-link">Changelog</a></li>
+    
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Apache DataFusion Ballista 56.0.0 Changelog</span></li>
+  </ul>
+</nav>
+</div>
+      
+    </div>
+  
+  
+</div>
+</div>
+              
+              
+              
+                
+<div id="searchbox"></div>
+                <article class="bd-article">
+                  
+  <!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+<section id="apache-datafusion-ballista-56-0-0-changelog">
+<h1>Apache DataFusion Ballista 56.0.0 Changelog<a class="headerlink" href="#apache-datafusion-ballista-56-0-0-changelog" title="Link to this heading">#</a></h1>
+<p>This release consists of 259 commits from 27 contributors. See credits at the end of this changelog for more information.</p>
+<p><strong>Breaking changes:</strong></p>
+<ul class="simple">
+<li><p>feat!: remove spark-compat feature and Spark compatibility docs <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2566">#2566</a> (andygrove)</p></li>
+</ul>
+<p><strong>Fixed bugs:</strong></p>
+<ul class="simple">
+<li><p>fix: credit changelog co-authors <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2528">#2528</a> (andygrove)</p></li>
+<li><p>fix(core): keep S3 secrets out of debug and trace logs <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2537">#2537</a> (andygrove)</p></li>
+<li><p>fix(core): compact sparse view columns in passthrough shuffle writers <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2557">#2557</a> (andygrove)</p></li>
+<li><p>fix(scheduler): prune scan files by statistics and balance file groups <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2558">#2558</a> (andygrove)</p></li>
+<li><p>fix(scheduler): gather Prometheus metrics from the collector’s registry <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2556">#2556</a> (Richard-Durkee)</p></li>
+<li><p>fix(docker): deliver SIGTERM to the Ballista processes in the images <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2590">#2590</a> (villebro)</p></li>
+<li><p>fix(executor): drain Flight before shutdown cleanup <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2448">#2448</a> (DanilSerd)</p></li>
+<li><p>fix: stream remote shuffle fetches, make the executor spill limit configurable, and spill to –work-dir <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2659">#2659</a> (andygrove)</p></li>
+<li><p>fix(executor): stop pull-staged executors running more partitions than vcores <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2655">#2655</a> (andygrove)</p></li>
+<li><p>fix: measure a join’s output before broadcasting it in AQE <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2663">#2663</a> (andygrove)</p></li>
+<li><p>fix(scheduler): discard a rolled-back stage’s partial outputs before it re-runs <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2677">#2677</a> (akshaychitneni)</p></li>
+<li><p>fix(scheduler): retire AQE stages cancelled by replan and discard late tasks <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2192">#2192</a> (goingforstudying-ctrl)</p></li>
+<li><p>fix(scheduler): refund vcore reservations when executor metadata lookup fails <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2689">#2689</a> (ump45nose)</p></li>
+<li><p>fix(executor): honour scheduler_connect_timeout_seconds <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2607">#2607</a> (samuel7james)</p></li>
+<li><p>fix: share Ballista client retry handling <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2608">#2608</a> (1cbyc)</p></li>
+<li><p>fix: enable tracing with the scheduler’s rest-api feature <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2747">#2747</a> (andygrove)</p></li>
+<li><p>fix(executor): cached session runtime ignores SET s3.* changes <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2562">#2562</a> (goingforstudying-ctrl)</p></li>
+<li><p>fix(chaos): never hand two processes of one cluster the same port <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2740">#2740</a> (ump45nose)</p></li>
+<li><p>fix: remove unused sys making ruff to fail <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2769">#2769</a> (milenkovicm)</p></li>
+<li><p>fix: <code class="docutils literal notranslate"><span class="pre">ballista.planner.propagate_empty.enabled</span></code> has no effect: <code class="docutils literal notranslate"><span class="pre">PropagateEmptyExecRule</span></code> always runs <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2776">#2776</a> (milenkovicm)</p></li>
+<li><p>fix: Add installation instructions to Python user guide <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2788">#2788</a> (milenkovicm)</p></li>
+<li><p>fix(test): keep the join sides of the coalesce passthrough test as separate stages <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2790">#2790</a> (villebro)</p></li>
+<li><p>fix: count buffers shared by sliced batches once in shuffle buffering <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2796">#2796</a> (andygrove)</p></li>
+<li><p>fix: reschedule tasks that do not fit in a poll response <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2795">#2795</a> (andygrove)</p></li>
+<li><p>fix: keep aggregates above undecided joins partial and final <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2806">#2806</a> (andygrove)</p></li>
+<li><p>fix(executor): bound each scheduler connect attempt by the connect deadline <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2715">#2715</a> (samuel7james)</p></li>
+<li><p>fix(scheduler): free intermediate shuffle files when an adaptive job succeeds <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2753">#2753</a> (PDGGK)</p></li>
+<li><p>fix(scheduler): fail to start when event_log_dir is not writable <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2787">#2787</a> (samuel7james)</p></li>
+<li><p>fix(ci): quote the labeler trigger’s echo so YAML keeps the whole command <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2822">#2822</a> (andygrove)</p></li>
+<li><p>fix(client): report an unreadable first block of a shuffle fetch as a fetch failure <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2812">#2812</a> (andygrove)</p></li>
+<li><p>fix(python): use a non-default codec in the shuffle compression setter test <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2829">#2829</a> (andygrove)</p></li>
+<li><p>fix(scheduler): don’t drop a task’s status when its metrics can’t be merged <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2828">#2828</a> (abstractdog)</p></li>
+<li><p>fix: let executor spills use the work dir’s free space by default <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2797">#2797</a> (andygrove)</p></li>
+<li><p>fix: keep volatile semi joins in place during semi-join pushdown <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2793">#2793</a> (andygrove)</p></li>
+<li><p>fix(dev): let the Docker build scripts run when CI is unset <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2835">#2835</a> (NoahKusaba)</p></li>
+<li><p>fix: raise the executor’s open file limit to the hard limit at startup <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2794">#2794</a> (andygrove)</p></li>
+<li><p>fix: plan a range RepartitionExec as a shuffle stage instead of dropping it <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2722">#2722</a> (andygrove)</p></li>
+<li><p>fix(scheduler): set TCP keepalive on scheduler gRPC connections <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2816">#2816</a> (ump45nose)</p></li>
+<li><p>fix(executor): apply TCP nodelay and keepalive on standalone executor listeners <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2857">#2857</a> (andygrove, ump45nose)</p></li>
+<li><p>fix(executor): read the sort-shuffle header through its own file handle <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2871">#2871</a> (andygrove)</p></li>
+<li><p>fix(scheduler): report the final stage’s schema for adaptive Flight SQL jobs <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2826">#2826</a> (PDGGK)</p></li>
+<li><p>fix(scheduler): fail jobs whose executor-loss rollback fails instead of hanging them <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2860">#2860</a> (goingforstudying-ctrl)</p></li>
+<li><p>fix(scheduler): keep a sort-merge join’s embedded projection in the adaptive planner <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2874">#2874</a> (andygrove)</p></li>
+<li><p>fix(scheduler): run nested-loop joins that emit build rows in one task <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2848">#2848</a> (ewoodbury)</p></li>
+<li><p>fix(scheduler): keep an empty exchange whose parent needs hash partitioning <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2837">#2837</a> (0xdeafbeef)</p></li>
+<li><p>fix: make ExecutionMode non-exhaustive and clarify setter docs <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2880">#2880</a> (vikrantmehta123)</p></li>
+<li><p>fix(scheduler): check each task’s metrics against the stage plan instead of the first task to report <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2875">#2875</a> (Richard-Durkee)</p></li>
+<li><p>fix(scheduler): fail an AQE job that loses a finished stage’s output instead of hanging <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2887">#2887</a> (abstractdog)</p></li>
+<li><p>fix(scheduler): fail push-staged jobs with the task preparation error <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2867">#2867</a> (bharadwaj-pendyala)</p></li>
+<li><p>fix(core): reserve the sort-shuffle writer’s encoded output <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2803">#2803</a> (NoahKusaba)</p></li>
+<li><p>fix: stop the shuffle write of a cancelled task <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2780">#2780</a> (0xdeafbeef)</p></li>
+<li><p>fix(scheduler): keep a null-aware anti join’s probe coalesce in the static planner <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2898">#2898</a> (ewoodbury)</p></li>
+<li><p>fix: allow standalone scheduler to use a session-configured partition slicing resolver <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2886">#2886</a> (vikrantmehta123)</p></li>
+<li><p>fix(scheduler): reset unlaunched tasks when executor metadata is missing <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2698">#2698</a> (ump45nose)</p></li>
+<li><p>fix(scheduler): fix split UNION ALL stages over custom sources or with merging branches <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2852">#2852</a> (NoahKusaba)</p></li>
+<li><p>fix(scheduler): match reused exchanges with the scheduler’s physical codec <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2912">#2912</a> (andygrove)</p></li>
+<li><p>fix(core): keep the cause of plan serialization errors on the client <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2911">#2911</a> (bharadwaj-pendyala)</p></li>
+<li><p>fix: count buffers shared by sliced batches once in BufferExec <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2845">#2845</a> (andygrove)</p></li>
+<li><p>fix(executor): retain private default TempDir for executor lifetime <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2775">#2775</a> (aetherxeg-source)</p></li>
+<li><p>fix(scheduler): give unsplittable UNION ALL branches a stage of their own under the adaptive planner <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2914">#2914</a> (NoahKusaba)</p></li>
+</ul>
+<p><strong>Performance related:</strong></p>
+<ul class="simple">
+<li><p>perf(core): cache object stores built by the S3 registry <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2536">#2536</a> (andygrove)</p></li>
+<li><p>perf(bench): register Hive partition columns in the TPC-H runner <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2553">#2553</a> (andygrove)</p></li>
+<li><p>feat: Add experimental pipelined execution mode (all tasks placed up front, streaming exchange) <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2657">#2657</a> (andygrove)</p></li>
+<li><p>perf: disable Nagle’s algorithm on scheduler connections <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2798">#2798</a> (andygrove)</p></li>
+<li><p>perf: default the shuffle compression codec to zstd <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2805">#2805</a> (andygrove)</p></li>
+<li><p>perf: deduplicate executor metadata in partition locations <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2813">#2813</a> (andygrove)</p></li>
+<li><p>perf: semi-join small filtered dimensions below the joins in between <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2799">#2799</a> (andygrove)</p></li>
+<li><p>perf: share each broadcast read between the tasks on an executor <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2807">#2807</a> (andygrove)</p></li>
+</ul>
+<p><strong>Implemented enhancements:</strong></p>
+<ul class="simple">
+<li><p>feat: track executor allocations and log memory usage <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2530">#2530</a> (andygrove)</p></li>
+<li><p>feat(core): support DESCRIBE table by planning it on the client <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2570">#2570</a> (andygrove)</p></li>
+<li><p>feat(bench): time TPC-DS queries and share the runner code with TPC-H <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2565">#2565</a> (andygrove)</p></li>
+<li><p>feat(scheduler): add a cache registry for DataFrame.cache() <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2568">#2568</a> (akshaychitneni)</p></li>
+<li><p>feat: decoupled result service for serving query results <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2577">#2577</a> (villebro)</p></li>
+<li><p>feat(executor): name the largest memory consumers when a task runs out of memory <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2591">#2591</a> (Richard-Durkee)</p></li>
+<li><p>feat(executor): report executor memory usage in heartbeats <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2581">#2581</a> (Richard-Durkee)</p></li>
+<li><p>feat: add a Python ADBC example and TPC-H runner for Flight SQL <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2496">#2496</a> (andygrove)</p></li>
+<li><p>feat(python): Plug into DataFusion Python natively through a custom FFI query planner <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2588">#2588</a> (milenkovicm, timsaucer)</p></li>
+<li><p>feat: finish scheduler jobs on shutdown and unify signal handling <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2631">#2631</a> (villebro)</p></li>
+<li><p>feat: add pipelined exchange operators <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2670">#2670</a> (andygrove)</p></li>
+<li><p>feat(executor): report metrics from pull-based executors <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2621">#2621</a> (Richard-Durkee)</p></li>
+<li><p>feat: support DataFrame::cache() materialize and read-back <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2633">#2633</a> (akshaychitneni)</p></li>
+<li><p>feat(python): Add Python UDF support to Ballista Python bindings <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2619">#2619</a> (milenkovicm)</p></li>
+<li><p>feat: add size-aware join selection for pipelined jobs <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2685">#2685</a> (andygrove)</p></li>
+<li><p>feat: serve pipelined partitions from the executor <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2695">#2695</a> (andygrove)</p></li>
+<li><p>feat(bench): scripts to run the Ballista, Spark, Comet and Trino comparison on Kubernetes <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2697">#2697</a> (andygrove)</p></li>
+<li><p>feat: stream pipelined job results to the client and Flight SQL <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2696">#2696</a> (andygrove)</p></li>
+<li><p>feat: let a standalone cluster run push-staged <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2669">#2669</a> (andygrove)</p></li>
+<li><p>feat: add runtime filter operators and task reports <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2701">#2701</a> (wirybeaver)</p></li>
+<li><p>feat(aqe): split skewed partitioned joins <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2714">#2714</a> (wirybeaver)</p></li>
+<li><p>feat: let a scheduler embedder add rules to adaptive query planning <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2743">#2743</a> (andygrove)</p></li>
+<li><p>feat(python): Improve ballista session context configuration <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2637">#2637</a> (milenkovicm)</p></li>
+<li><p>feat: collect HyperLogLog distinct counts on shuffle writes for AQE <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2671">#2671</a> (andygrove)</p></li>
+<li><p>feat: add ComposedLogicalExtensionCodec <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2752">#2752</a> (NoahKusaba)</p></li>
+<li><p>feat: run submitted physical plans through the adaptive planner <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2682">#2682</a> (andygrove)</p></li>
+<li><p>feat(bench): add DataFusion Distributed to the cluster comparison scripts <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2762">#2762</a> (andygrove)</p></li>
+<li><p>feat(python): python project cleanup and s3 support for python cluster <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2748">#2748</a> (milenkovicm)</p></li>
+<li><p>feat(aqe): coalesce shuffle partitions down to a single partition <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2782">#2782</a> (andygrove)</p></li>
+<li><p>feat(python): Add Python gRPC client with <code class="docutils literal notranslate"><span class="pre">BallistaPythonSessionContext</span></code> <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2754">#2754</a> (milenkovicm)</p></li>
+<li><p>feat: run a repeated subplan’s stage once under AQE <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2765">#2765</a> (andygrove)</p></li>
+<li><p>feat: hide ballista session contexts implementations behind common interface <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2832">#2832</a> (milenkovicm)</p></li>
+<li><p>feat: let custom ExecutionPlan nodes restrict themselves to a task’s partitions <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2721">#2721</a> (andygrove)</p></li>
+<li><p>feat(executor): add a jemalloc feature to use jemalloc as the allocator <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2861">#2861</a> (andygrove)</p></li>
+<li><p>feat(bench): add an image_pull_policy setting to the cluster scripts <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2851">#2851</a> (andygrove)</p></li>
+<li><p>feat: let hash shuffles place rows by a client-computed partition id <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2723">#2723</a> (andygrove)</p></li>
+<li><p>feat: add a typed SessionConfigExt setter and getter for the execution mode <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2862">#2862</a> (vikrantmehta123)</p></li>
+<li><p>feat(iceberg): scan Iceberg tables in Ballista <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2638">#2638</a> (NoahKusaba)</p></li>
+<li><p>feat(scheduler): rebuild and resume a query that loses DataFrame::cache() data <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2730">#2730</a> (akshaychitneni)</p></li>
+<li><p>feat(scheduler): drop a session’s DataFrame::cache() data when the session is removed <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2889">#2889</a> (akshaychitneni)</p></li>
+<li><p>feat: add zero-wait distributed runtime filtering to AQE <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2749">#2749</a> (wirybeaver)</p></li>
+<li><p>feat: setup datasketches and update hll impl <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2868">#2868</a> (coderfender)</p></li>
+<li><p>feat(scheduler): let embedder operators tolerate coalesced partition counts <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2913">#2913</a> (andygrove)</p></li>
+</ul>
+<p><strong>Documentation updates:</strong></p>
+<ul class="simple">
+<li><p>docs(bench): refresh TPC-H SF1000 results at d6d8bd91 <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2540">#2540</a> (andygrove)</p></li>
+<li><p>docs(bench): compare against Spark 4.1.3 and Spark 4.1.3 + Comet 1.1.0-rc2 <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2541">#2541</a> (andygrove)</p></li>
+<li><p>docs: check open-file limit before release verification <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2538">#2538</a> (andygrove)</p></li>
+<li><p>docs(bench): add a Trino 483 column to the TPC-H SF1000 results <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2549">#2549</a> (andygrove)</p></li>
+<li><p>docs: add 55.0.0 changelog to main <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2552">#2552</a> (andygrove)</p></li>
+<li><p>docs(bench): refresh TPC-H SF1000 results at c76278cd <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2563">#2563</a> (andygrove)</p></li>
+<li><p>docs(bench): say the Spark, Comet, and Trino harness is not in the repo yet <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2564">#2564</a> (andygrove)</p></li>
+<li><p>docs: clarify published Docker image locations <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2574">#2574</a> (andygrove)</p></li>
+<li><p>docs: split benchmarking page into results and per-engine pages <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2587">#2587</a> (andygrove)</p></li>
+<li><p>docs: drop retracted RAM-disk claim from shuffle design page <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2654">#2654</a> (andygrove)</p></li>
+<li><p>ci: add a merge queue and move the TPC-H and TPC-DS suites behind it <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2653">#2653</a> (andygrove)</p></li>
+<li><p>refactor(core): drain and size the sort-shuffle buffer through BufferedBatches <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2579">#2579</a> (NoahKusaba)</p></li>
+<li><p>docs: compare Ballista with DataFusion Distributed <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2699">#2699</a> (andygrove)</p></li>
+<li><p>docs: add blocking and pipelined results to the benchmarking page <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2676">#2676</a> (andygrove)</p></li>
+<li><p>docs: add versioning policy for minor releases from release branches <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2724">#2724</a> (andygrove)</p></li>
+<li><p>refactor: rename blocking execution mode to staged <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2741">#2741</a> (andygrove)</p></li>
+<li><p>docs: add a user guide page for pipelined execution <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2713">#2713</a> (andygrove)</p></li>
+<li><p>doc: Add execution modes paragraph to README.md <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2744">#2744</a> (milenkovicm)</p></li>
+<li><p>docs: post benchmarking results produced with the cluster scripts <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2763">#2763</a> (andygrove)</p></li>
+<li><p>test(client): share integration test fixtures in tests/common <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2791">#2791</a> (villebro)</p></li>
+<li><p>test(core): share execution plan test fixtures <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2800">#2800</a> (villebro)</p></li>
+<li><p>docs: refresh the README and the architecture diagram <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2815">#2815</a> (andygrove)</p></li>
+<li><p>docs: add AGENTS.md and a pr-review agent skill <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2789">#2789</a> (andygrove)</p></li>
+<li><p>test(scheduler): share plan, graph and server fixtures in the scheduler tests <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2819">#2819</a> (villebro)</p></li>
+<li><p>chore(scheduler): remove the no-op disable-stage-plan-cache feature <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2836">#2836</a> (NoahKusaba)</p></li>
+<li><p>docs: present Ballista as one engine for ETL and interactive queries <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2834">#2834</a> (andygrove)</p></li>
+<li><p>docs: refresh the README and generate benchmark results from JSON <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2814">#2814</a> (andygrove)</p></li>
+<li><p>docs: generate the DataFusion Distributed comparison results from the published JSON <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2853">#2853</a> (NoahKusaba)</p></li>
+<li><p>docs: compare executor memory needs of Ballista, Spark and Comet <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2855">#2855</a> (andygrove)</p></li>
+<li><p>docs: explain both execution modes in the README introduction <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2864">#2864</a> (andygrove)</p></li>
+<li><p>docs: prepare the documentation for the 56.0.0 release <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2863">#2863</a> (andygrove)</p></li>
+<li><p>docs: check all contributor guides in the pr-review skill <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2844">#2844</a> (villebro)</p></li>
+<li><p>minor(doc): change type of code block in readme <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2869">#2869</a> (milenkovicm)</p></li>
+<li><p>docs: add a DataFrame::cache() example in staged and pipelined modes <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2890">#2890</a> (akshaychitneni)</p></li>
+<li><p>chore(scheduler): remove join_selection helpers deprecated since 45.0.0 <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2928">#2928</a> (NoahKusaba)</p></li>
+</ul>
+<p><strong>Other:</strong></p>
+<ul class="simple">
+<li><p>chore(deps): bump rustls from 0.23.42 to 0.23.45 in /python <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2548">#2548</a> (dependabot[bot])</p></li>
+<li><p>chore(deps): bump DataFusion to 55.2.0 <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2569">#2569</a> (andygrove)</p></li>
+<li><p>Fix crate publishing workflow <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2573">#2573</a> (andygrove)</p></li>
+<li><p>chore(python): build the Python client against DataFusion 55 <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2576">#2576</a> (andygrove)</p></li>
+<li><p>refactor: share one TPC-H schema across scheduler tests and benchmarks <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2611">#2611</a> (cestercian)</p></li>
+<li><p>build(deps): bump webpki-root-certs and rustls-webpki to drop compromised emSign root <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2636">#2636</a> (avantgardnerio)</p></li>
+<li><p>refactor: move AdaptivePlanner’s test-only methods into the AQE test module <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2666">#2666</a> (andygrove)</p></li>
+<li><p>refactor: share the oneshot handoff across the three shuffle writer execs <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2683">#2683</a> (bharadwaj-pendyala)</p></li>
+<li><p>refactor(scheduler): share the binding driver between bind_task_bias and bind_task_round_robin <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2617">#2617</a> (cestercian)</p></li>
+<li><p>refactor(scheduler): split SelectJoinRule::optimize into per-action methods <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2642">#2642</a> (ump45nose)</p></li>
+<li><p>ci: run the Docker image build nightly instead of on every PR <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2684">#2684</a> (andygrove)</p></li>
+<li><p>refactor(scheduler): split QueryStageScheduler::on_receive into per-event handlers <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2643">#2643</a> (ump45nose)</p></li>
+<li><p>chore: regenerate ballista.rs after tonic-prost-build 0.14.7 bump <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2732">#2732</a> (andygrove)</p></li>
+<li><p>ci: label pull requests from workflow_run instead of pull_request_target <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2778">#2778</a> (codekongdev)</p></li>
+<li><p>Bound the executor pool’s shared connections <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2779">#2779</a> (goingforstudying-ctrl)</p></li>
+<li><p>test: share fixtures in the executor, history, result-service, flight-sql, cli and chaos tests <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2821">#2821</a> (villebro)</p></li>
+<li><p>minor(python): split <code class="docutils literal notranslate"><span class="pre">test_context</span></code> into multiple files <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2838">#2838</a> (milenkovicm)</p></li>
+<li><p>refactor(tui): simplify sorting and share table scrolling <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2850">#2850</a> (vikrantmehta123)</p></li>
+<li><p>chore: pin DataFusion to 56.0.0-rc1 ahead of DataFusion 56 <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2718">#2718</a> (andygrove)</p></li>
+<li><p>test: cover push scheduling in client integration tests <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/1685">#1685</a> (abhinavgautam01)</p></li>
+<li><p>chore: bump Ballista version to 56.0.0 <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2906">#2906</a> (andygrove)</p></li>
+<li><p>chore: upgrade to DataFusion 56.0.0 <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2910">#2910</a> (andygrove)</p></li>
+<li><p>minor: Update arrow and few other dependencies <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2935">#2935</a> (milenkovicm)</p></li>
+<li><p>minor: Add ASOF JOIN test <a class="reference external" href="https://github.com/apache/datafusion-ballista/pull/2934">#2934</a> (milenkovicm)</p></li>
+</ul>
+<section id="credits">
+<h2>Credits<a class="headerlink" href="#credits" title="Link to this heading">#</a></h2>
+<p>Thank you to everyone who contributed to this release. Here is a breakdown of commits (PRs merged) per contributor. A PR with commits from more than one person counts for each of them.</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>    <span class="mi">88</span>	<span class="n">dependabot</span><span class="p">[</span><span class="n">bot</span><span class="p">]</span>
+    <span class="mi">86</span>	<span class="n">Andy</span> <span class="n">Grove</span>
+    <span class="mi">14</span>	<span class="n">Marko</span> <span class="n">Milenković</span>
+    <span class="mi">10</span>	<span class="n">NoahKusaba</span>
+     <span class="mi">9</span>	<span class="n">Ville</span> <span class="n">Brofeldt</span>
+     <span class="mi">7</span>	<span class="n">ump45nose</span>
+     <span class="mi">6</span>	<span class="n">Akshay</span> <span class="n">Chitneni</span>
+     <span class="mi">5</span>	<span class="n">Richard</span> <span class="n">Durkee</span>
+     <span class="mi">4</span>	<span class="n">Vikrant</span> <span class="n">Mehta</span>
+     <span class="mi">4</span>	<span class="n">goingforstudying</span><span class="o">-</span><span class="n">ctrl</span>
+     <span class="mi">3</span>	<span class="n">Bharadwaj</span> <span class="n">Pendyala</span>
+     <span class="mi">3</span>	<span class="n">Samuel</span> <span class="n">James</span>
+     <span class="mi">3</span>	<span class="n">Xuanyi</span> <span class="n">Li</span>
+     <span class="mi">2</span>	<span class="n">Bodor</span> <span class="n">Laszlo</span>
+     <span class="mi">2</span>	<span class="n">Cestercian</span>
+     <span class="mi">2</span>	<span class="n">Ethan</span> <span class="n">Woodbury</span>
+     <span class="mi">2</span>	<span class="n">Vladimir</span> <span class="n">Petrzhikovskii</span>
+     <span class="mi">2</span>	<span class="n">ZIHAN</span> <span class="n">DAI</span>
+     <span class="mi">1</span>	<span class="n">AHMED</span> <span class="n">YOUNIS</span>
+     <span class="mi">1</span>	<span class="n">Abhinav</span> <span class="n">Gautam</span>
+     <span class="mi">1</span>	<span class="n">Bhargava</span> <span class="n">Vadlamani</span>
+     <span class="mi">1</span>	<span class="n">Brent</span> <span class="n">Gardner</span>
+     <span class="mi">1</span>	<span class="n">Dan</span>
+     <span class="mi">1</span>	<span class="n">DeviousCardi</span>
+     <span class="mi">1</span>	<span class="n">Isaac</span> <span class="n">Emmanuel</span>
+     <span class="mi">1</span>	<span class="n">Mason</span> <span class="n">Kong</span>
+     <span class="mi">1</span>	<span class="n">Tim</span> <span class="n">Saucer</span>
+</pre></div>
+</div>
+<p>Thank you also to everyone who contributed in other ways such as filing issues, reviewing PRs, and providing feedback on this release.</p>
+</section>
+</section>
+
+
+                </article>
+              
+              
+              
+              
+              
+                <footer class="prev-next-footer d-print-none">
+                  
+<div class="prev-next-area">
+    <a class="left-prev"
+       href="index.html"
+       title="previous page">
+      <i class="fa-solid fa-angle-left"></i>
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">previous</p>
+        <p class="prev-next-title">Changelog</p>
+      </div>
+    </a>
+    <a class="right-next"
+       href="55.0.0.html"
+       title="next page">
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">next</p>
+        <p class="prev-next-title">Apache DataFusion Ballista 55.0.0 Changelog</p>
+      </div>
+      <i class="fa-solid fa-angle-right"></i>
+    </a>
+</div>
+                </footer>
+              
+            </div>
+            
+            
+              
+                <dialog id="pst-secondary-sidebar-modal" tabindex="-1"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+
+
+  <div class="sidebar-secondary-item">
+<div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
+    <i class="fa-solid fa-list"></i> On this page
+  </div>
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#credits">Credits</a></li>
+</ul>
+  </nav></div>
+
+  <div class="sidebar-secondary-item">
+
+  
+  <div class="tocsection editthispage">
+    <a href="https://github.com/apache/datafusion-ballista/edit/main/docs/source/changelog/56.0.0.md">
+      <i class="fa-solid fa-pencil"></i>
+      
+      
+        
+          Edit on GitHub
+        
+      
+    </a>
+  </div>
+</div>
+
+  <div class="sidebar-secondary-item">
+
+  <div class="tocsection sourcelink">
+    <a href="../_sources/changelog/56.0.0.md.txt">
+      <i class="fa-solid fa-file-lines"></i> Show Source
+    </a>
+  </div>
+</div>
+
+</div></div>
+              
+            
+          </div>
+          <footer class="bd-footer-content">
+            
+          </footer>
+        
+      </main>
+    </div>
+  </div>
+  
+  <!-- Scripts loaded after <body> so the DOM is not blocked -->
+  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+
+<!-- Based on pydata_sphinx_theme/footer.html -->
+<footer class="footer mt-5 mt-md-0">
+  <div class="container">
+    
+    <div class="footer-item">
+      <p>Apache DataFusion Ballista, Arrow Ballista, Apache, the Apache feather logo, and the Apache DataFusion Ballista project logo</p>
+      <p>are either registered trademarks or trademarks of The Apache Software Foundation in the United States and other countries.</p>
+    </div>
+  </div>
+</footer>
+
+
+  </body>
+</html>
