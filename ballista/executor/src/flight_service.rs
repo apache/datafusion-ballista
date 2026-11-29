@@ -222,6 +222,9 @@ impl ResultBackend for LocalDiskBackend {
                     let flight_data_stream = FlightDataEncoderBuilder::new()
                         .with_schema(schema)
                         .with_options(write_options)
+                        // Keep dictionary columns dictionary-encoded, as the
+                        // schema sent first declares them.
+                        .with_dictionary_handling(DictionaryHandling::Resend)
                         .build(stream)
                         .map_err(|err| Status::from_error(Box::new(err)));
 
@@ -278,6 +281,7 @@ impl ResultBackend for LocalDiskBackend {
                 let flight_data_stream = FlightDataEncoderBuilder::new()
                     .with_schema(schema)
                     .with_options(write_options)
+                    .with_dictionary_handling(DictionaryHandling::Resend)
                     .build(ReceiverStream::new(rx))
                     .map_err(|err| Status::from_error(Box::new(err)));
 
