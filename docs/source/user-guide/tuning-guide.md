@@ -298,6 +298,18 @@ sooner, or raise it to keep more data in memory and reduce spill I/O. Setting it
 to `0` removes the budget entirely and is safe only with a bounded memory pool
 (see the warning above).
 
+When memory allows, the writer instead splits each batch's rows by partition as
+it arrives, which is faster than gathering them at spill or write time but
+holds a partly filled batch for every output partition. It does so only if
+every column is a primitive, `Utf8View` or `BinaryView` type, and those
+batches fit within 64 MiB, a quarter of the per-task budget and a quarter of
+the input's share of the pool's free memory.
+
+Whether or not the writer splits, the partition sizes it reports to AQE, and
+its `spill_bytes` metric, count the bytes rows use rather than the memory
+allocated for them, so they can be smaller than in earlier releases. If you tuned `ballista.optimizer.broadcast_join_threshold_bytes`
+against the old sizes, check it again.
+
 The following session-level keys tune its behavior:
 
 <!-- BEGIN GENERATED CONFIG REFERENCE prefix=ballista.shuffle.sort_based. -->
