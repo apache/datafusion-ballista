@@ -487,7 +487,8 @@ python3<span class="w"> </span>run.py<span class="w"> </span>--engine<span class
 </pre></div>
 </div>
 <p>The settings above are in <code class="docutils literal notranslate"><span class="pre">benchmarks/cluster/conf/spark.conf</span></code>. The driver runs
-<code class="docutils literal notranslate"><span class="pre">spark/tpcbench.py</span></code> in client mode in a Kubernetes Job, and Spark starts the
+<a class="reference external" href="https://github.com/apache/datafusion-ballista/blob/main/benchmarks/cluster/spark/tpcbench.py"><code class="docutils literal notranslate"><span class="pre">benchmarks/cluster/spark/tpcbench.py</span></code></a>
+in client mode in a Kubernetes Job, and Spark starts the
 executors with a volume each for shuffle files, from the storage class in
 <code class="docutils literal notranslate"><span class="pre">cluster.toml</span></code>.</p>
 </section>
