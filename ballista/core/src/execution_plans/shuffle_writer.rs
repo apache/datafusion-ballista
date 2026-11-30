@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::JobId;
+use crate::column_range::ColumnRange;
+use crate::config::BallistaConfig;
 use crate::error::BallistaError;
 use crate::execution_plans::{
     ObservedWindowState, OrderedRangeRepartitionExec, PartitionedBoundedWindowAggExec,
@@ -50,8 +52,6 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
-use datafusion::logical_expr::Accumulator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::memory::MemoryStream;
@@ -347,97 +347,30 @@ impl Handoff {
 }
 
 /// Per-column statistics over everything a writer wrote: a logical null count
-/// for every column, a minimum and maximum for the hash key columns
-/// [`has_min_max`] accepts, plus a HyperLogLog distinct-count sketch for the
-/// columns chosen by [`sketched_columns`]. Clones share the totals, so the executor can read them
-/// from its copy of the writer once the task has finished.
+/// for every column, plus a range and a HyperLogLog distinct-count sketch of
+/// the [`hash_key_columns`]. Clones share the totals, so the executor can read
+/// them from its copy of the writer once the task has finished.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ColumnStatsCollector(Arc<Mutex<ColumnStatsTotals>>);
 
 #[derive(Debug, Default)]
 struct ColumnStatsTotals {
     null_counts: Vec<u64>,
-    /// The columns that get a minimum and maximum.
-    min_max_columns: Vec<usize>,
-    /// One per written column, set by the first stream counted.
-    min_max: Vec<MinMax>,
+    /// The columns that get a range.
+    range_columns: Vec<usize>,
+    /// One per written column, taken from the first stream to finish.
+    ranges: Vec<Option<ColumnRange>>,
     /// `(column index, sketch)` for each sketched column.
     sketches: Vec<(usize, HyperLogLogUnion)>,
 }
 
-/// A column's running minimum and maximum, `None` if it has none.
-type MinMax = Option<(MinAccumulator, MaxAccumulator)>;
-
-/// Whether a column of `data_type` gets a minimum and maximum. Strings, binary
-/// and floating point columns don't.
-pub(crate) fn has_min_max(data_type: &DataType) -> bool {
-    data_type.is_integer()
-        || matches!(
-            data_type,
-            DataType::Boolean
-                | DataType::Date32
-                | DataType::Date64
-                | DataType::Timestamp(_, _)
-                | DataType::Decimal32(_, _)
-                | DataType::Decimal64(_, _)
-                | DataType::Decimal128(_, _)
-                | DataType::Decimal256(_, _)
-        )
-}
-
-fn new_min_max(data_type: &DataType) -> MinMax {
-    if !has_min_max(data_type) {
-        return None;
-    }
-    Some((
-        MinAccumulator::try_new(data_type).ok()?,
-        MaxAccumulator::try_new(data_type).ok()?,
-    ))
-}
-
-/// A [`MinMax`] per column of `types`, empty except for `columns`.
-fn new_min_maxes(types: &[DataType], columns: &[usize]) -> Vec<MinMax> {
-    types
-        .iter()
-        .enumerate()
-        .map(|(i, data_type)| {
-            if columns.contains(&i) {
-                new_min_max(data_type)
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// Folds `other` into `total`, dropping the column's range if they don't
-/// combine.
-fn merge_min_max(total: &mut MinMax, other: &mut MinMax) {
-    let (Some((total_min, total_max)), Some((min, max))) =
-        (total.as_mut(), other.as_mut())
-    else {
-        return;
-    };
-    let merged = (|| -> Result<()> {
-        total_min.update_batch(&[min.evaluate()?.to_array()?])?;
-        total_max.update_batch(&[max.evaluate()?.to_array()?])
-    })();
-    if merged.is_err() {
-        *total = None;
-    }
-}
-
-/// The columns a writer sketches: the plain column references among the hash
-/// partitioning expressions, which are the join and grouping keys downstream
-/// of the shuffle. Nothing is sketched for other partitionings or when
-/// `enabled` is false.
-pub(crate) fn sketched_columns(partitioning: &Partitioning, enabled: bool) -> Vec<usize> {
+/// The plain column references among the hash partitioning expressions, which
+/// are the join and grouping keys downstream of the shuffle. None for other
+/// partitionings.
+pub(crate) fn hash_key_columns(partitioning: &Partitioning) -> Vec<usize> {
     let Partitioning::Hash(exprs, _) = partitioning else {
         return vec![];
     };
-    if !enabled {
-        return vec![];
-    }
     let mut columns: Vec<usize> = exprs
         .iter()
         .filter_map(|expr| expr.downcast_ref::<Column>().map(Column::index))
@@ -448,25 +381,32 @@ pub(crate) fn sketched_columns(partitioning: &Partitioning, enabled: bool) -> Ve
 }
 
 impl ColumnStatsCollector {
-    /// Clears the totals and sizes them for `num_columns` columns, keeping a
-    /// minimum and maximum of the ones in `min_max_columns` and sketching the
-    /// ones in `sketched` at `precision`.
+    /// Clears the totals for `num_columns` columns of output partitioned by
+    /// `partitioning`, keeping the ranges and sketches `config` enables.
+    /// Ranges are only kept for the adaptive planner, which reads them.
     pub(crate) fn reset(
         &self,
         num_columns: usize,
-        min_max_columns: &[usize],
-        sketched: &[usize],
-        precision: u8,
+        partitioning: &Partitioning,
+        config: &BallistaConfig,
     ) {
+        let keys = hash_key_columns(partitioning);
+        let ranged =
+            config.shuffle_collect_min_max() && config.adaptive_query_planner_enabled();
+        let sketched = config.shuffle_collect_distinct_counts();
+        let precision = config.shuffle_collect_distinct_counts_precision();
         if let Ok(mut totals) = self.0.lock() {
             *totals = ColumnStatsTotals {
                 null_counts: vec![0; num_columns],
-                min_max_columns: min_max_columns.to_vec(),
-                min_max: Vec::new(),
-                sketches: sketched
-                    .iter()
-                    .map(|&column| (column, HyperLogLogUnion::new(precision)))
-                    .collect(),
+                range_columns: if ranged { keys.clone() } else { vec![] },
+                ranges: vec![],
+                sketches: if sketched {
+                    keys.iter()
+                        .map(|&column| (column, HyperLogLogUnion::new(precision)))
+                        .collect()
+                } else {
+                    vec![]
+                },
             };
         }
     }
@@ -485,34 +425,37 @@ impl ColumnStatsCollector {
     ) -> SendableRecordBatchStream {
         let num_columns =
             stream.schema().fields().len() - usize::from(ignored_column.is_some());
-        let written_types: Vec<DataType> = stream
+        let (sketches, range_columns): (Vec<_>, Vec<usize>) = self
+            .0
+            .lock()
+            .map(|totals| {
+                let sketches = totals
+                    .sketches
+                    .iter()
+                    .map(|(column, total)| (*column, HyperLogLog::new(total.precision())))
+                    .collect();
+                (sketches, totals.range_columns.clone())
+            })
+            .unwrap_or_default();
+        let ranges = stream
             .schema()
             .fields()
             .iter()
             .enumerate()
             .filter(|(i, _)| Some(*i) != ignored_column)
-            .map(|(_, field)| field.data_type().clone())
-            .collect();
-        let mut min_max_columns = Vec::new();
-        let sketches = self
-            .0
-            .lock()
-            .map(|mut totals| {
-                min_max_columns.clone_from(&totals.min_max_columns);
-                if totals.min_max.is_empty() {
-                    totals.min_max = new_min_maxes(&written_types, &min_max_columns);
+            .enumerate()
+            .map(|(written, (_, field))| {
+                if range_columns.contains(&written) {
+                    ColumnRange::new(field.data_type())
+                } else {
+                    None
                 }
-                totals
-                    .sketches
-                    .iter()
-                    .map(|(column, total)| (*column, HyperLogLog::new(total.precision())))
-                    .collect()
             })
-            .unwrap_or_default();
+            .collect();
         Box::pin(ColumnStatsStream {
             input: stream,
             null_counts: vec![0; num_columns],
-            min_max: new_min_maxes(&written_types, &min_max_columns),
+            ranges,
             ignored_column,
             sketches,
             hashes: Vec::new(),
@@ -529,8 +472,8 @@ impl ColumnStatsCollector {
     }
 
     /// The totals in the form the executor reports to the scheduler: one
-    /// entry per column, with a minimum and maximum on each column that has
-    /// them and an HLL sketch on each sketched column.
+    /// entry per column, with a range on each column that has one and an HLL
+    /// sketch on each sketched column.
     pub(crate) fn task_column_stats(&self) -> Vec<TaskColumnStats> {
         let Ok(mut totals) = self.0.lock() else {
             return vec![];
@@ -547,18 +490,8 @@ impl ColumnStatsCollector {
                 max_value: None,
             })
             .collect();
-        for (entry, min_max) in stats.iter_mut().zip(totals.min_max.iter_mut()) {
-            let Some((min, max)) = min_max else {
-                continue;
-            };
-            let (Ok(min), Ok(max)) = (min.evaluate(), max.evaluate()) else {
-                continue;
-            };
-            let encoded = (
-                datafusion_proto_common::ScalarValue::try_from(&min),
-                datafusion_proto_common::ScalarValue::try_from(&max),
-            );
-            if let (Ok(min), Ok(max)) = encoded {
+        for (entry, range) in stats.iter_mut().zip(totals.ranges.iter_mut()) {
+            if let Some((min, max)) = range.as_mut().and_then(ColumnRange::to_proto) {
                 entry.min_value = Some(min);
                 entry.max_value = Some(max);
             }
@@ -579,10 +512,10 @@ impl ColumnStatsCollector {
 struct ColumnStatsStream {
     input: SendableRecordBatchStream,
     null_counts: Vec<u64>,
+    /// One per counted column, `None` for a column without a range.
+    ranges: Vec<Option<ColumnRange>>,
     /// A column of `input` that isn't counted, see [`ColumnStatsCollector::count`].
     ignored_column: Option<usize>,
-    /// One per counted column.
-    min_max: Vec<MinMax>,
     sketches: Vec<(usize, HyperLogLog)>,
     /// Scratch space for hashing a column.
     hashes: Vec<u64>,
@@ -606,14 +539,12 @@ impl Stream for ColumnStatsStream {
             for (slot, column) in this.null_counts.iter_mut().zip(&counted) {
                 *slot += column.logical_null_count() as u64;
             }
-            for (slot, column) in this.min_max.iter_mut().zip(&counted) {
-                if let Some((min, max)) = slot {
-                    let updated = min
-                        .update_batch(&[Arc::clone(*column)])
-                        .and_then(|_| max.update_batch(&[Arc::clone(*column)]));
-                    if let Err(e) = updated {
-                        return Poll::Ready(Some(Err(e)));
-                    }
+            // A range is only a hint, so one that can't be updated is dropped.
+            for (slot, column) in this.ranges.iter_mut().zip(&counted) {
+                if let Some(range) = slot
+                    && range.update(column).is_err()
+                {
+                    *slot = None;
                 }
             }
             for (column, sketch) in this.sketches.iter_mut() {
@@ -638,8 +569,20 @@ impl Drop for ColumnStatsStream {
             for (slot, n) in total.null_counts.iter_mut().zip(&self.null_counts) {
                 *slot += n;
             }
-            for (slot, min_max) in total.min_max.iter_mut().zip(self.min_max.iter_mut()) {
-                merge_min_max(slot, min_max);
+            if total.ranges.is_empty() {
+                total.ranges = std::mem::take(&mut self.ranges);
+            } else {
+                // The task's range is exact only if every stream kept its own.
+                for (slot, range) in total.ranges.iter_mut().zip(self.ranges.iter_mut()) {
+                    let merged = match (slot.as_mut(), range.as_mut()) {
+                        (Some(slot), Some(range)) => slot.merge(range).is_ok(),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !merged {
+                        *slot = None;
+                    }
+                }
             }
             for ((_, slot), (_, sketch)) in total.sketches.iter_mut().zip(&self.sketches)
             {
@@ -997,12 +940,8 @@ impl ShuffleWriterExec {
             let channel_capacity = config.shuffle_writer_channel_capacity();
             column_stats.reset(
                 plan.schema().fields().len(),
-                &sketched_columns(plan.properties().output_partitioning(), true),
-                &sketched_columns(
-                    plan.properties().output_partitioning(),
-                    config.shuffle_collect_distinct_counts(),
-                ),
-                config.shuffle_collect_distinct_counts_precision(),
+                plan.properties().output_partitioning(),
+                &config,
             );
 
             // Passthrough shuffle: drain each of the child's output
@@ -1839,9 +1778,9 @@ mod tests {
         Ok(())
     }
 
-    // Only plain column references among hash keys are sketched, once each.
+    // Only plain column references among hash keys count, once each.
     #[test]
-    fn sketched_columns_are_the_hash_key_columns() {
+    fn hash_key_columns_are_the_plain_column_keys() {
         use datafusion::physical_expr::expressions::{BinaryExpr, lit};
         let b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
         let a_plus_one: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
@@ -1850,9 +1789,8 @@ mod tests {
             lit(1),
         ));
         let hash = Partitioning::Hash(vec![b.clone(), a_plus_one, b], 4);
-        assert_eq!(sketched_columns(&hash, true), vec![1]);
-        assert!(sketched_columns(&hash, false).is_empty());
-        assert!(sketched_columns(&Partitioning::RoundRobinBatch(4), true).is_empty());
+        assert_eq!(hash_key_columns(&hash), vec![1]);
+        assert!(hash_key_columns(&Partitioning::RoundRobinBatch(4)).is_empty());
     }
 
     // Null counts are summed over every partition the task drains, per column
@@ -1956,16 +1894,6 @@ mod tests {
         );
         assert!(stats[1].min_value.is_none() && stats[1].max_value.is_none());
         Ok(())
-    }
-
-    #[test]
-    fn min_max_skips_strings_binary_and_floats() {
-        for data_type in [DataType::Int32, DataType::UInt64, DataType::Date32] {
-            assert!(has_min_max(&data_type), "{data_type}");
-        }
-        for data_type in [DataType::Utf8, DataType::Binary, DataType::Float64] {
-            assert!(!has_min_max(&data_type), "{data_type}");
-        }
     }
 
     // The sketch is made at the precision the session asks for.

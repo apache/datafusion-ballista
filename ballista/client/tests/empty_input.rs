@@ -22,11 +22,16 @@ mod common;
 #[cfg(test)]
 #[cfg(feature = "standalone")]
 mod empty_input {
-    use crate::common::{ballista_state, collect_lines, register_csv_tables};
+    use crate::common::{
+        ballista_state, collect_lines, collect_text, register_csv_tables,
+    };
     use ballista::prelude::SessionContextExt;
-    use ballista_core::config::BALLISTA_ADAPTIVE_PLANNER_ENABLED;
+    use ballista_core::config::{
+        BALLISTA_ADAPTIVE_PLANNER_ENABLED, BALLISTA_BROADCAST_JOIN_THRESHOLD_BYTES,
+    };
     use datafusion::prelude::SessionContext;
     use std::io::Write;
+    use std::ops::Range;
     use std::path::Path;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -38,18 +43,20 @@ mod empty_input {
         let sql = "SELECT c.id, e.id AS other FROM customers c \
                    LEFT JOIN empty e ON e.email = c.email ORDER BY c.id";
         let dir = TempDir::new().unwrap();
-        for (name, rows) in [("customers", 100), ("empty", 0)] {
-            let table = dir.path().join(name);
-            std::fs::create_dir(&table).unwrap();
-            let mut out = std::fs::File::create(table.join("part-0.csv")).unwrap();
-            writeln!(out, "id,email").unwrap();
-            for id in 0..rows {
-                writeln!(out, "{id},user{id}@example.com").unwrap();
-            }
-        }
-        let reference =
-            context(dir.path(), (BALLISTA_ADAPTIVE_PLANNER_ENABLED, "false")).await;
-        let ctx = context(dir.path(), (BALLISTA_ADAPTIVE_PLANNER_ENABLED, "true")).await;
+        write_tables(dir.path(), &[("customers", 0..100), ("empty", 0..0)]);
+        let tables = ["customers", "empty"];
+        let reference = context(
+            dir.path(),
+            &tables,
+            &[(BALLISTA_ADAPTIVE_PLANNER_ENABLED, "false")],
+        )
+        .await;
+        let ctx = context(
+            dir.path(),
+            &tables,
+            &[(BALLISTA_ADAPTIVE_PLANNER_ENABLED, "true")],
+        )
+        .await;
 
         let expected = collect_lines(&reference, sql).await;
         let actual =
@@ -59,11 +66,62 @@ mod empty_input {
         assert_eq!(actual, expected);
     }
 
-    /// A standalone cluster over [`ballista_state`] with `option`, with the
-    /// tables in `dir` registered, that plans every hash join as partitioned.
-    async fn context(dir: &Path, option: (&str, &str)) -> SessionContext {
-        let state = ballista_state(&[
-            option,
+    /// An inner join whose key ranges, measured on the finished shuffles of
+    /// both sides, don't overlap is replaced by an empty result, and still
+    /// returns the same rows as the static planner.
+    #[tokio::test]
+    async fn join_on_disjoint_key_ranges_is_skipped() {
+        let sql = "SELECT e.id, l.id AS other FROM early e JOIN late l ON e.id = l.id";
+        let dir = TempDir::new().unwrap();
+        write_tables(dir.path(), &[("early", 0..100), ("late", 1000..1100)]);
+        let tables = ["early", "late"];
+        let shuffled = (BALLISTA_BROADCAST_JOIN_THRESHOLD_BYTES, "0");
+        let reference = context(
+            dir.path(),
+            &tables,
+            &[(BALLISTA_ADAPTIVE_PLANNER_ENABLED, "false"), shuffled],
+        )
+        .await;
+        let ctx = context(
+            dir.path(),
+            &tables,
+            &[(BALLISTA_ADAPTIVE_PLANNER_ENABLED, "true"), shuffled],
+        )
+        .await;
+
+        assert!(collect_lines(&reference, sql).await.is_empty());
+        assert!(collect_lines(&ctx, sql).await.is_empty());
+
+        let plan = collect_text(&ctx, &format!("EXPLAIN ANALYZE {sql}")).await;
+        assert!(plan.contains("EmptyExec"), "join was not skipped:\n{plan}");
+        assert!(
+            !plan.contains("HashJoinExec"),
+            "join was not skipped:\n{plan}"
+        );
+    }
+
+    /// Writes each of `tables` to `dir` as CSV of `(id, email)` rows, one per id.
+    fn write_tables(dir: &Path, tables: &[(&str, Range<i32>)]) {
+        for (name, ids) in tables {
+            let table = dir.join(name);
+            std::fs::create_dir(&table).unwrap();
+            let mut out = std::fs::File::create(table.join("part-0.csv")).unwrap();
+            writeln!(out, "id,email").unwrap();
+            for id in ids.clone() {
+                writeln!(out, "{id},user{id}@example.com").unwrap();
+            }
+        }
+    }
+
+    /// A standalone cluster over [`ballista_state`] with `options`, with the
+    /// `tables` in `dir` registered, that plans every hash join as partitioned.
+    async fn context(
+        dir: &Path,
+        tables: &[&str],
+        options: &[(&str, &str)],
+    ) -> SessionContext {
+        let mut all_options = options.to_vec();
+        all_options.extend([
             (
                 "datafusion.optimizer.hash_join_single_partition_threshold",
                 "0",
@@ -73,8 +131,9 @@ mod empty_input {
                 "0",
             ),
         ]);
+        let state = ballista_state(&all_options);
         let ctx = SessionContext::standalone_with_state(state).await.unwrap();
-        register_csv_tables(&ctx, dir, &["customers", "empty"]).await;
+        register_csv_tables(&ctx, dir, tables).await;
         ctx
     }
 }

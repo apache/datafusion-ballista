@@ -17,10 +17,8 @@
 
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{ColumnStatistics, DataFusionError, ScalarValue};
+use datafusion::common::{ColumnStatistics, DataFusionError};
 use datafusion::config::ConfigOptions;
-use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
-use datafusion::logical_expr::Accumulator;
 use datafusion::physical_optimizer::aggregate_statistics::AggregateStatistics;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::TryInto;
@@ -37,6 +35,7 @@ use log::{debug, warn};
 use std::fmt::Display;
 
 use crate::cache::is_external_stage_id;
+use ballista_core::column_range::ColumnRange;
 use ballista_core::error::{BallistaError, Result};
 use ballista_core::execution_plans::{
     PipelinedShuffleWriterExec, RangeShuffleWriterExec, ShuffleReaderExec,
@@ -657,83 +656,35 @@ impl Debug for ResolvedStage {
     }
 }
 
-/// One column's distinct-count sketches, merged over a stage's successful
-/// tasks.
-enum MergedSketch {
+/// One column's statistic, merged over a stage's successful tasks.
+enum MergedStat<T> {
     /// No successful task has been added yet.
     Empty,
-    Merged(HyperLogLogUnion),
-    /// Some task didn't sketch the column, so the stage has no distinct count
-    /// for it.
+    Merged(T),
+    /// Some task didn't report the statistic, or reported one that doesn't
+    /// merge with the others, so the stage has none for it.
     Unavailable,
 }
 
-impl MergedSketch {
-    /// Folds in one more successful task's sketch of the column, `None` if
-    /// the task didn't make one.
-    fn add(&mut self, sketch: Option<HyperLogLog>) {
-        *self = match (std::mem::replace(self, Self::Unavailable), sketch) {
-            (Self::Empty, Some(sketch)) => {
-                let mut union = HyperLogLogUnion::new(sketch.precision());
-                union.update(&sketch);
-                Self::Merged(union)
-            }
-            (Self::Merged(mut union), Some(sketch)) => {
-                union.update(&sketch);
-                Self::Merged(union)
+impl<T> MergedStat<T> {
+    /// Folds in one more successful task's statistic, `None` if the task didn't
+    /// report one. `merge` returns whether it could merge the two.
+    fn add<S: Into<T>>(
+        &mut self,
+        stat: Option<S>,
+        merge: impl FnOnce(&mut T, S) -> bool,
+    ) {
+        *self = match (std::mem::replace(self, Self::Unavailable), stat) {
+            (Self::Empty, Some(stat)) => Self::Merged(stat.into()),
+            (Self::Merged(mut merged), Some(stat)) => {
+                if merge(&mut merged, stat) {
+                    Self::Merged(merged)
+                } else {
+                    Self::Unavailable
+                }
             }
             _ => Self::Unavailable,
         };
-    }
-}
-
-/// One column's minimum and maximum, merged over a stage's successful tasks.
-enum MergedRange {
-    /// No successful task has been added yet.
-    Empty,
-    Merged(MinAccumulator, MaxAccumulator),
-    /// Some task didn't report the column's range, or reported one that
-    /// doesn't combine with the others, so the stage has none for it.
-    Unavailable,
-}
-
-impl MergedRange {
-    /// Folds in one more successful task's `(min, max)` of the column, `None`
-    /// if the task didn't report one.
-    fn add(&mut self, range: Option<(ScalarValue, ScalarValue)>) {
-        let merged = match (std::mem::replace(self, Self::Unavailable), range) {
-            (Self::Empty, Some((min, max))) => MinAccumulator::try_new(&min.data_type())
-                .and_then(|min_acc| {
-                    Ok((min_acc, MaxAccumulator::try_new(&max.data_type())?))
-                })
-                .and_then(|accs| Self::fold(accs, &min, &max)),
-            (Self::Merged(min_acc, max_acc), Some((min, max))) => {
-                Self::fold((min_acc, max_acc), &min, &max)
-            }
-            _ => return,
-        };
-        if let Ok((min_acc, max_acc)) = merged {
-            *self = Self::Merged(min_acc, max_acc);
-        }
-    }
-
-    fn fold(
-        (mut min_acc, mut max_acc): (MinAccumulator, MaxAccumulator),
-        min: &ScalarValue,
-        max: &ScalarValue,
-    ) -> datafusion::common::Result<(MinAccumulator, MaxAccumulator)> {
-        min_acc.update_batch(&[min.to_array()?])?;
-        max_acc.update_batch(&[max.to_array()?])?;
-        Ok((min_acc, max_acc))
-    }
-
-    /// The merged range, `None` if it isn't available or no task saw a value.
-    fn into_range(self) -> Option<(ScalarValue, ScalarValue)> {
-        let Self::Merged(mut min_acc, mut max_acc) = self else {
-            return None;
-        };
-        let (min, max) = (min_acc.evaluate().ok()?, max_acc.evaluate().ok()?);
-        (!min.is_null() && !max.is_null()).then_some((min, max))
     }
 }
 
@@ -815,10 +766,10 @@ impl RunningStage {
             };
             num_columns
         ];
-        let mut sketches: Vec<MergedSketch> =
-            (0..num_columns).map(|_| MergedSketch::Empty).collect();
-        let mut ranges: Vec<MergedRange> =
-            (0..num_columns).map(|_| MergedRange::Empty).collect();
+        let mut sketches: Vec<MergedStat<HyperLogLogUnion>> =
+            (0..num_columns).map(|_| MergedStat::Empty).collect();
+        let mut ranges: Vec<MergedStat<ColumnRange>> =
+            (0..num_columns).map(|_| MergedStat::Empty).collect();
         for info in self.task_infos.iter() {
             let task_status::Status::Successful(task_status) = &info.task_status else {
                 continue;
@@ -826,8 +777,7 @@ impl RunningStage {
             let mut reported = vec![false; num_columns];
             // This task's sketch of each column, if it made one.
             let mut task_sketches: Vec<Option<HyperLogLog>> = vec![None; num_columns];
-            let mut task_ranges: Vec<Option<(ScalarValue, ScalarValue)>> =
-                vec![None; num_columns];
+            let mut task_ranges: Vec<Option<ColumnRange>> = vec![None; num_columns];
             for col_stats in &task_status.task_column_stats {
                 let column = col_stats.column as usize;
                 let Some(slot) = output_column_stats.get_mut(column) else {
@@ -842,16 +792,10 @@ impl RunningStage {
                     .iter()
                     .filter(|sketch| sketch.r#type == SketchType::Hll as i32)
                     .find_map(|sketch| HyperLogLog::from_bytes(&sketch.data));
-                task_ranges[column] = col_stats
-                    .min_value
-                    .as_ref()
-                    .zip(col_stats.max_value.as_ref())
-                    .and_then(|(min, max)| {
-                        Some((
-                            ScalarValue::try_from(min).ok()?,
-                            ScalarValue::try_from(max).ok()?,
-                        ))
-                    });
+                task_ranges[column] = ColumnRange::from_proto(
+                    col_stats.min_value.as_ref(),
+                    col_stats.max_value.as_ref(),
+                );
             }
             for (slot, reported) in output_column_stats.iter_mut().zip(reported) {
                 if !reported {
@@ -859,21 +803,26 @@ impl RunningStage {
                 }
             }
             for (merged, sketch) in sketches.iter_mut().zip(task_sketches) {
-                merged.add(sketch);
+                merged.add(sketch, |union, sketch| {
+                    union.update(&sketch);
+                    true
+                });
             }
             for (merged, range) in ranges.iter_mut().zip(task_ranges) {
-                merged.add(range);
+                merged.add(range, |merged, mut range| merged.merge(&mut range).is_ok());
             }
         }
-        for (slot, range) in output_column_stats.iter_mut().zip(ranges) {
-            if let Some((min, max)) = range.into_range() {
+        for ((slot, sketch), range) in
+            output_column_stats.iter_mut().zip(sketches).zip(ranges)
+        {
+            if let MergedStat::Merged(sketch) = sketch {
+                slot.distinct_count = Precision::Inexact(sketch.count());
+            }
+            if let MergedStat::Merged(mut range) = range
+                && let Some((min, max)) = range.bounds()
+            {
                 slot.min_value = Precision::Exact(min);
                 slot.max_value = Precision::Exact(max);
-            }
-        }
-        for (slot, sketch) in output_column_stats.iter_mut().zip(sketches) {
-            if let MergedSketch::Merged(union) = sketch {
-                slot.distinct_count = Precision::Inexact(union.count());
             }
         }
         output_column_stats
@@ -1816,6 +1765,7 @@ mod tests {
         ColumnSketch, OperatorMetric, SuccessfulTask, TaskColumnStats, TaskStatus,
         operator_metric, task_status,
     };
+    use datafusion::common::ScalarValue;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::prelude::SessionConfig;
     use std::collections::HashMap;
