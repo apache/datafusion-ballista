@@ -81,9 +81,7 @@ FINDINGS_BEGIN = "<!-- BEGIN GENERATED COMPARISON FINDINGS -->"
 FINDINGS_END = "<!-- END GENERATED COMPARISON FINDINGS -->"
 # The README's summary of the speedups over Spark. Only the two numbers are
 # generated, so the wording between them can change without changing this.
-SUMMARY = re.compile(
-    r"\*\*[\d.]+x faster than Spark\*\*([^*]*)\*\*[\d.]+x faster\*\*"
-)
+SUMMARY = re.compile(r"\*\*[\d.]+x faster than Spark\*\*([^*]*)\*\*[\d.]+x faster\*\*")
 
 # The README compares Ballista with Spark. Each series is a result file, how the
 # charts label it and its CSS class, with Spark first as the baseline.
