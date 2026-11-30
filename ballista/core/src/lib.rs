@@ -71,6 +71,7 @@ macro_rules! assert_plan {
 pub mod client;
 /// Connection pool for reusing `BallistaClient` instances across requests.
 pub mod client_pool;
+pub mod column_range;
 /// Configuration options and settings for Ballista components.
 pub mod config;
 /// Error types and result definitions for Ballista operations.

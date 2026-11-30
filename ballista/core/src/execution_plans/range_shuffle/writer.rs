@@ -277,9 +277,8 @@ impl RangeShuffleWriterExec {
             // Range partitioning has no hash keys, so nothing is sketched.
             column_stats.reset(
                 plan.schema().fields().len(),
-                &[],
-                &[],
-                crate::hll::DEFAULT_PRECISION,
+                plan.properties().output_partitioning(),
+                &config,
             );
 
             let num_partitions =
