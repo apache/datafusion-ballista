@@ -23,9 +23,6 @@ Serves query results to clients that cannot reach the executors. It forwards eac
 result fetch to the executor that holds the partition and streams the result back.
 It keeps no state, so replicas are interchangeable.
 
-The scheduler's embedded proxy (`--enable-embedded-flight-proxy`) is deprecated in favor
-of this service and will be removed in 57.0.0.
-
 ## Usage
 
 Point the scheduler at the service:
@@ -93,8 +90,7 @@ Set `RUST_LOG=ballista_core::serving=debug` to log each forwarded fetch.
 
 `ballista_result_service::serve` runs the same service from your own binary. Use it to
 customize the connections to executors, for example for mTLS, with the `use_tls` and
-`override_create_grpc_client_endpoint` fields of `ResultServiceConfig`, which work like
-the same-named `SchedulerConfig` fields do for the embedded proxy:
+`override_create_grpc_client_endpoint` fields of `ResultServiceConfig`:
 
 ```rust
 use ballista_core::extension::EndpointOverrideFn;
@@ -116,9 +112,9 @@ The connections are only encrypted in a build with one of tonic's TLS features, 
 ## Security
 
 The service checks no credentials, and it dials whichever executor address a fetch
-ticket names, so a forged ticket can make it connect to an arbitrary host. The
-scheduler's embedded proxy behaves the same way. Run it only on networks you trust; the
-Kubernetes example restricts what it can reach with a NetworkPolicy.
+ticket names, so a forged ticket can make it connect to an arbitrary host. Run it only
+on networks you trust; the Kubernetes example restricts what it can reach with a
+NetworkPolicy.
 
 [mtls cluster example]: https://github.com/apache/datafusion-ballista/blob/main/examples/examples/mtls-cluster.rs
 [kubernetes deployment guide]: https://datafusion.apache.org/ballista/user-guide/deployment/kubernetes.html#serving-results-to-clients-outside-the-cluster

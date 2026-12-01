@@ -22,7 +22,6 @@ use crate::error::BallistaError;
 use crate::extension::{
     BallistaConfigGrpcEndpoint, BallistaGrpcMetadataInterceptor, SessionConfigExt,
 };
-use crate::serde::protobuf::get_job_status_result::FlightProxy;
 use crate::serde::protobuf::{
     CancelJobParams, ExecuteQueryParams, GetJobStatusParams, GetJobStatusResult,
     KeyValuePair, PartitionLocation, execute_query_params::Query, execute_query_result,
@@ -567,8 +566,7 @@ async fn cancel_job(scheduler: &mut SchedulerClient, job_id: &str) {
 #[derive(Clone)]
 struct PipelinedFetch {
     max_message_size: usize,
-    scheduler_url: String,
-    flight_proxy: Option<FlightProxy>,
+    flight_endpoint: Option<String>,
     customize_endpoint: Option<Arc<BallistaConfigGrpcEndpoint>>,
     use_tls: bool,
     io_retries_times: u8,
@@ -581,8 +579,8 @@ struct PipelinedFetch {
 /// has been read, so the partitions must be read concurrently rather than
 /// one after another.
 ///
-/// One connection is opened per executor (or per proxy) and every partition
-/// it serves is multiplexed over it. If `failure` reports that the job
+/// One connection is opened per executor (or per result service) and every
+/// partition it serves is multiplexed over it. If `failure` reports that the job
 /// failed, the stream ends with that error. If the stream is dropped before
 /// it ends, the job is cancelled through `scheduler`.
 fn pipelined_results(
@@ -611,8 +609,7 @@ fn pipelined_results(
         let endpoint = get_client_host_port(
             &location.executor_meta.host,
             location.executor_meta.port,
-            &fetch.scheduler_url,
-            &fetch.flight_proxy,
+            fetch.flight_endpoint.as_deref(),
         )?;
         by_endpoint.entry(endpoint).or_default().push(location);
     }
@@ -931,7 +928,7 @@ async fn execute_query_pull(
     loop {
         let GetJobStatusResult {
             status,
-            flight_proxy,
+            flight_endpoint,
         } = scheduler
             .get_job_status(GetJobStatusParams {
                 job_id: job_id.clone().into(),
@@ -983,8 +980,7 @@ async fn execute_query_pull(
                     pipelined_output_locations,
                     PipelinedFetch {
                         max_message_size,
-                        scheduler_url,
-                        flight_proxy,
+                        flight_endpoint,
                         customize_endpoint,
                         use_tls,
                         io_retries_times,
@@ -1050,8 +1046,7 @@ async fn execute_query_pull(
                         partition,
                         max_message_size,
                         true,
-                        scheduler_url.clone(),
-                        flight_proxy.clone(),
+                        flight_endpoint.clone(),
                         customize_endpoint.clone(),
                         use_tls,
                         io_retries_times,
@@ -1151,7 +1146,7 @@ async fn execute_query_push(
 
         let GetJobStatusResult {
             status,
-            flight_proxy,
+            flight_endpoint,
         } = item;
         let job_id: JobId = status
             .as_ref()
@@ -1204,8 +1199,7 @@ async fn execute_query_push(
                     pipelined_output_locations,
                     PipelinedFetch {
                         max_message_size,
-                        scheduler_url,
-                        flight_proxy,
+                        flight_endpoint,
                         customize_endpoint,
                         use_tls,
                         io_retries_times,
@@ -1270,8 +1264,7 @@ async fn execute_query_push(
                         partition,
                         max_message_size,
                         true,
-                        scheduler_url.clone(),
-                        flight_proxy.clone(),
+                        flight_endpoint.clone(),
                         customize_endpoint.clone(),
                         use_tls,
                         io_retries_times,
@@ -1290,8 +1283,7 @@ async fn execute_query_push(
 fn get_client_host_port(
     executor_host: &str,
     executor_port: u16,
-    scheduler_url: &str,
-    flight_proxy: &Option<FlightProxy>,
+    flight_endpoint: Option<&str>,
 ) -> Result<(String, u16)> {
     fn split_host_port(address: &str) -> Result<(String, u16)> {
         let url: Url = address.parse().map_err(|e| {
@@ -1311,16 +1303,12 @@ fn get_client_host_port(
         Ok((host, port))
     }
 
-    match flight_proxy {
-        Some(FlightProxy::External(address)) => {
-            debug!("Fetching results from external flight proxy: {}", address);
+    match flight_endpoint {
+        Some(address) => {
+            debug!("Fetching results from {address}");
             split_host_port(format!("http://{address}").as_str())
         }
-        Some(FlightProxy::Local(true)) => {
-            debug!("Fetching results from scheduler: {}", scheduler_url);
-            split_host_port(scheduler_url)
-        }
-        Some(FlightProxy::Local(false)) | None => {
+        None => {
             debug!(
                 "Fetching results from executor: {}:{}",
                 executor_host, executor_port
@@ -1334,8 +1322,7 @@ async fn fetch_partition(
     location: PartitionLocation,
     max_message_size: usize,
     flight_transport: bool,
-    scheduler_url: String,
-    flight_proxy: Option<FlightProxy>,
+    flight_endpoint: Option<String>,
     customize_endpoint: Option<Arc<BallistaConfigGrpcEndpoint>>,
     use_tls: bool,
     io_retries_times: u8,
@@ -1353,7 +1340,7 @@ async fn fetch_partition(
     let port = metadata.port as u16;
 
     let (client_host, client_port) =
-        get_client_host_port(host, port, &scheduler_url, &flight_proxy)?;
+        get_client_host_port(host, port, flight_endpoint.as_deref())?;
 
     let mut ballista_client = BallistaClient::try_new(
         client_host.as_str(),
@@ -1392,7 +1379,6 @@ mod test {
         execute_query_push, get_client_host_port, job_submission_request,
     };
     use crate::execution_plans::test_util::int32_batch;
-    use crate::serde::protobuf::get_job_status_result::FlightProxy;
     use crate::serde::protobuf::scheduler_grpc_server::{
         SchedulerGrpc, SchedulerGrpcServer,
     };
@@ -1532,7 +1518,7 @@ mod test {
                     job_id: "push-job".to_owned(),
                     ..Default::default()
                 }),
-                flight_proxy: None,
+                flight_endpoint: None,
             };
             Ok(reporting_version_1(Box::pin(futures::stream::iter([Ok(
                 first_status,
@@ -1844,53 +1830,19 @@ mod test {
 
     #[test]
     fn test_client_host_port() {
-        let scheduler_host = "scheduler";
-        let scheduler_port: u16 = 5000;
-
-        let scheduler_url = format!("http://{scheduler_host}:{scheduler_port}");
         let (executor_host, executor_port) = ("executor", 12345_u16);
 
-        // no flight proxy -> client should fetch results from executor
         assert_eq!(
-            get_client_host_port(executor_host, executor_port, &scheduler_url, &None)
+            get_client_host_port(executor_host, executor_port, None).unwrap(),
+            (executor_host.to_string(), executor_port),
+            "without an advertised endpoint results come from the executor"
+        );
+
+        assert_eq!(
+            get_client_host_port(executor_host, executor_port, Some("results:1234"))
                 .unwrap(),
-            (executor_host.to_string(), executor_port)
-        );
-
-        // same, no flight proxy
-        assert_eq!(
-            get_client_host_port(
-                executor_host,
-                executor_port,
-                &scheduler_url,
-                &Some(FlightProxy::Local(false))
-            )
-            .unwrap(),
-            (executor_host.to_string(), executor_port)
-        );
-
-        // embedded flight proxy on scheduler
-        assert_eq!(
-            get_client_host_port(
-                executor_host,
-                executor_port,
-                &scheduler_url,
-                &Some(FlightProxy::Local(true))
-            )
-            .unwrap(),
-            (scheduler_host.to_string(), scheduler_port)
-        );
-
-        // external proxy
-        assert_eq!(
-            get_client_host_port(
-                executor_host,
-                executor_port,
-                &scheduler_url,
-                &Some(FlightProxy::External("proxy:1234".to_string()))
-            )
-            .unwrap(),
-            ("proxy".to_string(), 1234_u16)
+            ("results".to_string(), 1234_u16),
+            "an advertised endpoint replaces the executor"
         );
     }
 
