@@ -56,6 +56,34 @@ async fn assert_preregistered_table(
     Ok(())
 }
 
+/// Asserts that `datafusion.catalog.create_default_catalog_and_schema` keeps
+/// its value (`true`) after upgrading a state that already has its default
+/// catalog.
+///
+/// Leaving it `false` would send `false` to the scheduler and executors via
+/// `execute_query_params` (issue 2960).
+async fn assert_create_default_catalog_setting(
+    ctx: &SessionContext,
+) -> datafusion::error::Result<()> {
+    let result = ctx
+        .sql("select name, value from information_schema.df_settings where name = 'datafusion.catalog.create_default_catalog_and_schema'")
+        .await?
+        .collect()
+        .await?;
+
+    let expected = [
+        "+------------------------------------------------------+-------+",
+        "| name                                                 | value |",
+        "+------------------------------------------------------+-------+",
+        "| datafusion.catalog.create_default_catalog_and_schema | true  |",
+        "+------------------------------------------------------+-------+",
+    ];
+
+    assert_batches_eq!(expected, &result);
+
+    Ok(())
+}
+
 /// Asserts that `ctx` reports the job name of [`job_name_state`].
 async fn assert_job_name_setting(ctx: &SessionContext) -> datafusion::error::Result<()> {
     let result = ctx
@@ -122,7 +150,8 @@ mod remote {
         let state = crate::state_with_preregistered_table().await;
         let ctx: SessionContext = SessionContext::remote_with_state(&url, state).await?;
 
-        crate::assert_preregistered_table(&ctx).await
+        crate::assert_preregistered_table(&ctx).await?;
+        crate::assert_create_default_catalog_setting(&ctx).await
     }
 }
 
@@ -163,7 +192,8 @@ mod standalone {
         let state = crate::state_with_preregistered_table().await;
         let ctx: SessionContext = SessionContext::standalone_with_state(state).await?;
 
-        crate::assert_preregistered_table(&ctx).await
+        crate::assert_preregistered_table(&ctx).await?;
+        crate::assert_create_default_catalog_setting(&ctx).await
     }
 
     /// A state whose configured default catalog is not already registered still
@@ -180,14 +210,21 @@ mod standalone {
             .clone()
             .with_default_catalog_and_schema("custom", "public");
         *state.config_mut() = config;
-        assert!(state.catalog_list().catalog("custom").is_none());
+        assert_eq!(state.catalog_list().catalog_names(), vec!["datafusion"]);
 
         let ctx: SessionContext = SessionContext::standalone_with_state(state).await?;
-        assert!(
-            ctx.catalog("custom").is_some(),
-            "expected the missing default catalog to be created"
-        );
-        Ok(())
+        let mut catalog_names = ctx.catalog_names();
+        catalog_names.sort();
+        assert_eq!(catalog_names, vec!["custom", "datafusion"]);
+
+        let mut schema_names = ctx
+            .catalog("custom")
+            .expect("expected the missing default catalog to be created")
+            .schema_names();
+        schema_names.sort();
+        assert_eq!(schema_names, vec!["public"]);
+
+        crate::assert_create_default_catalog_setting(&ctx).await
     }
 
     // we testing if we can override default logical codec
