@@ -777,28 +777,14 @@ class TaskId(_message.Message):
     def __init__(self, task_id: _Optional[int] = ..., task_attempt_num: _Optional[int] = ..., global_output_partition_ids: _Optional[_Iterable[int]] = ..., vcores_consumed: _Optional[int] = ...) -> None: ...
 
 class PartitionStats(_message.Message):
-    __slots__ = ("num_rows", "num_batches", "num_bytes", "column_stats")
+    __slots__ = ("num_rows", "num_batches", "num_bytes")
     NUM_ROWS_FIELD_NUMBER: _ClassVar[int]
     NUM_BATCHES_FIELD_NUMBER: _ClassVar[int]
     NUM_BYTES_FIELD_NUMBER: _ClassVar[int]
-    COLUMN_STATS_FIELD_NUMBER: _ClassVar[int]
     num_rows: int
     num_batches: int
     num_bytes: int
-    column_stats: _containers.RepeatedCompositeFieldContainer[ColumnStats]
-    def __init__(self, num_rows: _Optional[int] = ..., num_batches: _Optional[int] = ..., num_bytes: _Optional[int] = ..., column_stats: _Optional[_Iterable[_Union[ColumnStats, _Mapping]]] = ...) -> None: ...
-
-class ColumnStats(_message.Message):
-    __slots__ = ("min_value", "max_value", "null_count", "distinct_count")
-    MIN_VALUE_FIELD_NUMBER: _ClassVar[int]
-    MAX_VALUE_FIELD_NUMBER: _ClassVar[int]
-    NULL_COUNT_FIELD_NUMBER: _ClassVar[int]
-    DISTINCT_COUNT_FIELD_NUMBER: _ClassVar[int]
-    min_value: _datafusion_common_pb2.ScalarValue
-    max_value: _datafusion_common_pb2.ScalarValue
-    null_count: int
-    distinct_count: int
-    def __init__(self, min_value: _Optional[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]] = ..., max_value: _Optional[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]] = ..., null_count: _Optional[int] = ..., distinct_count: _Optional[int] = ...) -> None: ...
+    def __init__(self, num_rows: _Optional[int] = ..., num_batches: _Optional[int] = ..., num_bytes: _Optional[int] = ...) -> None: ...
 
 class OperatorMetricsSet(_message.Message):
     __slots__ = ("metrics",)
