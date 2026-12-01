@@ -133,6 +133,39 @@ As with the scheduler, to keep the executor's own command line, parse
 :start-after: under the License.
 ```
 
+### Custom S3 Credentials
+
+Instead of the ambient AWS credentials or static `s3.access_key_id` / `s3.secret_access_key` session keys, a
+process can supply S3 credentials from its own source, such as a broker or a token exchange. The credentials
+are produced where they are used and refreshed before they expire, so they never travel in session config,
+plans or task properties.
+
+Implement `S3CredentialProvider` and `S3CredentialProviderFactory` from `ballista_core::s3_credentials`, and
+register the factory by name in every process that reads S3: the client, the scheduler and the executors.
+A name can be registered once per process.
+
+```rust
+register_s3_credential_provider_factory("acme", Arc::new(AcmeCredentialFactory))?;
+```
+
+A session then selects the provider, and passes it options:
+
+```sql
+SET s3.credential.provider = 'acme';
+SET s3.credential.option.tenant = 'finance';
+```
+
+A credential is reused until five minutes before its `expiry`, and a credential without an `expiry` is not
+reused. Concurrent requests that need a new credential share one provider call and its outcome.
+
+- A provider that is selected but not registered in a process is an error. It never falls back to the ambient
+  credential chain.
+- `s3.credential.provider` can not be combined with the static `s3.access_key_id`, `s3.secret_access_key` and
+  `s3.session_token` keys.
+- Provider options are asserted by the client. A provider that vends credentials per tenant must authenticate
+  what it is given, not trust a bare `tenant=finance`.
+- Option values are redacted from logs.
+
 ## Custom Physical Plan Nodes
 
 A plan with `ExecutionPlan` nodes of your own can run on a Ballista cluster once the scheduler and the executors have a `physical codec` that serializes them. A node that holds data per partition needs one thing more.

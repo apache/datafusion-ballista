@@ -41,12 +41,14 @@ use object_store::local::LocalFileSystem;
 use object_store::{ClientOptions, ObjectStore};
 use parking_lot::{Mutex, RwLock};
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
 use url::Url;
 
 use crate::extension::SessionConfigExt;
+use crate::s3_credentials::{S3CredentialContext, create_credential_provider};
 use crate::utils::redact_config_value;
 
 /// Custom [SessionConfig] constructor method
@@ -198,10 +200,28 @@ impl CustomObjectStoreRegistry {
             region,
             endpoint,
             allow_http,
+            credential_provider,
+            credential_options,
         } = aws_options;
 
         let bucket_name = Self::get_bucket_name(url)?;
         let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket_name);
+
+        if let Some(provider) = credential_provider {
+            if access_key_id.is_some()
+                || secret_access_key.is_some()
+                || session_token.is_some()
+            {
+                return config_err!(
+                    "s3.credential.provider '{provider}' can not be combined with s3.access_key_id, s3.secret_access_key or s3.session_token"
+                );
+            }
+            builder = builder.with_credentials(create_credential_provider(
+                provider,
+                credential_options,
+                S3CredentialContext::new(bucket_name),
+            )?);
+        }
 
         if let (Some(access_key_id), Some(secret_access_key)) =
             (access_key_id, secret_access_key)
@@ -368,6 +388,22 @@ impl ExtensionOptions for S3Options {
                 let mut c = self.config.write();
                 c.allow_http.set(key, value)?;
             }
+            "credential.provider" => {
+                if value.is_empty() {
+                    return config_err!("s3.credential.provider must not be empty");
+                }
+                self.config.write().credential_provider = Some(value.to_string());
+            }
+            _ if key.starts_with(CREDENTIAL_OPTION_PREFIX) => {
+                let option = &key[CREDENTIAL_OPTION_PREFIX.len()..];
+                if option.is_empty() {
+                    return config_err!("s3.{key} needs an option name");
+                }
+                self.config
+                    .write()
+                    .credential_options
+                    .insert(option.to_string(), value.to_string());
+            }
             _ => {
                 log::warn!("Config value {key} cant be set");
                 return config_err!("Config value \"{}\" not found in S3Options", key);
@@ -413,6 +449,18 @@ impl ExtensionOptions for S3Options {
         c.region.visit(&mut v, "region", "S3 region");
         c.endpoint.visit(&mut v, "endpoint", "S3 Endpoint");
         c.allow_http.visit(&mut v, "allow_http", "S3 Allow Http");
+        c.credential_provider.visit(
+            &mut v,
+            "credential.provider",
+            "Name of the registered S3 credential provider",
+        );
+        for (option, value) in &c.credential_options {
+            v.some(
+                &format!("{CREDENTIAL_OPTION_PREFIX}{option}"),
+                value,
+                "S3 credential provider option",
+            );
+        }
 
         v.0
     }
@@ -435,7 +483,14 @@ struct S3RegistryConfiguration {
     pub endpoint: Option<String>,
     /// Allow HTTP (otherwise will always use https)
     pub allow_http: Option<bool>,
+    /// Name of the registered S3 credential provider
+    pub credential_provider: Option<String>,
+    /// Options handed to the credential provider's factory
+    pub credential_options: BTreeMap<String, String>,
 }
+
+/// `s3.` keys with this prefix are options of the S3 credential provider.
+const CREDENTIAL_OPTION_PREFIX: &str = "credential.option.";
 
 /// Leaves the secret key and session token out, as this is what gets logged.
 impl std::fmt::Debug for S3RegistryConfiguration {
@@ -459,6 +514,15 @@ impl std::fmt::Debug for S3RegistryConfiguration {
             .field("region", &self.region)
             .field("endpoint", &self.endpoint)
             .field("allow_http", &self.allow_http)
+            .field("credential_provider", &self.credential_provider)
+            .field(
+                "credential_options",
+                &self
+                    .credential_options
+                    .keys()
+                    .map(|option| (option, "<redacted>"))
+                    .collect::<BTreeMap<_, _>>(),
+            )
             .finish()
     }
 }
@@ -559,6 +623,143 @@ mod tests {
 
         assert!(!Arc::ptr_eq(&before, &after));
         assert!(format!("{after:?}").contains("eu-west-1"));
+    }
+
+    #[derive(Debug)]
+    struct StubProvider;
+
+    #[async_trait::async_trait]
+    impl crate::s3_credentials::S3CredentialProvider for StubProvider {
+        async fn credentials(
+            &self,
+            _: &S3CredentialContext,
+        ) -> Result<crate::s3_credentials::S3Credentials> {
+            exec_err!("stub provider has no credentials")
+        }
+    }
+
+    struct StubFactory;
+
+    impl crate::s3_credentials::S3CredentialProviderFactory for StubFactory {
+        fn create(
+            &self,
+            _: &BTreeMap<String, String>,
+        ) -> Result<Arc<dyn crate::s3_credentials::S3CredentialProvider>> {
+            Ok(Arc::new(StubProvider))
+        }
+    }
+
+    fn register_stub(name: &str) {
+        crate::s3_credentials::register_s3_credential_provider_factory(
+            name,
+            Arc::new(StubFactory),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn credential_options_survive_the_config_round_trip() {
+        let options = s3_options(&[
+            ("credential.provider", "round-trip"),
+            ("credential.option.tenant", "finance"),
+        ]);
+
+        // The same entries feed propagation to the scheduler and executors.
+        let mut received = S3Options::default();
+        for entry in options.entries() {
+            if let Some(value) = entry.value {
+                let key = entry.key.strip_prefix("s3.").unwrap().to_string();
+                received.set(&key, &value).unwrap();
+            }
+        }
+
+        assert_eq!(
+            received.config.read().credential_options,
+            BTreeMap::from([("tenant".to_string(), "finance".to_string())])
+        );
+        assert_eq!(
+            received.config.read().credential_provider.as_deref(),
+            Some("round-trip")
+        );
+    }
+
+    #[test]
+    fn rejects_empty_credential_provider_and_option_names() {
+        let mut options = S3Options::default();
+
+        assert!(options.set("credential.provider", "").is_err());
+        assert!(options.set("credential.option.", "value").is_err());
+    }
+
+    #[test]
+    fn credential_provider_replaces_the_ambient_chain_for_a_session() {
+        register_stub("store-test-stub");
+        let registry = CustomObjectStoreRegistry::new(s3_options(&[(
+            "credential.provider",
+            "store-test-stub",
+        )]));
+
+        let store = get_store(&registry, "s3://provider-bucket");
+
+        assert!(format!("{store:?}").contains("StubProvider"));
+    }
+
+    #[test]
+    fn unregistered_credential_provider_fails_instead_of_using_ambient_credentials() {
+        let registry = CustomObjectStoreRegistry::new(s3_options(&[(
+            "credential.provider",
+            "store-test-missing",
+        )]));
+
+        let error = registry
+            .get_store(&Url::parse("s3://missing-provider-bucket").unwrap())
+            .unwrap_err();
+
+        assert!(error.to_string().contains("not registered"), "{error}");
+    }
+
+    #[test]
+    fn credential_provider_conflicts_with_static_keys() {
+        register_stub("store-test-conflict");
+        let registry = CustomObjectStoreRegistry::new(s3_options(&[
+            ("credential.provider", "store-test-conflict"),
+            ("access_key_id", "KEY"),
+            ("secret_access_key", "SECRET"),
+        ]));
+
+        let error = registry
+            .get_store(&Url::parse("s3://conflict-bucket").unwrap())
+            .unwrap_err();
+
+        assert!(error.to_string().contains("can not be combined"), "{error}");
+    }
+
+    #[test]
+    fn isolates_s3_stores_by_credential_provider_options() {
+        register_stub("store-test-isolation");
+        let store_for = |tenant: &str| {
+            let registry = CustomObjectStoreRegistry::new(s3_options(&[
+                ("credential.provider", "store-test-isolation"),
+                ("credential.option.tenant", tenant),
+            ]));
+            get_store(&registry, "s3://isolation-bucket")
+        };
+
+        assert!(Arc::ptr_eq(&store_for("finance"), &store_for("finance")));
+        assert!(!Arc::ptr_eq(&store_for("finance"), &store_for("sales")));
+    }
+
+    #[test]
+    fn credential_option_values_are_redacted_in_debug_output() {
+        let options = s3_options(&[
+            ("credential.provider", "redaction"),
+            ("credential.option.token", "TOP_SECRET_VALUE"),
+        ]);
+
+        let debug = format!("{:?}", options.config.read());
+
+        assert!(debug.contains("token"));
+        assert!(!debug.contains("TOP_SECRET_VALUE"), "{debug}");
     }
 
     #[test]
