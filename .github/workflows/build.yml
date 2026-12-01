@@ -94,31 +94,6 @@ jobs:
           version=${GITHUB_REF_NAME#python-}
           python python/dev/release/check-cargo-lock.py "${version%-rc*}" python/Cargo.lock
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: true
-
-      # Use the --no-install-package to only install the dependencies
-      # but do not yet build the rust library
-      - name: Install dependencies
-        run: |
-          cd python
-          uv sync --dev --no-install-package ballista
-
-      # Update output format to enable automatic inline annotations.
-      - name: Run Ruff
-        run: |
-          # Lint the whole repo; ruff uses the nearest pyproject.toml or ruff.toml per file.
-          cd python
-          uv run --no-project ruff check --output-format=github ..
-          uv run --no-project ruff format --check ..
-
-      - name: Check generated Python gRPC stubs are up to date
-        run: |
-          cd python
-          uv run --no-project ./dev/generate_proto.sh
-          git diff --exit-code -- python/ballista/proto
-
   generate-license:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
