@@ -22,6 +22,8 @@ use ballista_core::serde::scheduler::PartitionLocation;
 use datafusion::common::{ColumnStatistics, ScalarValue};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::Statistics;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::{
     common::tree_node::TreeNodeRecursion,
     error::{DataFusionError, Result},
@@ -149,6 +151,31 @@ impl ExchangeExec {
             false,
         )
     }
+
+    /// Creates the exchange that replaces `repartition`, a hash or range
+    /// `RepartitionExec`.
+    ///
+    /// A shuffle doesn't keep the order of its input. When `repartition` was
+    /// planned to preserve it, the operators above may rely on that order, so
+    /// each output partition is sorted again on top of the exchange.
+    pub(crate) fn replacing(
+        repartition: &RepartitionExec,
+        plan_id: usize,
+    ) -> Arc<dyn ExecutionPlan> {
+        let exchange: Arc<dyn ExecutionPlan> = Arc::new(Self::new(
+            Arc::clone(repartition.input()),
+            Some(repartition.partitioning().clone()),
+            plan_id,
+        ));
+        match repartition.properties().output_ordering() {
+            Some(ordering) if repartition.preserve_order() => Arc::new(
+                SortExec::new(ordering.clone(), exchange)
+                    .with_preserve_partitioning(true),
+            ),
+            _ => exchange,
+        }
+    }
+
     /// new broadcast exchange
     pub fn new_broadcast(
         input: Arc<dyn ExecutionPlan>,
@@ -214,6 +241,13 @@ impl ExchangeExec {
         // same column. `RepartitionExec` clears them for the same reason.
         let mut eq_properties = input.properties().eq_properties.clone();
         eq_properties.clear_per_partition_constants();
+        // A shuffle to a new partitioning interleaves the rows of every input
+        // partition, so the input's ordering is gone too, as for a
+        // `RepartitionExec` that doesn't preserve order. Keeping it lets
+        // `EnforceSorting` drop the sort a window above needs.
+        if partitioning.is_some() {
+            eq_properties.clear_orderings();
+        }
         let properties = Arc::new(PlanProperties::new(
             eq_properties,
             plan_partitioning,

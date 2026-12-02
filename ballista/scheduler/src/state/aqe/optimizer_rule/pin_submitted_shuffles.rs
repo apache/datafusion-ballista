@@ -28,7 +28,8 @@
 //! chain keeps. A range repartition matters even more than a hash one: nothing
 //! derives it back, and without it a consumer that sorts each partition no
 //! longer sorts the whole result. One that must preserve the order of its
-//! input is left alone, since a shuffle cannot do that.
+//! input is left alone, since a shuffle cannot do that. A hash repartition
+//! that preserves order gets a sort on top of its exchange instead.
 //!
 //! A `CoalescePartitionsExec` is not pinned. DataFusion re-derives it from the
 //! consumer's `required_input_distribution`, so an extension operator that
@@ -76,11 +77,10 @@ impl PhysicalOptimizerRule for PinSubmittedShufflesRule {
                 if !pinned {
                     return Ok(Transformed::no(node));
                 }
-                Ok(Transformed::yes(Arc::new(ExchangeExec::new(
-                    repartition.input().clone(),
-                    Some(partitioning.clone()),
+                Ok(Transformed::yes(ExchangeExec::replacing(
+                    repartition,
                     self.plan_id_generator.fetch_add(1, Ordering::Relaxed),
-                ))))
+                )))
             })?
             .data)
     }
