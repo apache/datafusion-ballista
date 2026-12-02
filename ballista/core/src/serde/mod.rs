@@ -22,9 +22,10 @@ use crate::extension::BallistaCacheNode;
 use crate::{error::BallistaError, serde::scheduler::Action as BallistaAction};
 
 use arrow_flight::sql::ProstMessageExt;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{IntervalMonthDayNanoType, SchemaRef};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
+use datafusion::functions_table::generate_series::{GenSeriesArgs, GenerateSeriesTable};
 use datafusion::logical_expr::Extension;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
@@ -41,7 +42,9 @@ use datafusion_proto::physical_plan::{
     DefaultPhysicalExtensionCodec, DefaultPhysicalProtoConverter,
     PhysicalPlanDecodeContext, PhysicalProtoConverterExtension,
 };
+use datafusion_proto::protobuf::generate_series_node::Args as GenerateSeriesProtoArgs;
 use datafusion_proto::protobuf::proto_error;
+use datafusion_proto::protobuf::{GenerateSeriesName, GenerateSeriesNode};
 use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
 use datafusion_proto::{
     convert_required,
@@ -345,11 +348,24 @@ impl LogicalExtensionCodec for BallistaLogicalExtensionCodec {
         &self,
         buf: &[u8],
         table_ref: &datafusion::common::TableReference,
-        schema: datafusion::arrow::datatypes::SchemaRef,
+        schema: SchemaRef,
         ctx: &TaskContext,
     ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
-        self.default_codec
-            .try_decode_table_provider(buf, table_ref, schema, ctx)
+        let provider = protobuf::BallistaTableProviderNode::decode(buf)
+            .ok()
+            .and_then(|node| node.table_provider_type);
+
+        let Some(provider) = provider else {
+            return self
+                .default_codec
+                .try_decode_table_provider(buf, table_ref, schema, ctx);
+        };
+
+        match provider {
+            protobuf::ballista_table_provider_node::TableProviderType::GenerateSeries(
+                node,
+            ) => decode_generate_series_table(&node, schema),
+        }
     }
 
     fn try_encode_table_provider(
@@ -358,8 +374,31 @@ impl LogicalExtensionCodec for BallistaLogicalExtensionCodec {
         node: Arc<dyn datafusion::catalog::TableProvider>,
         buf: &mut Vec<u8>,
     ) -> Result<()> {
-        self.default_codec
-            .try_encode_table_provider(table_ref, node, buf)
+        if let Some(table) =
+            (&*node as &dyn std::any::Any).downcast_ref::<GenerateSeriesTable>()
+        {
+            let generator = table.as_generator(8192)?;
+            let series_proto = generator.read().try_to_proto()?.ok_or_else(|| {
+                DataFusionError::Internal(
+                    "failed to serialize generate_series table provider".to_owned(),
+                )
+            })?;
+            let proto = protobuf::BallistaTableProviderNode {
+                table_provider_type: Some(
+                    protobuf::ballista_table_provider_node::TableProviderType::GenerateSeries(
+                        series_proto,
+                    ),
+                ),
+            };
+            proto.encode(buf).map_err(|e| {
+                DataFusionError::Internal(format!(
+                    "failed to encode generate_series table provider: {e:?}"
+                ))
+            })
+        } else {
+            self.default_codec
+                .try_encode_table_provider(table_ref, node, buf)
+        }
     }
 
     fn try_decode_file_format(
@@ -397,6 +436,73 @@ impl LogicalExtensionCodec for BallistaLogicalExtensionCodec {
             .encode(buf)
             .map_err(|e| DataFusionError::Internal(e.to_string()))
     }
+}
+
+fn decode_generate_series_name(name: GenerateSeriesName) -> &'static str {
+    match name {
+        GenerateSeriesName::GsGenerateSeries => "generate_series",
+        GenerateSeriesName::GsRange => "range",
+    }
+}
+
+fn decode_generate_series_table(
+    node: &GenerateSeriesNode,
+    schema: SchemaRef,
+) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+    let args = match &node.args {
+        Some(GenerateSeriesProtoArgs::ContainsNull(args)) => {
+            GenSeriesArgs::ContainsNull {
+                name: decode_generate_series_name(args.name()),
+            }
+        }
+        Some(GenerateSeriesProtoArgs::Int64Args(args)) => GenSeriesArgs::Int64Args {
+            start: args.start,
+            end: args.end,
+            step: args.step,
+            include_end: args.include_end,
+            name: decode_generate_series_name(args.name()),
+        },
+        Some(GenerateSeriesProtoArgs::TimestampArgs(args)) => {
+            let step = args.step.as_ref().ok_or_else(|| {
+                DataFusionError::Internal("missing step in timestamp args".to_owned())
+            })?;
+            GenSeriesArgs::TimestampArgs {
+                start: args.start,
+                end: args.end,
+                step: IntervalMonthDayNanoType::make_value(
+                    step.months,
+                    step.days,
+                    step.nanos,
+                ),
+                tz: args.tz.as_ref().map(|s| Arc::from(s.as_str())),
+                include_end: args.include_end,
+                name: decode_generate_series_name(args.name()),
+            }
+        }
+        Some(GenerateSeriesProtoArgs::DateArgs(args)) => {
+            let step = args.step.as_ref().ok_or_else(|| {
+                DataFusionError::Internal("missing step in date args".to_owned())
+            })?;
+            GenSeriesArgs::DateArgs {
+                start: args.start,
+                end: args.end,
+                step: IntervalMonthDayNanoType::make_value(
+                    step.months,
+                    step.days,
+                    step.nanos,
+                ),
+                include_end: args.include_end,
+                name: decode_generate_series_name(args.name()),
+            }
+        }
+        None => {
+            return Err(DataFusionError::Internal(
+                "missing args in generate series node".to_owned(),
+            ));
+        }
+    };
+
+    Ok(Arc::new(GenerateSeriesTable::new(schema, args)))
 }
 
 /// Physical extension codec for Ballista-specific execution plan nodes.
@@ -3800,6 +3906,31 @@ mod test {
                 expected_ext,
                 "position {encoder_position} must decode as {expected_ext}"
             );
+        }
+    }
+    #[tokio::test]
+    async fn generate_series_and_range_logical_roundtrip() {
+        let ctx = SessionContext::new();
+        let codec = BallistaLogicalExtensionCodec::default();
+
+        let queries = [
+            "SELECT * FROM generate_series(1, 5)",
+            "SELECT * FROM generate_series(1, 10, 2)",
+            "SELECT * FROM range(4)",
+            "SELECT * FROM range(1, 6, 2)",
+            "SELECT * FROM generate_series('2024-01-01'::timestamp, '2024-01-03'::timestamp, interval '1 day')",
+            "SELECT * FROM generate_series('2024-01-01'::date, '2024-01-03'::date, interval '1 day')",
+            "SELECT * FROM generate_series(NULL, 5)",
+        ];
+
+        for sql in queries {
+            let df = ctx.sql(sql).await.unwrap();
+            let plan = df.logical_plan().clone();
+            let proto = LogicalPlanNode::try_from_logical_plan(&plan, &codec).unwrap();
+            let roundtripped = proto
+                .try_into_logical_plan(&ctx.task_ctx(), &codec)
+                .unwrap();
+            assert_eq!(format!("{plan:?}"), format!("{roundtripped:?}"));
         }
     }
 }
