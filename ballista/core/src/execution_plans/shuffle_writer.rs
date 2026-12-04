@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::JobId;
+use crate::column_range::ColumnRange;
+use crate::config::BallistaConfig;
 use crate::error::BallistaError;
 use crate::execution_plans::{
     ObservedWindowState, OrderedRangeRepartitionExec, PartitionedBoundedWindowAggExec,
@@ -345,30 +347,30 @@ impl Handoff {
 }
 
 /// Per-column statistics over everything a writer wrote: a logical null count
-/// for every column, plus a HyperLogLog distinct-count sketch for the columns
-/// chosen by [`sketched_columns`]. Clones share the totals, so the executor can
-/// read them from its copy of the writer once the task has finished.
+/// for every column, plus a range and a HyperLogLog distinct-count sketch of
+/// the [`hash_key_columns`]. Clones share the totals, so the executor can read
+/// them from its copy of the writer once the task has finished.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ColumnStatsCollector(Arc<Mutex<ColumnStatsTotals>>);
 
 #[derive(Debug, Default)]
 struct ColumnStatsTotals {
     null_counts: Vec<u64>,
+    /// The columns that get a range.
+    range_columns: Vec<usize>,
+    /// One per written column, taken from the first stream to finish.
+    ranges: Vec<Option<ColumnRange>>,
     /// `(column index, sketch)` for each sketched column.
     sketches: Vec<(usize, HyperLogLogUnion)>,
 }
 
-/// The columns a writer sketches: the plain column references among the hash
-/// partitioning expressions, which are the join and grouping keys downstream
-/// of the shuffle. Nothing is sketched for other partitionings or when
-/// `enabled` is false.
-pub(crate) fn sketched_columns(partitioning: &Partitioning, enabled: bool) -> Vec<usize> {
+/// The plain column references among the hash partitioning expressions, which
+/// are the join and grouping keys downstream of the shuffle. None for other
+/// partitionings.
+pub(crate) fn hash_key_columns(partitioning: &Partitioning) -> Vec<usize> {
     let Partitioning::Hash(exprs, _) = partitioning else {
         return vec![];
     };
-    if !enabled {
-        return vec![];
-    }
     let mut columns: Vec<usize> = exprs
         .iter()
         .filter_map(|expr| expr.downcast_ref::<Column>().map(Column::index))
@@ -379,16 +381,32 @@ pub(crate) fn sketched_columns(partitioning: &Partitioning, enabled: bool) -> Ve
 }
 
 impl ColumnStatsCollector {
-    /// Clears the totals and sizes them for `num_columns` columns, sketching
-    /// the ones in `sketched` at `precision`.
-    pub(crate) fn reset(&self, num_columns: usize, sketched: &[usize], precision: u8) {
+    /// Clears the totals for `num_columns` columns of output partitioned by
+    /// `partitioning`, keeping the ranges and sketches `config` enables.
+    /// Ranges are only kept for the adaptive planner, which reads them.
+    pub(crate) fn reset(
+        &self,
+        num_columns: usize,
+        partitioning: &Partitioning,
+        config: &BallistaConfig,
+    ) {
+        let keys = hash_key_columns(partitioning);
+        let ranged =
+            config.shuffle_collect_min_max() && config.adaptive_query_planner_enabled();
+        let sketched = config.shuffle_collect_distinct_counts();
+        let precision = config.shuffle_collect_distinct_counts_precision();
         if let Ok(mut totals) = self.0.lock() {
             *totals = ColumnStatsTotals {
                 null_counts: vec![0; num_columns],
-                sketches: sketched
-                    .iter()
-                    .map(|&column| (column, HyperLogLogUnion::new(precision)))
-                    .collect(),
+                range_columns: if ranged { keys.clone() } else { vec![] },
+                ranges: vec![],
+                sketches: if sketched {
+                    keys.iter()
+                        .map(|&column| (column, HyperLogLogUnion::new(precision)))
+                        .collect()
+                } else {
+                    vec![]
+                },
             };
         }
     }
@@ -407,20 +425,37 @@ impl ColumnStatsCollector {
     ) -> SendableRecordBatchStream {
         let num_columns =
             stream.schema().fields().len() - usize::from(ignored_column.is_some());
-        let sketches = self
+        let (sketches, range_columns): (Vec<_>, Vec<usize>) = self
             .0
             .lock()
             .map(|totals| {
-                totals
+                let sketches = totals
                     .sketches
                     .iter()
                     .map(|(column, total)| (*column, HyperLogLog::new(total.precision())))
-                    .collect()
+                    .collect();
+                (sketches, totals.range_columns.clone())
             })
             .unwrap_or_default();
+        let ranges = stream
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != ignored_column)
+            .enumerate()
+            .map(|(written, (_, field))| {
+                if range_columns.contains(&written) {
+                    ColumnRange::new(field.data_type())
+                } else {
+                    None
+                }
+            })
+            .collect();
         Box::pin(ColumnStatsStream {
             input: stream,
             null_counts: vec![0; num_columns],
+            ranges,
             ignored_column,
             sketches,
             hashes: Vec::new(),
@@ -437,9 +472,10 @@ impl ColumnStatsCollector {
     }
 
     /// The totals in the form the executor reports to the scheduler: one
-    /// entry per column, with an HLL sketch on each sketched column.
+    /// entry per column, with a range on each column that has one and an HLL
+    /// sketch on each sketched column.
     pub(crate) fn task_column_stats(&self) -> Vec<TaskColumnStats> {
-        let Ok(totals) = self.0.lock() else {
+        let Ok(mut totals) = self.0.lock() else {
             return vec![];
         };
         let mut stats: Vec<TaskColumnStats> = totals
@@ -450,8 +486,16 @@ impl ColumnStatsCollector {
                 column: column as u32,
                 null_count,
                 sketches: vec![],
+                min_value: None,
+                max_value: None,
             })
             .collect();
+        for (entry, range) in stats.iter_mut().zip(totals.ranges.iter_mut()) {
+            if let Some((min, max)) = range.as_mut().and_then(ColumnRange::to_proto) {
+                entry.min_value = Some(min);
+                entry.max_value = Some(max);
+            }
+        }
         for (column, sketch) in &totals.sketches {
             if let Some(entry) = stats.get_mut(*column) {
                 entry.sketches.push(ColumnSketch {
@@ -468,6 +512,8 @@ impl ColumnStatsCollector {
 struct ColumnStatsStream {
     input: SendableRecordBatchStream,
     null_counts: Vec<u64>,
+    /// One per counted column, `None` for a column without a range.
+    ranges: Vec<Option<ColumnRange>>,
     /// A column of `input` that isn't counted, see [`ColumnStatsCollector::count`].
     ignored_column: Option<usize>,
     sketches: Vec<(usize, HyperLogLog)>,
@@ -483,14 +529,23 @@ impl Stream for ColumnStatsStream {
         let this = self.get_mut();
         let poll = this.input.poll_next_unpin(cx);
         if let Poll::Ready(Some(Ok(batch))) = &poll {
-            let counted = batch
+            let counted: Vec<&ArrayRef> = batch
                 .columns()
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| Some(*i) != this.ignored_column)
-                .map(|(_, column)| column);
-            for (slot, column) in this.null_counts.iter_mut().zip(counted) {
+                .map(|(_, column)| column)
+                .collect();
+            for (slot, column) in this.null_counts.iter_mut().zip(&counted) {
                 *slot += column.logical_null_count() as u64;
+            }
+            // A range is only a hint, so one that can't be updated is dropped.
+            for (slot, column) in this.ranges.iter_mut().zip(&counted) {
+                if let Some(range) = slot
+                    && range.update(column).is_err()
+                {
+                    *slot = None;
+                }
             }
             for (column, sketch) in this.sketches.iter_mut() {
                 if let Err(e) = sketch.update(batch.column(*column), &mut this.hashes) {
@@ -513,6 +568,21 @@ impl Drop for ColumnStatsStream {
         if let Ok(mut total) = self.total.0.lock() {
             for (slot, n) in total.null_counts.iter_mut().zip(&self.null_counts) {
                 *slot += n;
+            }
+            if total.ranges.is_empty() {
+                total.ranges = std::mem::take(&mut self.ranges);
+            } else {
+                // The task's range is exact only if every stream kept its own.
+                for (slot, range) in total.ranges.iter_mut().zip(self.ranges.iter_mut()) {
+                    let merged = match (slot.as_mut(), range.as_mut()) {
+                        (Some(slot), Some(range)) => slot.merge(range).is_ok(),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !merged {
+                        *slot = None;
+                    }
+                }
             }
             for ((_, slot), (_, sketch)) in total.sketches.iter_mut().zip(&self.sketches)
             {
@@ -870,11 +940,8 @@ impl ShuffleWriterExec {
             let channel_capacity = config.shuffle_writer_channel_capacity();
             column_stats.reset(
                 plan.schema().fields().len(),
-                &sketched_columns(
-                    plan.properties().output_partitioning(),
-                    config.shuffle_collect_distinct_counts(),
-                ),
-                config.shuffle_collect_distinct_counts_precision(),
+                plan.properties().output_partitioning(),
+                &config,
             );
 
             // Passthrough shuffle: drain each of the child's output
@@ -1350,6 +1417,7 @@ mod tests {
         AsArray, StringArray, StringViewArray, StructArray, UInt32Array, UInt64Array,
     };
     use datafusion::arrow::ipc::reader::StreamReader;
+    use datafusion::common::ScalarValue;
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -1710,9 +1778,9 @@ mod tests {
         Ok(())
     }
 
-    // Only plain column references among hash keys are sketched, once each.
+    // Only plain column references among hash keys count, once each.
     #[test]
-    fn sketched_columns_are_the_hash_key_columns() {
+    fn hash_key_columns_are_the_plain_column_keys() {
         use datafusion::physical_expr::expressions::{BinaryExpr, lit};
         let b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
         let a_plus_one: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
@@ -1721,9 +1789,8 @@ mod tests {
             lit(1),
         ));
         let hash = Partitioning::Hash(vec![b.clone(), a_plus_one, b], 4);
-        assert_eq!(sketched_columns(&hash, true), vec![1]);
-        assert!(sketched_columns(&hash, false).is_empty());
-        assert!(sketched_columns(&Partitioning::RoundRobinBatch(4), true).is_empty());
+        assert_eq!(hash_key_columns(&hash), vec![1]);
+        assert!(hash_key_columns(&Partitioning::RoundRobinBatch(4)).is_empty());
     }
 
     // Null counts are summed over every partition the task drains, per column
@@ -1807,6 +1874,25 @@ mod tests {
         let distinct = hll.count();
         assert!((95..=105).contains(&distinct), "estimated {distinct}");
         assert!(stats[1].sketches.is_empty());
+        Ok(())
+    }
+
+    fn range_of(stats: &TaskColumnStats) -> (ScalarValue, ScalarValue) {
+        (
+            ScalarValue::try_from(stats.min_value.as_ref().unwrap()).unwrap(),
+            ScalarValue::try_from(stats.max_value.as_ref().unwrap()).unwrap(),
+        )
+    }
+
+    // Only the hash key gets a range.
+    #[tokio::test]
+    async fn column_stats_report_the_min_and_max_of_the_hash_key() -> Result<()> {
+        let stats = child_hash_key_column_stats(SessionContext::new().task_ctx()).await?;
+        assert_eq!(
+            range_of(&stats[0]),
+            (ScalarValue::UInt32(Some(0)), ScalarValue::UInt32(Some(99)))
+        );
+        assert!(stats[1].min_value.is_none() && stats[1].max_value.is_none());
         Ok(())
     }
 

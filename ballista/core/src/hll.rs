@@ -160,6 +160,14 @@ impl HyperLogLogUnion {
     }
 }
 
+impl From<HyperLogLog> for HyperLogLogUnion {
+    fn from(sketch: HyperLogLog) -> Self {
+        let mut union = Self::new(sketch.precision());
+        union.update(&sketch);
+        union
+    }
+}
+
 fn assert_precision(precision: u8) {
     assert!(
         (MIN_PRECISION..=MAX_PRECISION).contains(&precision),

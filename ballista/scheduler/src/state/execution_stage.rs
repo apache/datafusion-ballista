@@ -35,6 +35,7 @@ use log::{debug, warn};
 use std::fmt::Display;
 
 use crate::cache::is_external_stage_id;
+use ballista_core::column_range::ColumnRange;
 use ballista_core::error::{BallistaError, Result};
 use ballista_core::execution_plans::{
     PipelinedShuffleWriterExec, RangeShuffleWriterExec, ShuffleReaderExec,
@@ -655,30 +656,32 @@ impl Debug for ResolvedStage {
     }
 }
 
-/// One column's distinct-count sketches, merged over a stage's successful
-/// tasks.
-enum MergedSketch {
+/// One column's statistic, merged over a stage's successful tasks.
+enum MergedStat<T> {
     /// No successful task has been added yet.
     Empty,
-    Merged(HyperLogLogUnion),
-    /// Some task didn't sketch the column, so the stage has no distinct count
-    /// for it.
+    Merged(T),
+    /// Some task didn't report the statistic, or reported one that doesn't
+    /// merge with the others, so the stage has none for it.
     Unavailable,
 }
 
-impl MergedSketch {
-    /// Folds in one more successful task's sketch of the column, `None` if
-    /// the task didn't make one.
-    fn add(&mut self, sketch: Option<HyperLogLog>) {
-        *self = match (std::mem::replace(self, Self::Unavailable), sketch) {
-            (Self::Empty, Some(sketch)) => {
-                let mut union = HyperLogLogUnion::new(sketch.precision());
-                union.update(&sketch);
-                Self::Merged(union)
-            }
-            (Self::Merged(mut union), Some(sketch)) => {
-                union.update(&sketch);
-                Self::Merged(union)
+impl<T> MergedStat<T> {
+    /// Folds in one more successful task's statistic, `None` if the task didn't
+    /// report one. `merge` returns whether it could merge the two.
+    fn add<S: Into<T>>(
+        &mut self,
+        stat: Option<S>,
+        merge: impl FnOnce(&mut T, S) -> bool,
+    ) {
+        *self = match (std::mem::replace(self, Self::Unavailable), stat) {
+            (Self::Empty, Some(stat)) => Self::Merged(stat.into()),
+            (Self::Merged(mut merged), Some(stat)) => {
+                if merge(&mut merged, stat) {
+                    Self::Merged(merged)
+                } else {
+                    Self::Unavailable
+                }
             }
             _ => Self::Unavailable,
         };
@@ -752,6 +755,8 @@ impl RunningStage {
     /// when every successful task reported that column. `distinct_count` is an
     /// `Inexact` estimate from the tasks' merged HLL sketches, and only set
     /// when every successful task sketched that column.
+    /// `min_value` and `max_value` are `Exact`, and only set when every
+    /// successful task reported that column's range.
     pub fn output_column_stats(&self) -> Vec<ColumnStatistics> {
         let num_columns = self.plan.schema().fields().len();
         let mut output_column_stats = vec![
@@ -761,8 +766,10 @@ impl RunningStage {
             };
             num_columns
         ];
-        let mut sketches: Vec<MergedSketch> =
-            (0..num_columns).map(|_| MergedSketch::Empty).collect();
+        let mut sketches: Vec<MergedStat<HyperLogLogUnion>> =
+            (0..num_columns).map(|_| MergedStat::Empty).collect();
+        let mut ranges: Vec<MergedStat<ColumnRange>> =
+            (0..num_columns).map(|_| MergedStat::Empty).collect();
         for info in self.task_infos.iter() {
             let task_status::Status::Successful(task_status) = &info.task_status else {
                 continue;
@@ -770,6 +777,7 @@ impl RunningStage {
             let mut reported = vec![false; num_columns];
             // This task's sketch of each column, if it made one.
             let mut task_sketches: Vec<Option<HyperLogLog>> = vec![None; num_columns];
+            let mut task_ranges: Vec<Option<ColumnRange>> = vec![None; num_columns];
             for col_stats in &task_status.task_column_stats {
                 let column = col_stats.column as usize;
                 let Some(slot) = output_column_stats.get_mut(column) else {
@@ -784,6 +792,10 @@ impl RunningStage {
                     .iter()
                     .filter(|sketch| sketch.r#type == SketchType::Hll as i32)
                     .find_map(|sketch| HyperLogLog::from_bytes(&sketch.data));
+                task_ranges[column] = ColumnRange::from_proto(
+                    col_stats.min_value.as_ref(),
+                    col_stats.max_value.as_ref(),
+                );
             }
             for (slot, reported) in output_column_stats.iter_mut().zip(reported) {
                 if !reported {
@@ -791,12 +803,26 @@ impl RunningStage {
                 }
             }
             for (merged, sketch) in sketches.iter_mut().zip(task_sketches) {
-                merged.add(sketch);
+                merged.add(sketch, |union, sketch| {
+                    union.update(&sketch);
+                    true
+                });
+            }
+            for (merged, range) in ranges.iter_mut().zip(task_ranges) {
+                merged.add(range, |merged, mut range| merged.merge(&mut range).is_ok());
             }
         }
-        for (slot, sketch) in output_column_stats.iter_mut().zip(sketches) {
-            if let MergedSketch::Merged(union) = sketch {
-                slot.distinct_count = Precision::Inexact(union.count());
+        for ((slot, sketch), range) in
+            output_column_stats.iter_mut().zip(sketches).zip(ranges)
+        {
+            if let MergedStat::Merged(sketch) = sketch {
+                slot.distinct_count = Precision::Inexact(sketch.count());
+            }
+            if let MergedStat::Merged(mut range) = range
+                && let Some((min, max)) = range.bounds()
+            {
+                slot.min_value = Precision::Exact(min);
+                slot.max_value = Precision::Exact(max);
             }
         }
         output_column_stats
@@ -1739,6 +1765,7 @@ mod tests {
         ColumnSketch, OperatorMetric, SuccessfulTask, TaskColumnStats, TaskStatus,
         operator_metric, task_status,
     };
+    use datafusion::common::ScalarValue;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::prelude::SessionConfig;
     use std::collections::HashMap;
@@ -1888,7 +1915,76 @@ mod tests {
             column,
             null_count,
             sketches: vec![],
+            min_value: None,
+            max_value: None,
         }
+    }
+
+    /// A column stat reporting the range `min..=max`, or a typed NULL range
+    /// for a column that saw no values.
+    fn ranged_col(column: u32, range: Option<(i64, i64)>) -> TaskColumnStats {
+        let (min, max) = match range {
+            Some((min, max)) => {
+                (ScalarValue::Int64(Some(min)), ScalarValue::Int64(Some(max)))
+            }
+            None => (ScalarValue::Int64(None), ScalarValue::Int64(None)),
+        };
+        TaskColumnStats {
+            min_value: Some((&min).try_into().unwrap()),
+            max_value: Some((&max).try_into().unwrap()),
+            ..col(column, 0)
+        }
+    }
+
+    #[test]
+    fn test_to_successful_folds_min_max_across_tasks() {
+        let stage = stage_with_col_stats(vec![
+            vec![ranged_col(0, Some((5, 10))), col(1, 0)],
+            vec![ranged_col(0, Some((-3, 7))), col(1, 0)],
+            vec![ranged_col(0, None), col(1, 0)],
+        ]);
+        let successful = stage.to_successful();
+        let stats = &successful.output_column_stats;
+        assert_eq!(
+            stats[0].min_value,
+            Precision::Exact(ScalarValue::Int64(Some(-3)))
+        );
+        assert_eq!(
+            stats[0].max_value,
+            Precision::Exact(ScalarValue::Int64(Some(10)))
+        );
+        assert_eq!(stats[1].min_value, Precision::Absent);
+        assert_eq!(stats[1].max_value, Precision::Absent);
+    }
+
+    #[test]
+    fn test_to_successful_leaves_min_max_absent_if_a_task_did_not_report() {
+        let stage = stage_with_col_stats(vec![
+            vec![ranged_col(0, Some((5, 10))), col(1, 0)],
+            vec![col(0, 0), col(1, 0)],
+        ]);
+        let successful = stage.to_successful();
+        assert_eq!(
+            successful.output_column_stats[0].min_value,
+            Precision::Absent
+        );
+        assert_eq!(
+            successful.output_column_stats[0].max_value,
+            Precision::Absent
+        );
+    }
+
+    #[test]
+    fn test_to_successful_leaves_min_max_absent_if_no_task_saw_a_value() {
+        let stage = stage_with_col_stats(vec![
+            vec![ranged_col(0, None), col(1, 0)],
+            vec![ranged_col(0, None), col(1, 0)],
+        ]);
+        let successful = stage.to_successful();
+        assert_eq!(
+            successful.output_column_stats[0].min_value,
+            Precision::Absent
+        );
     }
 
     #[test]
@@ -1960,12 +2056,11 @@ mod tests {
         )
         .unwrap();
         TaskColumnStats {
-            column,
-            null_count: 0,
             sketches: vec![ColumnSketch {
                 r#type: SketchType::Hll as i32,
                 data: hll.to_bytes(),
             }],
+            ..col(column, 0)
         }
     }
 
