@@ -56,7 +56,6 @@ use {
 use crate::cluster::{bind_task_bias, bind_task_round_robin};
 use crate::config::TaskDistributionPolicy;
 use crate::scheduler_server::event::{QueryStageSchedulerEvent, SubmitPlan};
-use ballista_core::serde::protobuf::get_job_status_result::FlightProxy;
 use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan};
 use datafusion::prelude::SessionContext;
 use std::ops::Deref;
@@ -500,13 +499,13 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
             );
             log::trace!("setting job name: {job_name}");
 
-            let flight_proxy = self.flight_proxy_config();
+            let flight_endpoint = self.advertised_flight_endpoint();
 
             let (subscriber, rx) = tokio::sync::mpsc::channel::<JobStatus>(16);
             let stream = ReceiverStream::new(rx).map(move |status| {
                 Ok::<_, tonic::Status>(GetJobStatusResult {
                     status: Some(status),
-                    flight_proxy: flight_proxy.clone(),
+                    flight_endpoint: flight_endpoint.clone(),
                 })
             });
 
@@ -609,12 +608,12 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
         let job_id = request.into_inner().job_id.into();
         trace!("Received get_job_status request for job {}", job_id);
 
-        let flight_proxy = self.flight_proxy_config();
+        let flight_endpoint = self.advertised_flight_endpoint();
 
         match self.state.task_manager.get_job_status(&job_id).await {
             Ok(status) => Ok(Response::new(GetJobStatusResult {
                 status,
-                flight_proxy,
+                flight_endpoint,
             })),
 
             Err(e) => {
@@ -922,20 +921,13 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
     }
 
     /// Where clients should fetch result partitions from over Arrow Flight,
-    /// advertised in job-status responses. An explicitly advertised endpoint
-    /// wins over the embedded proxy, so a load balancer can front it.
-    #[allow(deprecated)]
-    fn flight_proxy_config(&self) -> Option<FlightProxy> {
-        let config = &self.state.config;
-        match config
+    /// advertised in job-status responses.
+    fn advertised_flight_endpoint(&self) -> Option<String> {
+        self.state
+            .config
             .advertise_flight_endpoint
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        {
-            Some(endpoint) => Some(FlightProxy::External(endpoint.to_string())),
-            None if config.enable_embedded_flight_proxy => Some(FlightProxy::Local(true)),
-            None => None,
-        }
+            .clone()
+            .filter(|endpoint| !endpoint.is_empty())
     }
 
     /// Keeps the tasks that fit in one `PollWorkResult` under the scheduler's
@@ -1521,55 +1513,33 @@ mod test {
     }
 
     #[tokio::test]
-    // Still covers the deprecated embedded-proxy flag until it is removed.
-    #[allow(deprecated)]
-    async fn flight_proxy_config_reflects_explicit_flag_and_endpoint() {
-        use ballista_core::serde::protobuf::get_job_status_result::FlightProxy;
-
+    async fn advertised_flight_endpoint_reflects_config() {
         let server = |config: SchedulerConfig| {
             test_scheduler_server_uninit(test_cluster_context(), config)
         };
 
-        // Neither set: nothing advertised.
         assert_eq!(
-            server(SchedulerConfig::default()).flight_proxy_config(),
-            None
+            server(SchedulerConfig::default()).advertised_flight_endpoint(),
+            None,
+            "nothing is advertised by default"
         );
 
-        // Embedded proxy: advertise the scheduler itself.
-        let cfg = SchedulerConfig::default().with_enable_embedded_flight_proxy(true);
-        assert_eq!(
-            server(cfg).flight_proxy_config(),
-            Some(FlightProxy::Local(true))
-        );
-
-        // An advertised endpoint alone points clients elsewhere without starting
-        // anything locally.
         let cfg = SchedulerConfig::default()
             .with_advertise_flight_endpoint(Some("lb.example.com:50055".into()));
         assert_eq!(
-            server(cfg).flight_proxy_config(),
-            Some(FlightProxy::External("lb.example.com:50055".into()))
+            server(cfg).advertised_flight_endpoint().as_deref(),
+            Some("lb.example.com:50055"),
+            "an advertised endpoint is passed on to clients"
         );
 
-        // External endpoint wins, even alongside the embedded proxy.
-        let cfg = SchedulerConfig::default()
-            .with_enable_embedded_flight_proxy(true)
-            .with_advertise_flight_endpoint(Some("lb.example.com:50055".into()));
-        assert_eq!(
-            server(cfg).flight_proxy_config(),
-            Some(FlightProxy::External("lb.example.com:50055".into()))
-        );
-
-        // An empty endpoint is not advertised, and does not suppress the proxy.
         let cfg = SchedulerConfig {
             advertise_flight_endpoint: Some(String::new()),
-            enable_embedded_flight_proxy: true,
             ..Default::default()
         };
         assert_eq!(
-            server(cfg).flight_proxy_config(),
-            Some(FlightProxy::Local(true))
+            server(cfg).advertised_flight_endpoint(),
+            None,
+            "an empty endpoint is not advertised"
         );
     }
 

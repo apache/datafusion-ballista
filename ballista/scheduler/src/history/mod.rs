@@ -551,7 +551,6 @@ async fn get_state() -> Json<serde_json::Value> {
         "prometheus_support": false,
         "graphviz_support": false,
         "scheduling_policy": "history-server",
-        "enable_embedded_flight_proxy": false,
     }))
 }
 
@@ -730,12 +729,10 @@ mod tests {
             "prometheus_support",
             "graphviz_support",
             "scheduling_policy",
-            "enable_embedded_flight_proxy",
         ] {
             assert!(value.get(field).is_some(), "missing field: {field}");
         }
         assert_eq!(value["scheduler_id"], "history-server");
-        assert_eq!(value["enable_embedded_flight_proxy"], false);
     }
 
     /// Job ids are random 7-character strings, so ordering the list by id puts

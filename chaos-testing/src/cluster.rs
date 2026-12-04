@@ -291,9 +291,6 @@ impl TestClusterBuilder {
                 format!("127.0.0.1:{port}"),
             );
         }
-        if result_fetch == ResultFetch::SchedulerProxy {
-            scheduler.env("CHAOS_EMBEDDED_FLIGHT_PROXY", "true");
-        }
         let scheduler = scheduler
             .spawn()
             .map_err(|e| format!("spawn scheduler: {e}"))?;

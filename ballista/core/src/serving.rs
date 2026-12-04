@@ -278,3 +278,25 @@ async fn get_flight_client(
     debug!("ForwardingBackend connected: {flight_client:?}");
     Ok(flight_client)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn undecodable_tickets_are_invalid_arguments() {
+        let service = ServingFlightService::new(ForwardingBackend::new(
+            4_194_304, 4_194_304, false, None,
+        ));
+        let result = service
+            .do_get(Request::new(Ticket {
+                ticket: vec![0xff, 0xff, 0xff].into(),
+            }))
+            .await;
+
+        match result {
+            Ok(_) => panic!("an undecodable ticket must be rejected"),
+            Err(status) => assert_eq!(status.code(), tonic::Code::InvalidArgument),
+        }
+    }
+}
