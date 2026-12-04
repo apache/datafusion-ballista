@@ -89,8 +89,8 @@ mod empty_input {
         )
         .await;
 
-        assert!(collect_lines(&reference, sql).await.is_empty());
-        assert!(collect_lines(&ctx, sql).await.is_empty());
+        assert_eq!(row_count(&reference, sql).await, 0);
+        assert_eq!(row_count(&ctx, sql).await, 0);
 
         let plan = collect_text(&ctx, &format!("EXPLAIN ANALYZE {sql}")).await;
         assert!(plan.contains("EmptyExec"), "join was not skipped:\n{plan}");
@@ -98,6 +98,13 @@ mod empty_input {
             !plan.contains("HashJoinExec"),
             "join was not skipped:\n{plan}"
         );
+    }
+
+    /// The number of rows `sql` returns. [`collect_lines`] can't tell an empty
+    /// result apart, since the formatted table always has its borders.
+    async fn row_count(ctx: &SessionContext, sql: &str) -> usize {
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        batches.iter().map(|batch| batch.num_rows()).sum()
     }
 
     /// Writes each of `tables` to `dir` as CSV of `(id, email)` rows, one per id.
