@@ -620,23 +620,29 @@ fn scalar_to_proto(
     })
 }
 
+const RUNTIME_BLOOM_EXPR_TAG: u8 = 1;
+
 impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
     fn try_decode_expr(
         &self,
         buf: &[u8],
         inputs: &[Arc<dyn PhysicalExpr>],
-        _ctx: &PhysicalExprDecodeCtx<'_>,
+        ctx: &PhysicalExprDecodeCtx<'_>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
+        let [RUNTIME_BLOOM_EXPR_TAG, payload @ ..] = buf else {
+            return self.default_codec.try_decode_expr(buf, inputs, ctx);
+        };
         let [key] = inputs else {
             return datafusion::common::internal_err!(
                 "Runtime Bloom predicate expects one key"
             );
         };
-        let payload = protobuf::RuntimeFilterPayload::decode(buf).map_err(|error| {
-            DataFusionError::Internal(format!(
-                "Could not decode runtime Bloom predicate: {error}"
-            ))
-        })?;
+        let payload =
+            protobuf::RuntimeFilterPayload::decode(payload).map_err(|error| {
+                DataFusionError::Internal(format!(
+                    "Could not decode runtime Bloom predicate: {error}"
+                ))
+            })?;
         Ok(Arc::new(RuntimeFilterBloomExpr::try_new(
             key.clone(),
             payload,
@@ -652,6 +658,7 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
         let Some(bloom) = node.downcast_ref::<RuntimeFilterBloomExpr>() else {
             return self.default_codec.try_encode_expr(node, buf, ctx);
         };
+        buf.push(RUNTIME_BLOOM_EXPR_TAG);
         bloom.payload().encode(buf).map_err(|error| {
             DataFusionError::Internal(format!(
                 "Could not encode runtime Bloom predicate: {error}"

@@ -176,11 +176,13 @@ SET ballista.planner.runtime_filter.enabled = true;
 Filters use the first join key when it is a supported column, including NULL-safe
 equality. Probe stages never wait: complete reports are used, otherwise bypassed.
 Broadcast joins (such as TPC-H Q19) and partitioned fallback joins can use
-filters from a completed build. Eligible Parquet readers evaluate small IN sets first,
-then ordinary scan predicates, then join Blooms, before materializing the
-remaining columns. Other scans use the bound `RuntimeFilterApplyExec` on their output.
-`EXPLAIN ANALYZE` shows the scan predicate and
-`pushdown_rows_pruned`. Filters do not cross LIMIT or aggregates.
+filters from a completed build. Eligible Parquet scans can apply runtime filters
+inside the reader when `datafusion.execution.parquet.pushdown_filters` is enabled.
+With `datafusion.execution.parquet.reorder_filters` disabled, the reader evaluates
+small runtime IN sets first, ordinary scan predicates next, and join Blooms last.
+When reader pushdown is unavailable, `RuntimeFilterApplyExec` filters the scan
+output. `EXPLAIN ANALYZE` shows the scan predicate and `pushdown_rows_pruned`
+for reader pushdown. Filters do not cross LIMIT or aggregates.
 
 ## Shuffle Settings
 

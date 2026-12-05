@@ -34,7 +34,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::datasource::physical_plan::{FileScanConfig, ParquetSource};
 use datafusion::datasource::source::{DataSource, DataSourceExec};
-
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{PhysicalExpr, conjunction, split_conjunction};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
@@ -109,11 +109,20 @@ impl RuntimeFilterRegistry {
                 let scan_index = next_scan;
                 next_scan += 1;
                 let mut scan = node.clone();
+                let schema = node.schema();
                 let mut fallback = Vec::new();
                 for binding in bindings
                     .iter()
                     .filter(|probe| probe.scan_index == scan_index)
                 {
+                    let Some(field) =
+                        schema.fields().get(binding.column).filter(|field| {
+                            field.name() == binding.field.name()
+                                && field.data_type() == binding.field.data_type()
+                        })
+                    else {
+                        continue;
+                    };
                     let Some(payload) = completed_filter(
                         binding.filter_id,
                         self.producers
@@ -124,10 +133,7 @@ impl RuntimeFilterRegistry {
                         continue;
                     };
                     let key: Arc<dyn PhysicalExpr> =
-                        Arc::new(datafusion::physical_expr::expressions::Column::new(
-                            scan.schema().field(binding.column).name(),
-                            binding.column,
-                        ));
+                        Arc::new(Column::new(field.name(), binding.column));
                     if let Some(reader) =
                         push_into_parquet(&scan, &key, &payload, config)?
                     {
@@ -185,6 +191,11 @@ fn push_into_parquet(
     let Some(parquet) = files.file_source.downcast_ref::<ParquetSource>() else {
         return Ok(None);
     };
+    if !parquet.table_parquet_options().global.pushdown_filters
+        && !config.options().execution.parquet.pushdown_filters
+    {
+        return Ok(None);
+    }
     let reader_schema = files
         .file_source
         .table_schema()
@@ -193,28 +204,24 @@ fn push_into_parquet(
         || files
             .file_source
             .filter()
-            .map(|p| p.exists(|e| {
-                Ok(e.is_volatile_node() || e.downcast_ref::<datafusion::physical_expr::expressions::Column>()
-                    .is_some_and(|col| reader_schema.index_of(col.name()).is_err()))
-            }))
+            .map(|p| {
+                p.exists(|e| {
+                    Ok(e.is_volatile_node()
+                        || e.downcast_ref::<Column>().is_some_and(|col| {
+                            reader_schema.index_of(col.name()).is_err()
+                        }))
+                })
+            })
             .transpose()?
             .unwrap_or(false)
     {
         return Ok(None);
     }
-    // Only this scan opts into decoding predicates. FileScanConfig handles key
-    // remapping for projected scans and reports any unsupported predicates.
+    // FileScanConfig remaps keys for projected scans and reports unsupported predicates.
     let Some(predicate) = probe_predicate(key, payload, child.schema().as_ref(), config)?
     else {
         return Ok(None);
     };
-    let mut files = files.clone();
-    files.file_source = Arc::new(
-        parquet
-            .clone()
-            .with_pushdown_filters(true)
-            .with_reorder_filters(false),
-    );
     let result = files.try_pushdown_filters(vec![predicate], config.options())?;
     match (result.filters.as_slice(), result.updated_node) {
         ([PushedDown::Yes], Some(source)) => {
@@ -267,8 +274,12 @@ fn order_reader_predicates(
         let Some(exec) = node.downcast_ref::<DataSourceExec>() else {
             return Ok(Transformed::no(node));
         };
-        let files = exec.data_source().downcast_ref::<FileScanConfig>().unwrap();
-        let parquet = files.file_source.downcast_ref::<ParquetSource>().unwrap();
+        let Some(files) = exec.data_source().downcast_ref::<FileScanConfig>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(parquet) = files.file_source.downcast_ref::<ParquetSource>() else {
+            return Ok(Transformed::no(node));
+        };
         let Some(predicate) = files.file_source.filter() else {
             return Ok(Transformed::no(node));
         };
@@ -339,7 +350,7 @@ mod tests {
     use datafusion::arrow::array::{Int64Array, RecordBatch};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::physical_expr::expressions::{BinaryExpr, Column, InListExpr, lit};
+    use datafusion::physical_expr::expressions::{BinaryExpr, InListExpr, lit};
     use datafusion::physical_plan::collect;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
@@ -386,6 +397,7 @@ mod tests {
         );
         let parquet = ParquetSource::new(schema.clone())
             .with_pushdown_filters(true)
+            .with_reorder_filters(true)
             .with_predicate(conjunction([range.clone(), sql_in.clone()]));
         let files = FileScanConfigBuilder::new(
             ObjectStoreUrl::local_filesystem(),
@@ -407,6 +419,8 @@ mod tests {
         }
         let exec = scan.downcast_ref::<DataSourceExec>().unwrap();
         let files = exec.data_source().downcast_ref::<FileScanConfig>().unwrap();
+        let parquet = files.file_source.downcast_ref::<ParquetSource>().unwrap();
+        assert!(parquet.table_parquet_options().global.reorder_filters);
         let predicate = files.file_source.filter().unwrap();
         let expressions = split_conjunction(&predicate);
         assert_eq!(expressions.len(), 4);
@@ -475,6 +489,7 @@ mod tests {
             scan_index: 0,
             filter_id: 3,
             column: 0,
+            field: probe.schema().fields()[0].clone(),
         };
         hub.register(2, probe.as_ref(), vec![binding.clone()]);
         let bypass = hub
@@ -506,12 +521,26 @@ mod tests {
             union.as_ref(),
             vec![ProbeBinding {
                 scan_index: 1,
-                ..binding
+                ..binding.clone()
             }],
         );
         let plan = hub.prepare(3, union, &stages, &Default::default()).unwrap();
         assert!(Arc::ptr_eq(plan.children()[0], &probe));
         assert_eq!(keys(plan.children()[1].clone()).await, [2, 3]);
+
+        // A changed scan column must not receive the completed filter.
+        hub.register(4, probe.as_ref(), vec![binding]);
+        let other_schema = Arc::new(Schema::new(vec![Field::new(
+            "other",
+            DataType::Int64,
+            false,
+        )]));
+        let other: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![]], other_schema, None).unwrap();
+        let mismatch = hub
+            .prepare(4, other.clone(), &stages, &Default::default())
+            .unwrap();
+        assert!(Arc::ptr_eq(&mismatch, &other));
     }
 
     #[tokio::test]

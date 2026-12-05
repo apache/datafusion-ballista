@@ -25,6 +25,7 @@ use super::execution_plan::{
 use super::optimizer_rule::SelectJoinRule;
 use ballista_core::execution_plans::runtime_filter::supports_key;
 use ballista_core::execution_plans::{RuntimeFilterBuildExec, ShuffleReaderExec};
+use datafusion::arrow::datatypes::FieldRef;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{JoinType, Result, internal_err};
 use datafusion::datasource::physical_plan::{FileScanConfig, ParquetSource};
@@ -52,6 +53,7 @@ pub(super) struct ProbeBinding {
     pub scan_index: usize,
     pub filter_id: u64,
     pub column: usize,
+    pub field: FieldRef,
 }
 
 #[derive(Clone, Default)]
@@ -242,12 +244,14 @@ impl RuntimeFilterPlanner {
         let input = writer.children()[0];
         let mut bindings = vec![];
         for filter in self.probes.get(&stage).into_iter().flatten() {
-            if let Some(column) = probe_column(input.as_ref(), filter.key.as_ref(), true)
+            if let Some((column, field)) =
+                probe_column(input.as_ref(), filter.key.as_ref(), true)
             {
                 bindings.push(ProbeBinding {
                     scan_index: 0,
                     filter_id: filter.id,
                     column,
+                    field,
                 });
             }
         }
@@ -272,7 +276,7 @@ impl RuntimeFilterPlanner {
             && let Some((left, right)) = join.on().first()
             && let Some(build_key) = left.downcast_ref::<Column>()
             && let Some(filter) = self.builds.get(&(reader.stage_id, build_key.index()))
-            && let Some(column) =
+            && let Some((column, field)) =
                 probe_column(join.right().as_ref(), right.as_ref(), false)
         {
             // The build reader is a leaf and the eligible probe is unary.
@@ -281,6 +285,7 @@ impl RuntimeFilterPlanner {
                 scan_index: *next_scan,
                 filter_id: filter.id,
                 column,
+                field,
             });
         }
         for child in node.children() {
@@ -303,7 +308,7 @@ fn probe_column(
     mut plan: &dyn ExecutionPlan,
     key: &dyn PhysicalExpr,
     mut useful: bool,
-) -> Option<usize> {
+) -> Option<(usize, FieldRef)> {
     let mut column = key.downcast_ref::<Column>()?.index();
     loop {
         if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
@@ -316,7 +321,8 @@ fn probe_column(
                         && files.file_source.downcast_ref::<ParquetSource>().is_some()
                         && files.file_source.filter().is_some()
                 });
-            return (useful || filtered_parquet).then_some(column);
+            return (useful || filtered_parquet)
+                .then(|| (column, scan.schema().fields()[column].clone()));
         }
         // LIMIT may be fused into a filter or coalesce. Never change which
         // rows it selects by inserting a runtime filter below it.
@@ -460,7 +466,9 @@ mod tests {
             .unwrap(),
         );
         let key = Column::new("join_key", 1);
-        assert_eq!(probe_column(probe.as_ref(), &key, false), Some(1));
+        let (column, field) = probe_column(probe.as_ref(), &key, false).unwrap();
+        assert_eq!(column, 1);
+        assert_eq!(field.name(), "k");
     }
 
     #[test]

@@ -157,6 +157,19 @@ async fn distributed_runtime_filter_matches_unfiltered_joins() {
     let parquet_query = queries[0].replace("JOIN probe", "JOIN parquet_probe");
     let filtered = run(&ctx, &parquet_query).await;
     let plan = run(&ctx, &format!("EXPLAIN ANALYZE {parquet_query}")).await;
+    assert!(
+        plan.lines()
+            .any(|line| line.contains("RuntimeFilterApplyExec")
+                && line.contains("ready=true")),
+        "Parquet keeps the bound Apply by default: {plan}"
+    );
+    run(
+        &ctx,
+        "SET datafusion.execution.parquet.pushdown_filters = true",
+    )
+    .await;
+    assert_eq!(filtered, run(&ctx, &parquet_query).await);
+    let plan = run(&ctx, &format!("EXPLAIN ANALYZE {parquet_query}")).await;
     let reader = plan
         .lines()
         .find(|line| line.contains("DataSourceExec:") && line.contains("parquet_probe/"))
