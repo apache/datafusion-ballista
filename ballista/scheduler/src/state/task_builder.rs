@@ -1390,6 +1390,59 @@ mod tests {
         assert_eq!(config.partitions()[0].len(), 1);
     }
 
+    #[test]
+    fn projected_memory_source_keeps_fetch_when_restricted() {
+        use datafusion::arrow::array::Int32Array;
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let batch = |values: Vec<i32>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![0; values.len()])),
+                    Arc::new(Int32Array::from(values)),
+                ],
+            )
+            .unwrap()
+        };
+        let partitions = [vec![batch(vec![1])], vec![batch(vec![2, 3, 4])]];
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(
+            Column::new_with_schema("b", &schema).unwrap(),
+        ))])
+        .unwrap();
+        let config = MemorySourceConfig::try_new(&partitions, schema, Some(vec![1]))
+            .unwrap()
+            .with_limit(Some(2))
+            .try_with_sort_information(vec![ordering])
+            .unwrap();
+        // DataFusion already rewrote b's index from 1 to 0. Reapplying this
+        // ordering against the original schema would treat index 0 as a.
+        let expr = config.sort_information()[0]
+            .first()
+            .expr
+            .downcast_ref::<Column>()
+            .unwrap();
+        assert_eq!(expr.name(), "b");
+        assert_eq!(expr.index(), 0);
+
+        let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
+        let restricted = restrict_plan_to_partitions(plan, &[1], None).unwrap();
+        let exec = restricted.downcast_ref::<DataSourceExec>().unwrap();
+        let source: &dyn Any = exec.data_source().as_ref();
+        let config = source.downcast_ref::<MemorySourceConfig>().unwrap();
+
+        assert_eq!(config.fetch(), Some(2));
+        assert_eq!(config.projection(), &Some(vec![1]));
+        assert_eq!(config.partitions().len(), 1);
+        assert_eq!(config.partitions()[0][0].num_rows(), 3);
+    }
+
     /// `plan` is an empty in-memory source with `like`'s schema and no
     /// partitions, which the executor decodes as it is.
     fn assert_no_partitions(
