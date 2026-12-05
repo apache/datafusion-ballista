@@ -621,11 +621,16 @@ impl AdaptivePlanner {
         let mut max_passes = None;
         loop {
             let runnable = self.runnable_exchanges();
-            let mut readers = HashMap::new();
+            // Repeats of finished stages resolve in this pass and trigger a
+            // replan before anything launches. Repeats of running stages and
+            // twins launching together wait until the final pass, so a rule in
+            // that replan cannot rewrite an exchange after it has shared a
+            // stage.
+            let mut finished_readers = HashMap::new();
+            let mut deferred_readers = HashMap::new();
             // The first exchange of each key launching now. Repeats among
             // them read its stage, which launches below.
             let mut launching: HashMap<ReuseKey, Arc<dyn ExecutionPlan>> = HashMap::new();
-            let mut reads_finished_stage = false;
             for exec in &runnable {
                 let Some(exchange) = exec.downcast_ref::<ExchangeExec>() else {
                     continue;
@@ -644,23 +649,28 @@ impl AdaptivePlanner {
                         continue;
                     }
                 };
-                let earlier = match self.reusable_stages.get(&key) {
+                match self.reusable_stages.get(&key) {
                     Some(earlier) if self.stage_is_readable(earlier) => {
-                        reads_finished_stage |= as_exchange(earlier).shuffle_created();
-                        earlier
+                        let readers = if as_exchange(earlier).shuffle_created() {
+                            &mut finished_readers
+                        } else {
+                            &mut deferred_readers
+                        };
+                        readers.insert(reader_key(exchange), Arc::clone(earlier));
                     }
                     _ => match launching.entry(key) {
                         Entry::Vacant(entry) => {
                             entry.insert(Arc::clone(exec));
-                            continue;
                         }
-                        Entry::Occupied(entry) => &*entry.into_mut(),
+                        Entry::Occupied(entry) => {
+                            deferred_readers
+                                .insert(reader_key(exchange), Arc::clone(entry.get()));
+                        }
                     },
-                };
-                readers.insert(reader_key(exchange), Arc::clone(earlier));
+                }
             }
 
-            if reads_finished_stage {
+            if !finished_readers.is_empty() {
                 passes += 1;
                 let max = *max_passes.get_or_insert_with(|| count_exchanges(&self.plan));
                 if passes > max {
@@ -668,16 +678,16 @@ impl AdaptivePlanner {
                         "exchange reuse kept resolving exchanges after {passes} replans"
                     );
                 }
-                self.share_stages(&readers)?;
+                self.share_stages(&finished_readers)?;
                 self.replan_stages(Pass::StageReused)?;
                 continue;
             }
 
             self.reusable_stages.extend(launching);
-            if readers.is_empty() {
+            if deferred_readers.is_empty() {
                 return Ok(runnable);
             }
-            self.share_stages(&readers)?;
+            self.share_stages(&deferred_readers)?;
             return Ok(self.runnable_exchanges());
         }
     }
