@@ -60,6 +60,12 @@ class LogicalPlanCacheNode(_message.Message):
     session_id: str
     def __init__(self, cache_id: _Optional[str] = ..., session_id: _Optional[str] = ...) -> None: ...
 
+class BallistaTableProviderNode(_message.Message):
+    __slots__ = ("generate_series",)
+    GENERATE_SERIES_FIELD_NUMBER: _ClassVar[int]
+    generate_series: _datafusion_pb2.GenerateSeriesNode
+    def __init__(self, generate_series: _Optional[_Union[_datafusion_pb2.GenerateSeriesNode, _Mapping]] = ...) -> None: ...
+
 class BallistaPhysicalPlanNode(_message.Message):
     __slots__ = ("shuffle_writer", "shuffle_reader", "unresolved_shuffle", "sort_shuffle_writer", "chaos_exec", "runtime_stats", "buffer", "unordered_range_repartition", "ordered_range_repartition", "per_partition_filter", "partitioned_bounded_window_agg", "range_shuffle_reader", "range_filter", "prefix_merge", "range_shuffle_writer", "distributed_query", "distributed_explain_analyze", "pipelined_shuffle_writer", "pipelined_shuffle_reader", "runtime_filter", "partition_id_repartition")
     SHUFFLE_WRITER_FIELD_NUMBER: _ClassVar[int]
