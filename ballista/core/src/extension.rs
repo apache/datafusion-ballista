@@ -376,21 +376,28 @@ impl SessionStateExt for SessionState {
     }
 
     fn upgrade_for_ballista(
-        self,
+        mut self,
         scheduler_url: String,
     ) -> datafusion::error::Result<SessionState> {
         let codec_logical = self.config().ballista_logical_extension_codec();
         let planner_override = self.config().ballista_query_planner();
 
         let session_config = self.config().clone().upgrade_for_ballista();
-
         let ballista_config = session_config.ballista_config();
+        let create_default_catalog = session_config
+            .options()
+            .catalog
+            .create_default_catalog_and_schema;
+        *self.config_mut() = session_config;
 
         let optimizer_rules =
             crate::optimizer::with_ballista_optimizer_rules(self.optimizers());
 
+        // `new_from_existing` turns off `create_default_catalog_and_schema` when
+        // the default catalog already exists so `build()` does not overwrite it.
+        // Upgrading `self`'s config in place instead of calling `.with_config(...)`
+        // keeps that check intact.
         let builder = SessionStateBuilder::new_from_existing(self)
-            .with_config(session_config)
             .with_optimizer_rules(optimizer_rules)
             .with_cache_factory(Some(Arc::new(BallistaCacheFactory::new())));
 
@@ -406,11 +413,19 @@ impl SessionStateExt for SessionState {
             }
         };
 
-        let session_state = builder
+        let mut session_state = builder
             .with_scalar_functions(ballista_scalar_functions())
             .with_aggregate_functions(ballista_aggregate_functions())
             .with_window_functions(ballista_window_functions())
             .build();
+
+        // Restore the flag after `build()` so `execute_query_params` does not
+        // forward `false` to the scheduler and executors.
+        session_state
+            .config_mut()
+            .options_mut()
+            .catalog
+            .create_default_catalog_and_schema = create_default_catalog;
 
         Ok(session_state)
     }
@@ -1455,5 +1470,49 @@ mod test {
         assert!(state.scalar_functions().contains_key("abs"));
         assert!(state.aggregate_functions().contains_key("count"));
         assert!(state.window_functions().contains_key("row_number"));
+    }
+
+    // `upgrade_for_ballista` must preserve the caller's
+    // `create_default_catalog_and_schema` flag in both directions so
+    // `execute_query_params` does not propagate an altered flag (issue 2960).
+    #[tokio::test]
+    async fn should_preserve_create_default_catalog_flag_on_upgrade() {
+        let state = SessionStateBuilder::new().with_default_features().build();
+        assert!(
+            state
+                .config()
+                .options()
+                .catalog
+                .create_default_catalog_and_schema
+        );
+        let upgraded = state
+            .upgrade_for_ballista("http://localhost:50050".to_string())
+            .unwrap();
+        assert!(
+            upgraded
+                .config()
+                .options()
+                .catalog
+                .create_default_catalog_and_schema
+        );
+
+        let disabled = SessionStateBuilder::new()
+            .with_config(
+                SessionConfig::new().with_create_default_catalog_and_schema(false),
+            )
+            .with_default_features()
+            .build();
+        assert!(disabled.catalog_list().catalog_names().is_empty());
+        let upgraded = disabled
+            .upgrade_for_ballista("http://localhost:50050".to_string())
+            .unwrap();
+        assert!(
+            !upgraded
+                .config()
+                .options()
+                .catalog
+                .create_default_catalog_and_schema
+        );
+        assert!(upgraded.catalog_list().catalog_names().is_empty());
     }
 }
