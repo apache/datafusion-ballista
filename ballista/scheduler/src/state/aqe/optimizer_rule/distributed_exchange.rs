@@ -146,13 +146,11 @@ impl DistributedExchangeRule {
         {
             let input = repartition.input();
             if !matches!(nearest_exchange_status(input), ExchangeStatus::Unresolved) {
-                let exchange_exec = ExchangeExec::new(
-                    input.clone(),
-                    Some(repartition.partitioning().clone()),
+                return Ok(Transformed::yes(ExchangeExec::replacing(
+                    repartition,
                     self.plan_id_generator
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                );
-                return Ok(Transformed::yes(Arc::new(exchange_exec)));
+                )));
             }
         } else if !execution_plan.is::<ExchangeExec>() {
             let children = execution_plan.children();
