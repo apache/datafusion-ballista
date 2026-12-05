@@ -285,6 +285,8 @@ impl Default for BallistaLogicalExtensionCodec {
         }
     }
 }
+const DEFAULT_TABLE_PROVIDER_MARKER: u8 = 0x00;
+const BALLISTA_TABLE_PROVIDER_MARKER: u8 = 0x01;
 
 impl LogicalExtensionCodec for BallistaLogicalExtensionCodec {
     fn try_decode(
@@ -344,30 +346,6 @@ impl LogicalExtensionCodec for BallistaLogicalExtensionCodec {
         }
     }
 
-    fn try_decode_table_provider(
-        &self,
-        buf: &[u8],
-        table_ref: &datafusion::common::TableReference,
-        schema: SchemaRef,
-        ctx: &TaskContext,
-    ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
-        let provider = protobuf::BallistaTableProviderNode::decode(buf)
-            .ok()
-            .and_then(|node| node.table_provider_type);
-
-        let Some(provider) = provider else {
-            return self
-                .default_codec
-                .try_decode_table_provider(buf, table_ref, schema, ctx);
-        };
-
-        match provider {
-            protobuf::ballista_table_provider_node::TableProviderType::GenerateSeries(
-                node,
-            ) => decode_generate_series_table(&node, schema),
-        }
-    }
-
     fn try_encode_table_provider(
         &self,
         table_ref: &datafusion::common::TableReference,
@@ -377,27 +355,82 @@ impl LogicalExtensionCodec for BallistaLogicalExtensionCodec {
         if let Some(table) =
             (&*node as &dyn std::any::Any).downcast_ref::<GenerateSeriesTable>()
         {
+            // batch_size only configures the internal generator iterator; it is not
+            // serialized into the protobuf or used when reconstructing the table.
             let generator = table.as_generator(8192)?;
-            let series_proto = generator.read().try_to_proto()?.ok_or_else(|| {
-                DataFusionError::Internal(
-                    "failed to serialize generate_series table provider".to_owned(),
-                )
-            })?;
+            let node = generator
+                .read()
+                .try_to_proto()
+                .map_err(|e| {
+                    DataFusionError::Plan(format!(
+                        "Failed to serialize GenerateSeriesTable: {e}"
+                    ))
+                })?
+                .ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "GenerateSeriesTable returned empty protobuf node".to_string(),
+                    )
+                })?;
+
             let proto = protobuf::BallistaTableProviderNode {
                 table_provider_type: Some(
                     protobuf::ballista_table_provider_node::TableProviderType::GenerateSeries(
-                        series_proto,
+                        node,
                     ),
                 ),
             };
+
+            buf.push(BALLISTA_TABLE_PROVIDER_MARKER);
             proto.encode(buf).map_err(|e| {
-                DataFusionError::Internal(format!(
-                    "failed to encode generate_series table provider: {e:?}"
+                DataFusionError::Plan(format!(
+                    "Failed to encode BallistaTableProviderNode: {e}"
                 ))
-            })
+            })?;
+            Ok(())
         } else {
+            buf.push(DEFAULT_TABLE_PROVIDER_MARKER);
             self.default_codec
                 .try_encode_table_provider(table_ref, node, buf)
+        }
+    }
+
+    fn try_decode_table_provider(
+        &self,
+        buf: &[u8],
+        table_ref: &datafusion::common::TableReference,
+        schema: SchemaRef,
+        ctx: &TaskContext,
+    ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+        let (&marker, payload) = buf.split_first().ok_or_else(|| {
+            DataFusionError::Plan("Empty buffer when decoding table provider".to_string())
+        })?;
+
+        match marker {
+            BALLISTA_TABLE_PROVIDER_MARKER => {
+                let proto = protobuf::BallistaTableProviderNode::decode(payload)
+                    .map_err(|e| {
+                        DataFusionError::Plan(format!(
+                            "Failed to decode BallistaTableProviderNode: {e}"
+                        ))
+                    })?;
+
+                match proto.table_provider_type {
+                    Some(
+                        protobuf::ballista_table_provider_node::TableProviderType::GenerateSeries(
+                            node,
+                        ),
+                    ) => decode_generate_series_table(&node, schema),
+                    None => Err(DataFusionError::Plan(
+                        "BallistaTableProviderNode missing table_provider_type".to_string(),
+                    )),
+                }
+            }
+            DEFAULT_TABLE_PROVIDER_MARKER => self
+                .default_codec
+                .try_decode_table_provider(payload, table_ref, schema, ctx),
+            other => Err(DataFusionError::Plan(format!(
+                "Unknown table provider codec marker: {other}"
+            ))),
         }
     }
 

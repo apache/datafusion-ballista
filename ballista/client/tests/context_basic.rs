@@ -499,6 +499,21 @@ mod basic {
         ];
         assert_result_eq(expected, &res);
 
+        let res = context
+            .sql("SELECT * FROM generate_series(arrow_cast('2025-01-01T00:00:00+02:00', 'Timestamp(Nanosecond, Some(\"+02:00\"))'), arrow_cast('2025-01-01T02:00:00+02:00', 'Timestamp(Nanosecond, Some(\"+02:00\"))'), INTERVAL '1 hour')")
+            .await?
+            .collect()
+            .await?;
+        let expected = vec![
+            "+---------------------------+",
+            "| value                     |",
+            "+---------------------------+",
+            "| 2025-01-01T00:00:00+02:00 |",
+            "| 2025-01-01T01:00:00+02:00 |",
+            "| 2025-01-01T02:00:00+02:00 |",
+            "+---------------------------+",
+        ];
+        assert_result_eq(expected, &res);
         Ok(())
     }
 }
