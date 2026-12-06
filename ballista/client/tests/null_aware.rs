@@ -25,7 +25,7 @@ mod null_aware {
 
     use crate::common::{
         ballista_state, check_matches, collect_text, datafusion_context,
-        register_csv_tables, set_option,
+        register_csv_tables, set_option, test_data_dir,
     };
     use ballista::prelude::SessionContextExt;
     use ballista_core::config::BALLISTA_EXECUTION_MODE;
@@ -160,37 +160,11 @@ mod null_aware {
     // DataFusion over the same inputs.
     #[tokio::test]
     async fn correlated_and_multi_column_not_in() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path();
-
-        // Multi-partition tables covering NULLs in outer value, subquery value,
-        // and correlation key, plus empty-group and definite-mismatch tuple cases.
-        let left = dir.join("c1");
-        fs::create_dir_all(&left).unwrap();
-        fs::write(left.join("p0.csv"), "a,b,g\n1,100,10\n,100,10\n").unwrap();
-        fs::write(left.join("p1.csv"), "a,b,g\n1,100,7\n2,200,7\n").unwrap();
-        fs::write(left.join("p2.csv"), "a,b,g\n1,,\n,100,99\n").unwrap();
-        fs::write(
-            left.join("p3.csv"),
-            "a,b,g\n1,100,20\n1,,20\n2,,20\n2,200,\n",
-        )
-        .unwrap();
-
-        let right = dir.join("c2");
-        fs::create_dir_all(&right).unwrap();
-        for (i, seed) in [",100,10\n", "2,200,7\n", "1,100,20\n", "3,300,30\n"]
-            .into_iter()
-            .enumerate()
-        {
-            let mut s = format!("x,y,g\n{seed}");
-            // Extra non-matching rows keep `c2` larger than `c1` in both row count
-            // and serialized byte size so the join runs as `LeftAnti`.
-            for k in 0..16i32 {
-                let g = 100 + i as i32 * 20 + k;
-                s.push_str(&format!("{},{},{g}\n", 10 + k, 1000 + k));
-            }
-            fs::write(right.join(format!("p{i}.csv")), s).unwrap();
-        }
+        // Static multi-file CSV fixtures (`c1`, `c2`: 4 files each -> 4 partitions,
+        // covering NULLs in outer/subquery/correlation columns, with extra rows in
+        // `c2` so it stays larger than `c1` and the join runs as `LeftAnti`).
+        // Ballista cannot serialize `MemTable` providers in logical plans.
+        let dir = Path::new(&test_data_dir()).join("null_aware");
 
         let queries: &[(&str, &str)] = &[
             // Exact repro from apache/datafusion-ballista#2953 (correlated NOT IN with a constant).
@@ -249,7 +223,7 @@ mod null_aware {
         ];
 
         let df_ctx = datafusion_context();
-        register_csv_tables(&df_ctx, dir, &["c1", "c2"]).await;
+        register_csv_tables(&df_ctx, &dir, &["c1", "c2"]).await;
         let mut expected = vec![];
         for (_, sql) in queries {
             expected.push(collect_text(&df_ctx, sql).await);
@@ -272,7 +246,7 @@ mod null_aware {
                 }
                 _ => unreachable!(),
             }
-            register_csv_tables(&ctx, dir, &["c1", "c2"]).await;
+            register_csv_tables(&ctx, &dir, &["c1", "c2"]).await;
 
             for ((name, sql), expected) in queries.iter().zip(&expected) {
                 let label = format!("correlated/{variant}/{name}");
