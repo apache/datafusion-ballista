@@ -20,7 +20,7 @@ use ballista_core::execution_plans::{
 };
 use ballista_core::serde::scheduler::PartitionLocation;
 use datafusion::common::{ColumnStatistics, ScalarValue};
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
 use datafusion::physical_plan::Statistics;
 use datafusion::{
     common::tree_node::TreeNodeRecursion,
@@ -33,7 +33,7 @@ use datafusion::{
 use log::trace;
 use parking_lot::Mutex;
 use std::ops::Deref;
-use std::sync::{Arc, atomic::AtomicI64};
+use std::sync::{Arc, OnceLock, atomic::AtomicI64};
 
 /// Range-partition boundaries recovered from an
 /// `UnorderedRangeRepartitionExec` / `OrderedRangeRepartitionExec` upstream
@@ -86,6 +86,12 @@ pub struct ExchangeExec {
     /// can not be assumed.
     shuffle_partitions: Arc<Mutex<Option<Vec<Vec<PartitionLocation>>>>>,
 
+    /// The properties and input ordering from when the stage launched, set in
+    /// [`Self::set_stage_id`]. They describe what the stage writes, so the
+    /// exchange reports these even if a replan changes its input. Copies that
+    /// read the same stage share this.
+    launched: Arc<OnceLock<Launched>>,
+
     /// Per-column statistics the stage's tasks reported for everything they
     /// wrote, one entry per output column. Set alongside `shuffle_partitions`
     /// when the stage completes, and shared with clones the same way.
@@ -125,6 +131,13 @@ pub struct ExchangeExec {
     /// usually used in broadcast joins.
     /// CollectLeft HashJoin equivalent in datafusion
     pub(crate) broadcast: bool,
+}
+
+/// See `ExchangeExec::launched`.
+#[derive(Debug)]
+struct Launched {
+    properties: Arc<PlanProperties>,
+    input_ordering: Option<LexOrdering>,
 }
 
 impl ExchangeExec {
@@ -227,6 +240,7 @@ impl ExchangeExec {
             plan_id,
             stage_id,
             shuffle_partitions: stage_partitions,
+            launched: Arc::new(OnceLock::new()),
             column_statistics,
             partitioning,
             coalesce,
@@ -288,8 +302,13 @@ impl ExchangeExec {
         partitions.into_iter().flatten().collect()
     }
 
-    /// sets the stage id running this exchange
+    /// Sets the stage id running this exchange and saves its current
+    /// properties, see `launched`.
     pub fn set_stage_id(&self, id: usize) {
+        let _ = self.launched.set(Launched {
+            properties: Arc::clone(&self.properties),
+            input_ordering: self.input.output_ordering().cloned(),
+        });
         self.stage_id
             .store(id as i64, std::sync::atomic::Ordering::Relaxed);
     }
@@ -358,6 +377,7 @@ impl ExchangeExec {
             inactive,
         );
         exchange.skew_join = self.skew_join.clone();
+        exchange.launched = self.launched.clone();
         exchange
     }
 
@@ -372,7 +392,7 @@ impl ExchangeExec {
     /// fresh coalesce and skew-join slots, since each consuming stage decides
     /// those for its own alignment group.
     pub(crate) fn share_stage_of(&self, canonical: &ExchangeExec) -> Self {
-        Self::new_with_details(
+        let mut exchange = Self::new_with_details(
             canonical.input.clone(),
             canonical.partitioning.clone(),
             self.plan_id,
@@ -383,7 +403,9 @@ impl ExchangeExec {
             canonical.range_repartition_routing.clone(),
             canonical.broadcast,
             self.inactive_stage,
-        )
+        );
+        exchange.launched = canonical.launched.clone();
+        exchange
     }
 
     /// Identifies the stage state this exchange shares with its other
@@ -395,6 +417,15 @@ impl ExchangeExec {
     /// The plan whose output this exchange shuffles.
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
         &self.input
+    }
+
+    /// The input's ordering. Once the stage has launched, this is the ordering
+    /// it launched with, even if a replan changes the input.
+    pub fn input_ordering(&self) -> Option<&LexOrdering> {
+        match self.launched.get() {
+            Some(launched) => launched.input_ordering.as_ref(),
+            None => self.input.output_ordering(),
+        }
     }
 
     /// Attaches a `CoalescePlan` to this Exchange. The adapter consumes the
@@ -507,7 +538,9 @@ impl ExecutionPlan for ExchangeExec {
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
+        self.launched
+            .get()
+            .map_or(&self.properties, |launched| &launched.properties)
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
@@ -559,6 +592,7 @@ impl ExecutionPlan for ExchangeExec {
             );
 
             new_exec.skew_join = self.skew_join.clone();
+            new_exec.launched = self.launched.clone();
             Ok(Arc::new(new_exec))
         } else {
             Err(DataFusionError::Plan(
@@ -877,5 +911,102 @@ mod shared_stage_tests {
         }));
 
         assert!(reader.coalesce().is_none());
+    }
+}
+
+#[cfg(test)]
+mod launched_properties_tests {
+    //! A launched exchange reports the same properties after a replan.
+    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_expr::{PhysicalSortExpr, expressions::Column};
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::{
+        ChildrenPropertiesMode, ExecutionPlanProperties, ReplaceChildrenOptions,
+    };
+
+    fn source(partitions: usize) -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        Arc::new(EmptyExec::new(schema).with_partitions(partitions))
+    }
+
+    /// Four partitions, each sorted by `a`.
+    fn sorted_source() -> Arc<dyn ExecutionPlan> {
+        let key = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
+        let ordering = LexOrdering::new(vec![key]).unwrap();
+        Arc::new(SortExec::new(ordering, source(4)).with_preserve_partitioning(true))
+    }
+
+    fn rebuild(
+        exchange: Arc<dyn ExecutionPlan>,
+        input: Arc<dyn ExecutionPlan>,
+    ) -> Arc<dyn ExecutionPlan> {
+        exchange
+            .replace_children(
+                vec![input],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn follows_its_input_until_its_stage_launches() {
+        let exchange: Arc<dyn ExecutionPlan> =
+            Arc::new(ExchangeExec::new(source(4), None, 0));
+        let rebuilt = rebuild(exchange, source(1));
+        assert_eq!(rebuilt.output_partitioning().partition_count(), 1);
+    }
+
+    #[test]
+    fn keeps_the_launched_partitioning_when_its_input_is_rewritten() {
+        let exchange = Arc::new(ExchangeExec::new(source(4), None, 0));
+        exchange.set_stage_id(3);
+        exchange.resolve_shuffle_partitions(vec![vec![]; 4]);
+
+        let rebuilt = rebuild(exchange, source(1));
+        assert_eq!(rebuilt.output_partitioning().partition_count(), 4);
+        let rebuilt = rebuild(rebuilt, source(2));
+        assert_eq!(rebuilt.output_partitioning().partition_count(), 4);
+    }
+
+    /// Covers a replan that removes a sort, and one that adds a sort.
+    #[test]
+    fn keeps_the_launched_ordering_when_its_input_is_rewritten() {
+        for (launched, rewritten, sorted) in [
+            (sorted_source(), source(4), true),
+            (source(4), sorted_source(), false),
+        ] {
+            let exchange = Arc::new(ExchangeExec::new(launched, None, 0));
+            exchange.set_stage_id(3);
+
+            let rebuilt = rebuild(exchange, rewritten);
+            assert_eq!(rebuilt.output_ordering().is_some(), sorted);
+            let rebuilt = rebuilt.downcast_ref::<ExchangeExec>().unwrap();
+            assert_eq!(rebuilt.input_ordering().is_some(), sorted);
+        }
+    }
+
+    #[test]
+    fn copies_that_share_the_stage_keep_the_launched_partitioning() {
+        let exchange = ExchangeExec::new(source(4), None, 0);
+        exchange.set_stage_id(3);
+        let held = exchange.with_inactive_stage(true);
+        let held = rebuild(Arc::new(held), source(1));
+        assert_eq!(held.output_partitioning().partition_count(), 4);
+
+        // An exchange that reuses the stage reports 4 partitions too.
+        let canonical = rebuild(Arc::new(exchange), source(1));
+        let canonical = canonical.downcast_ref::<ExchangeExec>().unwrap();
+        let reader = ExchangeExec::new(source(1), None, 1).share_stage_of(canonical);
+        assert_eq!(reader.properties().partitioning.partition_count(), 4);
+    }
+
+    #[test]
+    fn a_broadcast_of_a_launched_exchange_reports_one_partition() {
+        let exchange = ExchangeExec::new(source(4), None, 0);
+        exchange.set_stage_id(3);
+        let broadcast = exchange.to_broadcast(1);
+        assert_eq!(broadcast.properties().partitioning.partition_count(), 1);
     }
 }
