@@ -69,6 +69,12 @@ mod null_aware {
             "order_by",
             "select a from t1 where a not in (select b from t2) order by a",
         ),
+        // The adaptive planner swaps this join after t1's stage has finished. The
+        // sort runs in a later stage.
+        (
+            "order_by_over_swapped_join",
+            "select a from t1 where a not in (select b from t2 where b > 2) order by a",
+        ),
         // An aggregate above the join, so `EnsureRequirements` reruns over its stage.
         (
             "group_by",
