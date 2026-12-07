@@ -119,7 +119,7 @@ def generate_python_stubs():
         sys.exit(
             "error: regenerating the Python gRPC stubs failed.\n"
             "  Install the dev dependencies with "
-            "`uv sync --dev --no-install-package ballista` in `python/`, "
+            "`uv sync --only-dev` in `python/`, "
             "then run `./dev/generate_proto.sh` there."
         )
     print("regenerated Python gRPC stubs in python/python/ballista/proto")

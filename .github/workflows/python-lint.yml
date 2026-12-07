@@ -59,12 +59,12 @@ jobs:
         with:
           enable-cache: true
 
-      # Use the --no-install-package to only install the dependencies
-      # but do not yet build the rust library
+      # Ruff and the stub check need only the dev dependency group, not the Rust
+      # library or datafusion.
       - name: Install dependencies
         run: |
           cd python
-          uv sync --dev --no-install-package ballista
+          uv sync --only-dev
 
       # Update output format to enable automatic inline annotations.
       - name: Run Ruff

@@ -44,7 +44,7 @@ classifiers = [
     "Programming Language :: Rust",
 ]
 dependencies = [
-    "datafusion==55",
+    "datafusion==56",
 ]
 dynamic = ["version"]
 
@@ -94,6 +94,12 @@ include = [
 exclude = [".github/**", "ci/**", ".asf.yaml"]
 # Require Cargo.lock is up to date
 locked = true
+
+# datafusion 56.0.0 is not on PyPI yet, so build it from the datafusion-python
+# commit that Cargo.toml links, because the two exchange objects over the FFI.
+# Remove this source once 56.0.0 is published.
+[tool.uv.sources]
+datafusion = { git = "https://github.com/apache/datafusion-python", rev = "f029726011bce9dd49ffb091d120f400f08217b1" }
 
 [dependency-groups]
 dev = [
