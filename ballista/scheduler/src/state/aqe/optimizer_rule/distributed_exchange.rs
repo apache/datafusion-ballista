@@ -30,6 +30,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -83,6 +84,7 @@ impl DistributedExchangeRule {
         if probe_needs_one_task(&execution_plan)
             && let [left, right] = execution_plan.children().as_slice()
             && right.downcast_ref::<CoalescePartitionsExec>().is_none()
+            && !is_single_empty_partition(right)
         {
             let left = Arc::clone(left);
             let right = Arc::clone(right);
@@ -234,6 +236,15 @@ impl DistributedExchangeRule {
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         )?))
     }
+}
+
+/// Whether `plan` is an [`EmptyExec`] with one partition. It already runs in
+/// one task and has nothing to stage. An exchange over it is collapsed again by
+/// `PropagateEmptyExecRule` and reuses the finished stage, so wrapping it never
+/// reaches a fixed point (#2955).
+fn is_single_empty_partition(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.is::<EmptyExec>()
+        && plan.properties().output_partitioning().partition_count() == 1
 }
 
 /// Whether `plan` is a join that must see every probe partition in one task.
@@ -566,6 +577,47 @@ mod tests {
             CoalescePartitionsExec
               ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
                 StatisticsExec: col_count=1, row_count=Absent
+        ");
+    }
+
+    /// A one-partition `EmptyExec` probe, as planned for an empty subquery or
+    /// left by `PropagateEmptyExecRule` once the probe's stage ran empty, stays
+    /// as it is. Wrapping it added an exchange on every replan, and the
+    /// adaptive planner never finished (#2955).
+    #[test]
+    fn null_aware_join_keeps_single_empty_probe() {
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let left = leaf_exec();
+        let right = Arc::new(EmptyExec::new(left.schema())) as Arc<dyn ExecutionPlan>;
+        let join = Arc::new(
+            HashJoinExec::try_new(
+                left,
+                right,
+                vec![(
+                    Arc::new(Column::new("a", 0)) as _,
+                    Arc::new(Column::new("a", 0)) as _,
+                )],
+                None,
+                &JoinType::LeftMark,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                true,
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+
+        let result = DistributedExchangeRule::default()
+            .optimize(join, &config())
+            .unwrap();
+
+        assert_plan!(result.as_ref(), @ r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+          HashJoinExec: mode=CollectLeft, join_type=LeftMark, on=[(a@0, a@0)], null_aware
+            StatisticsExec: col_count=1, row_count=Absent
+            EmptyExec
         ");
     }
 
