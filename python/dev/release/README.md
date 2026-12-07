@@ -74,6 +74,11 @@ Create a PR against `main` that moves `python/` to the new release:
 - Update `datafusion-python` to its new release, and update `datafusion`, `datafusion-proto` and
   `pyo3` to the versions that datafusion-python uses, so that everything links the same DataFusion.
 - Update the `datafusion` requirement in `python/pyproject.toml`.
+- If datafusion-python has not published the release yet, pin a commit of its `main` branch (or
+  its release candidate tag) in `python/Cargo.toml` as a git dependency, in
+  `python/pyproject.toml` under `[tool.uv.sources]`, and in `python/requirements.txt`, all at the
+  same revision. Switch them to the published release before tagging, because
+  `check-cargo-lock.py` rejects git dependencies.
 - Refresh the lock files by running `cargo update` and `uv lock` in `python/`.
 
 Once the PR is merged, cherry-pick it onto the release branch.
