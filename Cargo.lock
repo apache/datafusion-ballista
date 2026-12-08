@@ -3114,9 +3114,9 @@ dependencies = [
 
 [[package]]
 name = "datasketches"
-version = "0.6.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17518a0e88b8a18c546a855d9db6455caaea7865774364bff759edf6a4731aca"
+checksum = "664a39706515e5585618f0c835cac28b5038a5025f49d242fa788118e1acc588"
 
 [[package]]
 name = "deltae"
