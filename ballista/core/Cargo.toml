@@ -31,14 +31,10 @@ build = "build.rs"
 # Exclude proto files so crates.io consumers don't need protoc
 exclude = ["*.proto"]
 
-[package.metadata.docs.rs]
-rustc-args = ["--cfg", "docsrs"]
-
 [features]
 arrow-ipc-optimizations = []
 build-binary = ["clap", "lru", "object_store"]
 default = ["arrow-ipc-optimizations"]
-docsrs = []
 # Used for testing ONLY: causes all values to hash to the same value (test for collisions)
 force_hash_collisions = ["datafusion/force_hash_collisions"]
 utoipa = ["dep:utoipa"]
