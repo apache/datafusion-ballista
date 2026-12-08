@@ -226,13 +226,13 @@ pub struct Config {
     )]
     pub memory_pool_fraction: f64,
     /// Maximum disk space spill files may use, per session runtime (shared by
-    /// that session's tasks). When unset, defaults to the larger of the work
-    /// dir filesystem's free space at startup and DataFusion's 100 GB default.
+    /// that session's tasks). When unset, the executor periodically adjusts the
+    /// limit based on free space in the work directory.
     /// Accepts the same values as `--memory-pool-size`.
     #[arg(
         long,
         value_parser = parse_memory_pool_size,
-        help = "Max disk space for spill files per session runtime (e.g. \"1TB\"). Unset = the larger of the work dir's free space at startup and DataFusion's 100GB default."
+        help = "Max disk space for spill files per session runtime (e.g. \"1TB\"). When unset, the executor adjusts the limit as work-directory free space changes."
     )]
     pub max_temp_directory_size: Option<u64>,
     /// Maximum number of (session, config fingerprint) entries whose shared
