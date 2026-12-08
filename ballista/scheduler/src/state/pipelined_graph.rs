@@ -73,7 +73,7 @@ use crate::scheduler_server::event::QueryStageSchedulerEvent;
 use crate::scheduler_server::timestamp_millis;
 use crate::state::execution_graph::{
     ExecutionGraph, ExecutionGraphBox, ExecutionStage, ExecutionStageBuilder,
-    RunningTaskInfo, append_task, waiting_external_inputs,
+    RunningTaskInfo, waiting_external_inputs,
 };
 use crate::state::execution_stage::{
     PendingPartitions, RunningStage, external_fetch_failures, external_reader_partitions,
@@ -512,8 +512,7 @@ impl PipelinedExecutionGraph {
             for (task_id, (executor_id, slice)) in tasks.iter().enumerate() {
                 // The job's reservation covers every task and is released
                 // when the job ends, so no task carries vcores of its own.
-                let mut task = append_task(
-                    &mut running,
+                let mut task = running.append_task(
                     &self.session_id,
                     &self.job_id,
                     executor_id,

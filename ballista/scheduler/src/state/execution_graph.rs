@@ -175,8 +175,8 @@ pub trait ExecutionGraph: Debug {
     ///
     /// Returns a mutable reference to the running stage if a suitable
     /// stage is found. task_id is assigned per-stage as
-    /// `task_infos.len()` at bind time (see `append_task`), so no external
-    /// generator is needed.
+    /// `task_infos.len()` at bind time (see `RunningStage::append_task`),
+    /// so no external generator is needed.
     fn fetch_running_stage(&mut self, black_list: &[usize]) -> Option<&mut RunningStage>;
 
     /// Updates the job status.
@@ -1811,8 +1811,7 @@ impl ExecutionGraph for StaticExecutionGraph {
                     )));
                 }
                 let vcores_consumed = input_partition_ids.len() as u32;
-                Ok(append_task(
-                    stage,
+                Ok(stage.append_task(
                     &session_id,
                     &job_id,
                     executor_id,
@@ -1875,50 +1874,6 @@ pub fn create_task_info(executor_id: String, task_id: usize) -> TaskInfo {
         task_status: task_status::Status::Running(RunningTask { executor_id }),
         global_input_partition_ids: vec![],
         vcores_consumed: 0,
-    }
-}
-
-/// Append a task over `input_partition_ids` to `stage`, running on
-/// `executor_id`, and return its description for dispatch.
-///
-/// The task's id is its append slot in `task_infos`, which makes
-/// `(job_id, stage_id, task_id)` globally unique. The caller draws the
-/// partitions (usually from `pending`) and accounts for the vcores.
-///
-/// `vcores_consumed` is recorded on both the `TaskInfo` and the description.
-/// A caller whose tasks hold no vcores of their own passes 0 and sets the
-/// description's value itself.
-pub(crate) fn append_task(
-    stage: &mut RunningStage,
-    session_id: &str,
-    job_id: &JobId,
-    executor_id: &str,
-    input_partition_ids: Vec<usize>,
-    vcores_consumed: u32,
-) -> TaskDescription {
-    let task_id = stage.task_infos.len();
-    let task_attempt = input_partition_ids
-        .iter()
-        .map(|pid| stage.task_failure_numbers[*pid])
-        .max()
-        .unwrap_or(0);
-    let mut task_info = create_task_info(executor_id.to_string(), task_id);
-    task_info.global_input_partition_ids = input_partition_ids.clone();
-    task_info.vcores_consumed = vcores_consumed;
-    stage.task_infos.push(task_info);
-    TaskDescription {
-        session_id: session_id.to_string(),
-        key: TaskKey {
-            job_id: job_id.clone(),
-            stage_id: stage.stage_id,
-            task_id,
-        },
-        stage_attempt_num: stage.stage_attempt_num,
-        task_attempt,
-        global_input_partition_ids: input_partition_ids,
-        vcores_consumed,
-        plan: stage.plan.clone(),
-        session_config: stage.session_config.clone(),
     }
 }
 

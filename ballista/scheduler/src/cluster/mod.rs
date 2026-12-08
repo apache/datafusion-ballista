@@ -23,7 +23,7 @@ use crate::scheduler_server::SessionBuilder;
 use crate::state::cache_registry::{
     BeginOutcome, CacheKey, CompleteOutcome, MaterializedCache,
 };
-use crate::state::execution_graph::{ExecutionGraphBox, TaskDescription, append_task};
+use crate::state::execution_graph::{ExecutionGraphBox, TaskDescription};
 use crate::state::session_manager::share_file_statistics_cache;
 use crate::state::task_manager::JobInfoCache;
 use ballista_core::config::BallistaConfig;
@@ -654,8 +654,7 @@ fn bind_one(
         is_collapse,
     );
     let executor_id = budget.executor_id.clone();
-    let task_desc = append_task(
-        running_stage,
+    let task_desc = running_stage.append_task(
         session_id,
         job_id,
         &executor_id,

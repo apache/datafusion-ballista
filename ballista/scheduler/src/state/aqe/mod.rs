@@ -1683,8 +1683,7 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
                     )));
                 }
                 let vcores_consumed = input_partition_ids.len() as u32;
-                Ok(crate::state::execution_graph::append_task(
-                    stage,
+                Ok(stage.append_task(
                     &session_id,
                     &job_id,
                     executor_id,
