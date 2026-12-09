@@ -175,8 +175,8 @@ pub trait ExecutionGraph: Debug {
     ///
     /// Returns a mutable reference to the running stage if a suitable
     /// stage is found. task_id is assigned per-stage as
-    /// `task_infos.len()` at bind time (see `bind_one`), so no external
-    /// generator is needed.
+    /// `task_infos.len()` at bind time (see `RunningStage::append_task`),
+    /// so no external generator is needed.
     fn fetch_running_stage(&mut self, black_list: &[usize]) -> Option<&mut RunningStage>;
 
     /// Updates the job status.
@@ -1810,51 +1810,14 @@ impl ExecutionGraph for StaticExecutionGraph {
                         "Error getting next task for job {job_id}: Stage {stage_id} is ready but has no pending tasks"
                     )));
                 }
-                // task_id is the append slot in `task_infos` — assigned as
-                // `task_infos.len()` at bind time. `(job_id, stage_id, task_id)`
-                // is globally unique.
-                let task_id = stage.task_infos.len();
-                let task_attempt = input_partition_ids
-                    .iter()
-                    .map(|pid| stage.task_failure_numbers[*pid])
-                    .max()
-                    .unwrap_or(0);
-                let task_info = TaskInfo {
-                    task_id,
-                    scheduled_time: SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis(),
-                    // Those times will be updated when the task finish
-                    launch_time: 0,
-                    start_exec_time: 0,
-                    end_exec_time: 0,
-                    finish_time: 0,
-                    task_status: task_status::Status::Running(RunningTask {
-                        executor_id: executor_id.to_owned()
-                    }),
-                    global_input_partition_ids: input_partition_ids.clone(),
-                    vcores_consumed: input_partition_ids.len() as u32,
-                };
-                stage.task_infos.push(task_info);
-
-                let key = TaskKey {
-                    job_id,
-                    stage_id: *stage_id,
-                    task_id,
-                };
-
                 let vcores_consumed = input_partition_ids.len() as u32;
-                Ok(TaskDescription {
-                    session_id,
-                    key,
-                    stage_attempt_num: stage.stage_attempt_num,
-                    task_attempt,
-                    global_input_partition_ids: input_partition_ids,
+                Ok(stage.append_task(
+                    &session_id,
+                    &job_id,
+                    executor_id,
+                    input_partition_ids,
                     vcores_consumed,
-                    plan: stage.plan.clone(),
-                    session_config: self.session_config.clone()
-                })
+                ))
             } else {
                 Err(BallistaError::General(format!("Stage {stage_id} is not a running stage")))
             }
