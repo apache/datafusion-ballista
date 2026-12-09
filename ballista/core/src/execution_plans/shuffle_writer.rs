@@ -1338,7 +1338,6 @@ fn collect_window_state_against_slice(
 }
 
 #[cfg(test)]
-#[allow(dead_code, unused_imports)] // clippy false positive with local imports
 mod tests {
     use super::*;
     use crate::error::BallistaError;

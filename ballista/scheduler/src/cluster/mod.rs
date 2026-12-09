@@ -57,7 +57,6 @@ pub mod memory;
 
 /// Test utilities for cluster state testing.
 #[cfg(test)]
-#[allow(clippy::uninlined_format_args)]
 pub mod test_util;
 
 /// Enum to configure the cluster state storage backend.

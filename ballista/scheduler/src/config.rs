@@ -18,13 +18,6 @@
 
 //! Ballista scheduler specific configuration
 
-//
-// configure me does not follow clippy spec
-// we need to replace it with some other library
-// as mentioned in https://github.com/apache/datafusion-ballista/issues/1271
-//
-#![allow(clippy::uninlined_format_args)]
-
 use crate::SessionBuilder;
 use crate::cluster::DistributionPolicy;
 use crate::scheduler_server::JobIdGenerator;

@@ -192,7 +192,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
     }
 
     /// Creates a new `SchedulerServer` with a custom task launcher.
-    #[allow(dead_code)]
     pub fn new_with_task_launcher(
         scheduler_endpoint: String,
         cluster: BallistaCluster,

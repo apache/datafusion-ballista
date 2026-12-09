@@ -1325,7 +1325,6 @@ impl BallistaConfig {
         }
     }
 
-    #[allow(dead_code)]
     fn get_bool_setting(&self, key: &str) -> bool {
         if let Some(v) = self.settings.get(key) {
             // infallible because we validate all configs in the constructor
@@ -1337,7 +1336,6 @@ impl BallistaConfig {
             v.parse::<bool>().unwrap()
         }
     }
-    #[allow(dead_code)]
     fn get_string_setting(&self, key: &str) -> String {
         if let Some(v) = self.settings.get(key) {
             // infallible because we validate all configs in the constructor
@@ -1350,7 +1348,6 @@ impl BallistaConfig {
         }
     }
 
-    #[allow(dead_code)]
     fn get_float_setting(&self, key: &str) -> f64 {
         if let Some(v) = self.settings.get(key) {
             // infallible because we validate all configs in the constructor
