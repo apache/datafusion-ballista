@@ -16,7 +16,6 @@
 // under the License.
 
 use crate::fetch::ResultFetch;
-use crate::rest::find_stage;
 use nix::fcntl::{Flock, FlockArg};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -95,10 +94,6 @@ fn binary(name: &str) -> PathBuf {
 /// `child` is used by this task's `kill_executor`/`executor_is_alive`.
 pub(crate) struct ExecutorHandle {
     pub(crate) child: Child,
-    #[allow(dead_code)]
-    pub(crate) port: u16,
-    #[allow(dead_code)]
-    pub(crate) grpc_port: u16,
     pub(crate) work_dir: PathBuf,
 }
 
@@ -466,19 +461,9 @@ impl TestCluster {
             .map_err(|e| format!("spawn executor {index}: {e}"))?;
 
         if self.executors.len() > index {
-            self.executors[index] = ExecutorHandle {
-                child,
-                port,
-                grpc_port,
-                work_dir,
-            };
+            self.executors[index] = ExecutorHandle { child, work_dir };
         } else {
-            self.executors.push(ExecutorHandle {
-                child,
-                port,
-                grpc_port,
-                work_dir,
-            });
+            self.executors.push(ExecutorHandle { child, work_dir });
         }
         Ok(())
     }
@@ -705,33 +690,6 @@ impl TestCluster {
             "Successful",
         )
         .await
-    }
-
-    /// Block until every task in `stage_id` is Successful.
-    pub async fn await_stage_successful(
-        &self,
-        job_id: &str,
-        stage_id: usize,
-    ) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let stages = self.stages(job_id).await?;
-            if let Some(stage) = find_stage(&stages, stage_id)
-                && let Some(tasks) = stage.get("tasks").and_then(|t| t.as_array())
-            {
-                let all_ok = !tasks.is_empty()
-                    && tasks.iter().all(|t| {
-                        t.get("status").and_then(|s| s.as_str()) == Some("Successful")
-                    });
-                if all_ok {
-                    return Ok(());
-                }
-            }
-            if Instant::now() > deadline {
-                return Err(format!("timed out waiting for stage {stage_id} to succeed"));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
     }
 
     /// The scheduler's short categorical job status: "Queued", "Running",
