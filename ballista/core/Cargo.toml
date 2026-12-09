@@ -70,6 +70,4 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util"] }
 
 [build-dependencies]
-rustc_version = "0.4.1"
-tonic-build = { workspace = true }
 tonic-prost-build = { workspace = true }
