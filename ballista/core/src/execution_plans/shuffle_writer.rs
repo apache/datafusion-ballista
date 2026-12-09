@@ -493,9 +493,7 @@ impl Stream for ColumnStatsStream {
                 *slot += column.logical_null_count() as u64;
             }
             for (column, sketch) in this.sketches.iter_mut() {
-                if let Err(e) =
-                    sketch.update_for_shuffle(batch.column(*column), &mut this.hashes)
-                {
+                if let Err(e) = sketch.update(batch.column(*column), &mut this.hashes) {
                     return Poll::Ready(Some(Err(e)));
                 }
             }
@@ -1348,6 +1346,7 @@ mod tests {
     use crate::execution_plans::sort_shuffle::SortShuffleConfig;
     use crate::execution_plans::test_util::{drive_partition_results, two_by_two_input};
     use crate::execution_plans::{RangeShuffleWriterExec, SortShuffleWriterExec};
+    use crate::test_utils::update_hll_reference;
     use datafusion::arrow::array::{
         AsArray, Int64Array, StringArray, StringViewArray, StructArray, UInt32Array,
         UInt64Array,
@@ -1361,6 +1360,7 @@ mod tests {
     use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::physical_plan::test::exec::BlockingExec;
     use datafusion::prelude::SessionContext;
+    use datasketches::hll::{HllSketch, HllType, HllUnion};
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -1814,22 +1814,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn column_stats_int64_sketch_matches_public_update() -> Result<()> {
+    async fn column_stats_int64_sketch_matches_reference() -> Result<()> {
         let precision = crate::hll::DEFAULT_PRECISION;
         let keys = Int64Array::from_iter_values(-4096..4096);
-        let mut expected = HyperLogLog::new(precision);
-        expected.update(&keys, &mut Vec::new())?;
-        let mut union = HyperLogLogUnion::new(precision);
-        union.update(&expected);
-
+        let mut expected = HllSketch::new(precision, HllType::Hll8).unwrap();
         let schema =
             Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
-        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(keys)])?;
-        let source = MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None)?;
-        let input = Arc::new(RepartitionExec::try_new(
-            source,
-            Partitioning::Hash(vec![Arc::new(Column::new("key", 0))], 1),
-        )?);
+        let mut batches = Vec::new();
+        for array in [
+            keys.slice(0, 15),
+            keys.slice(15, 16),
+            keys.slice(31, 17),
+            keys.slice(48, 8144),
+        ] {
+            update_hll_reference(&mut expected, &array)?;
+            batches.push(RecordBatch::try_new(schema.clone(), vec![Arc::new(array)])?);
+        }
+        let mut union = HllUnion::new(precision).unwrap();
+        union.update(&expected);
+        let source = MemorySourceConfig::try_new_exec(&[batches], schema, None)?;
+        let input = Arc::new(
+            RepartitionExec::try_new(
+                source,
+                Partitioning::Hash(vec![Arc::new(Column::new("key", 0))], 1),
+            )?
+            .with_batch_size(16)?,
+        );
         let work_dir = TempDir::new()?;
         let writer = Arc::new(ShuffleWriterExec::try_new(
             JobId::new("jobInt64"),
@@ -1837,14 +1847,40 @@ mod tests {
             input,
             work_dir.path().to_str().unwrap().to_owned(),
         )?);
-        drive_all_partitions(writer.clone(), SessionContext::new().task_ctx()).await?;
+        let summaries =
+            drive_all_partitions(writer.clone(), SessionContext::new().task_ctx())
+                .await?;
+        let mut total_batches = 0;
+        let mut total_rows = 0;
+        for summary in summaries {
+            let stats = summary.column(3).as_struct();
+            for (name, total) in [
+                ("num_batches", &mut total_batches),
+                ("num_rows", &mut total_rows),
+            ] {
+                let values = stats
+                    .column_by_name(name)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap();
+                *total += values.values().iter().sum::<u64>();
+            }
+        }
+        assert!(
+            total_batches > 1,
+            "expected multiple batches, got {total_batches}"
+        );
+        assert_eq!(total_rows, 8192);
         let stats = writer.column_stats();
         assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].column, 0);
         assert_eq!(stats[0].null_count, 0);
         let [sketch] = stats[0].sketches.as_slice() else {
             panic!("expected one Int64 sketch, got {:?}", stats[0]);
         };
-        assert_eq!(sketch.data, union.to_sketch().to_bytes());
+        assert_eq!(sketch.r#type, SketchType::Hll as i32);
+        assert_eq!(sketch.data, union.to_sketch(HllType::Hll4).serialize());
         Ok(())
     }
 
