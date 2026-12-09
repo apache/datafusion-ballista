@@ -78,9 +78,6 @@ prost = "0.14"
 rstest = { version = "0.29" }
 tikv-jemallocator = { version = "0.7" }
 tonic = { version = "0.14" }
-tonic-build = { version = "0.14", default-features = false, features = [
-    "transport",
-] }
 tonic-prost = { version = "0.14" }
 tonic-prost-build = { version = "0.14" }
 tracing = "0.1"
