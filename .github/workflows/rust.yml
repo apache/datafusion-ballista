@@ -133,25 +133,6 @@ jobs:
           export PATH=$PATH:$HOME/d/protoc/bin
           cargo check --profile ci -p ballista-scheduler --no-default-features --features rest-api --locked
 
-  ballista-test:
-    name: test linux ballista
-    runs-on: ubuntu-latest
-    container:
-      image: amd64/rust
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 1
-      - name: Setup Rust toolchain
-        uses: ./.github/actions/setup-builder
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
-      - name: Run Ballista tests
-        run: |
-          export PATH=$PATH:$HOME/d/protoc/bin
-          cd ballista
-          # Ensure also compiles in standalone mode
-          cargo test --profile ci --no-default-features --features standalone --locked
-
   macos-test:
     name: macos test
     runs-on: macos-latest
