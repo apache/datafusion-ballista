@@ -518,107 +518,6 @@ message PartitionGroup {
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Ballista Scheduling
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-message ExecutionGraph {
-  string job_id = 1;
-  string session_id = 2;
-  JobStatus status = 3;
-  repeated ExecutionGraphStage stages = 4;
-  uint64 output_partitions = 5;
-  repeated PartitionLocation output_locations = 6;
-  string scheduler_id = 7;
-  repeated StageAttempts failed_attempts = 9;
-  string job_name = 10;
-  uint64 start_time = 11;
-  uint64 end_time = 12;
-  uint64 queued_at = 13;
-}
-
-message StageAttempts {
-  uint32 stage_id = 1;
-  repeated uint32 stage_attempt_num = 2;
-}
-
-message ExecutionGraphStage {
-  oneof StageType {
-    UnResolvedStage unresolved_stage = 1;
-    ResolvedStage resolved_stage = 2;
-    SuccessfulStage successful_stage = 3;
-    FailedStage failed_stage = 4;
-  }
-}
-
-message UnResolvedStage {
-  uint32 stage_id = 1;
-  repeated uint32 output_links = 3;
-  repeated  GraphStageInput inputs = 4;
-  bytes plan = 5;
-  uint32 stage_attempt_num = 6;
-  repeated string last_attempt_failure_reasons = 7;
-}
-
-message ResolvedStage {
-  uint32 stage_id = 1;
-  uint32 partitions = 2;
-  repeated uint32 output_links = 4;
-  repeated  GraphStageInput inputs = 5;
-  bytes plan = 6;
-  uint32 stage_attempt_num = 7;
-  repeated string last_attempt_failure_reasons = 8;
-}
-
-message SuccessfulStage {
-  uint32 stage_id = 1;
-  uint32 partitions = 2;
-  repeated uint32 output_links = 4;
-  repeated  GraphStageInput inputs = 5;
-  bytes plan = 6;
-  repeated TaskInfo task_infos = 7;
-  repeated OperatorMetricsSet stage_metrics = 8;
-  uint32 stage_attempt_num = 9;
-}
-
-message FailedStage {
-  uint32 stage_id = 1;
-  uint32 partitions = 2;
-  repeated uint32 output_links = 4;
-  bytes plan = 5;
-  repeated TaskInfo task_infos = 6;
-  repeated OperatorMetricsSet stage_metrics = 7;
-  string error_message = 8;
-  uint32 stage_attempt_num = 9;
-}
-
-message TaskInfo {
-  uint32 task_id = 1;
-  uint32 partition_id = 2;
-  // Scheduler schedule time
-  uint64 scheduled_time = 3;
-  // Scheduler launch time
-  uint64 launch_time = 4;
-  // The time the Executor start to run the task
-  uint64 start_exec_time = 5;
-  // The time the Executor finish the task
-  uint64 end_exec_time = 6;
-  // Scheduler side finish time
-  uint64 finish_time = 7;
-  oneof status {
-    RunningTask running = 8;
-    FailedTask failed = 9;
-    SuccessfulTask successful = 10;
-  }
-}
-
-message GraphStageInput {
-  uint32 stage_id = 1;
-  repeated TaskInputPartitions partition_locations = 2;
-  bool complete = 3;
-}
-
-message TaskInputPartitions {
-  uint32 partition = 1;
-  repeated PartitionLocation partition_location = 2;
-}
-
 message KeyValuePair {
   string key = 1;
   optional string value = 2;
@@ -635,17 +534,6 @@ message Action {
 
   // configuration settings
   repeated KeyValuePair settings = 100;
-}
-
-message ExecutePartition {
-  string job_id = 1;
-  uint32 stage_id = 2;
-  repeated uint32 partition_id = 3;
-  datafusion.PhysicalPlanNode plan = 4;
-  // The task could need to read partitions from other executors
-  repeated PartitionLocation partition_location = 5;
-  // Output partition for shuffle writer
-  datafusion.PhysicalHashRepartition output_partitioning = 6;
 }
 
 // How a shuffle writer laid its output out on disk. Selects the path shape,
@@ -945,10 +833,6 @@ message AvailableVcores {
   uint32 vcores = 2;
 }
 
-message ExecutorVcores {
-  repeated AvailableVcores vcores = 1;
-}
-
 message ExecutorData {
   string executor_id = 1;
   repeated ExecutorResourcePair resources = 2;
@@ -1190,11 +1074,6 @@ message MultiTaskDefinition {
   repeated KeyValuePair props = 9;
 }
 
-message JobSessionConfig {
-  string session_id = 1;
-  repeated KeyValuePair configs = 2;
-}
-
 message PollWorkResult {
   repeated TaskDefinition tasks = 1;
   repeated CleanJobDataParams jobs_to_clean = 2;
@@ -1281,25 +1160,12 @@ message CreateUpdateSessionResult {
   string session_id = 1;
 }
 
-message UpdateSessionParams {
-  string session_id = 1;
-  repeated KeyValuePair settings = 2;
-}
-
-message UpdateSessionResult {
-  bool success = 1;
-}
-
 message RemoveSessionParams {
   string session_id = 1;
 }
 
 message RemoveSessionResult {
   bool success = 1;
-}
-
-message ExecuteSqlParams {
-  string sql = 1;
 }
 
 message ExecuteQueryResult {
@@ -1399,10 +1265,6 @@ message GetJobStatusResult {
       bool local = 2;
       string external = 3;
   }
-}
-
-message FilePartitionMetadata {
-  repeated string filename = 1;
 }
 
 message CancelJobParams {
