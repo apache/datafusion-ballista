@@ -28,7 +28,8 @@ use crate::test_utils::{
 use ballista_core::error::Result;
 use ballista_core::serde::protobuf::{OperatorMetricsSet, job_status};
 use ballista_core::utils::collect_plan_metrics;
-use std::collections::{HashMap, HashSet};
+use datafusion::physical_plan::displayable;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Plans `sql` as an adaptive job and completes its stages one by one until
 /// the job succeeds. While the job is running no stage may be reported as
@@ -205,5 +206,74 @@ async fn mismatched_first_task_does_not_crowd_out_the_stage_metrics() -> Result<
             assert!(stage.stage_metrics.is_empty(), "stage {stage_id}");
         }
     }
+    Ok(())
+}
+
+/// A copy of a running job, such as a snapshot of it, runs to the end without
+/// changing the job, which then runs to the end itself with the same output.
+#[tokio::test]
+async fn a_copy_of_a_running_job_runs_apart_from_it() -> Result<()> {
+    let mut graph = plan_job(
+        "with v as (select c, sum(a) as s from t group by c) \
+         select x.c, x.s, y.s from v x join v y on x.c = y.c",
+    )
+    .await?;
+    revive_graph_and_complete_next_stage(&mut graph)?;
+    let plan = |graph: &AdaptiveExecutionGraph| {
+        displayable(graph.planner.plan.as_ref())
+            .indent(true)
+            .to_string()
+    };
+    let stages = |graph: &dyn ExecutionGraph| {
+        graph
+            .stages()
+            .iter()
+            .map(|(stage_id, stage)| (*stage_id, stage.variant_name().to_string()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let output_partitions = |graph: &dyn ExecutionGraph| {
+        let mut partitions: Vec<_> = graph
+            .output_locations()
+            .into_iter()
+            .map(|location| location.partition_id.partition_id)
+            .collect();
+        partitions.sort_unstable();
+        partitions
+    };
+    let plan_before = plan(&graph);
+    let stages_before = stages(&graph);
+    assert!(
+        !graph.planner.reusable_stages.is_empty(),
+        "the job shares a stage between the readers of its subquery"
+    );
+
+    let mut copy = graph.cloned();
+    while !copy.is_successful() {
+        revive_graph_and_complete_next_stage(copy.as_mut())?;
+    }
+
+    assert_eq!(
+        plan(&graph),
+        plan_before,
+        "the job's plan after its copy ran"
+    );
+    assert_eq!(
+        stages(&graph),
+        stages_before,
+        "the job's stages after its copy ran"
+    );
+    while !graph.is_successful() {
+        revive_graph_and_complete_next_stage(&mut graph)?;
+    }
+    assert_eq!(
+        stages(&graph),
+        stages(copy.as_ref()),
+        "the stages of the job and its copy"
+    );
+    assert_eq!(
+        output_partitions(&graph),
+        output_partitions(copy.as_ref()),
+        "the output partitions of the job and its copy"
+    );
     Ok(())
 }

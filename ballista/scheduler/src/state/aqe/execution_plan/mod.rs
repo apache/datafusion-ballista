@@ -35,9 +35,11 @@
 //!   shuffle metadata.
 
 mod adaptive;
+mod detached;
 mod dynamic_join;
 mod exchange;
 
 pub use adaptive::*;
+pub(crate) use detached::DetachedState;
 pub use dynamic_join::*;
 pub use exchange::*;
