@@ -684,31 +684,26 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
 
                             DisplayableOperator { plan }.to_string()
                         };
-                        let metrics = if plan.metrics().is_some() {
-                            let metrics: ballista_core::serde::protobuf::OperatorMetricsSet =
-                                raw_metrics
-                                    .get(metric_index)
-                                    .ok_or_else(|| {
-                                        BallistaError::Internal(format!(
-                                            "Missing metrics for operator {} at depth {}",
-                                            plan.name(),
-                                            depth
-                                        ))
-                                    })?
-                                    .clone()
-                                    .try_into()?;
-                            metric_index += 1;
-                            metrics.metrics
-                        } else {
-                            vec![]
-                        };
+                        let metrics: ballista_core::serde::protobuf::OperatorMetricsSet =
+                            raw_metrics
+                                .get(metric_index)
+                                .ok_or_else(|| {
+                                    BallistaError::Internal(format!(
+                                        "Missing metrics for operator {} at depth {}",
+                                        plan.name(),
+                                        depth
+                                    ))
+                                })?
+                                .clone()
+                                .try_into()?;
+                        metric_index += 1;
 
                         operators.push(
                             ballista_core::serde::protobuf::OperatorWithMetrics {
                                 depth,
                                 operator_type: plan.name().to_string(),
                                 operator_desc,
-                                metrics,
+                                metrics: metrics.metrics,
                             },
                         );
 

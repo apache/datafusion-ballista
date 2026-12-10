@@ -1834,6 +1834,13 @@ mod tests {
         }
     }
 
+    /// What a task of `make_running_stage`'s plan reports: the shuffle
+    /// writer's set, then an empty one for the `EmptyExec`, which has no
+    /// metrics.
+    fn task_metrics(writer: OperatorMetricsSet) -> Vec<OperatorMetricsSet> {
+        vec![writer, OperatorMetricsSet::default()]
+    }
+
     fn make_operator_metrics_set(
         output_rows: u64,
         elapsed_compute_nanos: u64,
@@ -2150,11 +2157,11 @@ mod tests {
         append_running_task(&mut stage, 2, "executor-1", vec![2]);
 
         stage
-            .update_task_metrics(0, vec![make_operator_metrics_set(100, 10)])
+            .update_task_metrics(0, task_metrics(make_operator_metrics_set(100, 10)))
             .unwrap();
 
         let metrics = stage.stage_metrics.as_ref().unwrap();
-        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics.len(), 2);
 
         let operator_metrics = &metrics[0];
         assert_eq!(operator_metrics.iter().count(), 2);
@@ -2169,10 +2176,10 @@ mod tests {
         assert_eq!(aggregated.elapsed_compute().unwrap(), 10);
 
         stage
-            .update_task_metrics(1, vec![make_operator_metrics_set(200, 20)])
+            .update_task_metrics(1, task_metrics(make_operator_metrics_set(200, 20)))
             .unwrap();
         stage
-            .update_task_metrics(2, vec![make_operator_metrics_set(300, 30)])
+            .update_task_metrics(2, task_metrics(make_operator_metrics_set(300, 30)))
             .unwrap();
 
         let metrics = stage.stage_metrics.as_ref().unwrap();
@@ -2191,7 +2198,7 @@ mod tests {
         assert_eq!(aggregated.elapsed_compute().unwrap(), 60);
 
         stage
-            .update_task_metrics(1, vec![make_operator_metrics_set(250, 25)])
+            .update_task_metrics(1, task_metrics(make_operator_metrics_set(250, 25)))
             .unwrap();
 
         let metrics = stage.stage_metrics.as_ref().unwrap();
@@ -2227,21 +2234,15 @@ mod tests {
         append_running_task(&mut stage, 0, "executor-1", vec![0]);
         append_running_task(&mut stage, 1, "executor-1", vec![1]);
         append_running_task(&mut stage, 2, "executor-1", vec![2]);
-        assert_eq!(stage.plan_metrics_len, 1);
+        assert_eq!(stage.plan_metrics_len, 2);
 
-        // The first task to report ran a plan with two operators with metrics.
+        // The first task to report ran a plan with three operators.
         let err = stage
-            .update_task_metrics(
-                0,
-                vec![
-                    make_operator_metrics_set(100, 10),
-                    make_operator_metrics_set(100, 10),
-                ],
-            )
+            .update_task_metrics(0, vec![make_operator_metrics_set(100, 10); 3])
             .unwrap_err();
         assert!(
             err.to_string().contains(
-                "task 0 reported 2 operator metrics sets but the stage plan has 1"
+                "task 0 reported 3 operator metrics sets but the stage plan has 2"
             ),
             "{err}"
         );
@@ -2253,10 +2254,10 @@ mod tests {
 
         // A task that matches the plan merges even though it reported second.
         stage
-            .update_task_metrics(1, vec![make_operator_metrics_set(200, 20)])
+            .update_task_metrics(1, task_metrics(make_operator_metrics_set(200, 20)))
             .unwrap();
         let metrics = stage.stage_metrics.as_ref().unwrap();
-        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics.len(), 2);
         assert_eq!(metrics[0].output_rows(), Some(200));
 
         // Another mismatched task is skipped and leaves the merged metrics alone.
@@ -2266,7 +2267,7 @@ mod tests {
         stage.log_skipped_metrics("test-job", 2, &err);
         assert!(stage.skipped_metrics_warned);
         let metrics = stage.stage_metrics.as_ref().unwrap();
-        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics.len(), 2);
         assert_eq!(metrics[0].output_rows(), Some(200));
     }
 
@@ -2283,7 +2284,7 @@ mod tests {
         stage
             .update_task_metrics(
                 0,
-                vec![OperatorMetricsSet {
+                task_metrics(OperatorMetricsSet {
                     metrics: vec![
                         // Local 0 (global 3): 100 rows
                         OperatorMetric {
@@ -2306,7 +2307,7 @@ mod tests {
                             partition: Some(3),
                         },
                     ],
-                }],
+                }),
             )
             .unwrap();
 
@@ -2339,12 +2340,12 @@ mod tests {
         stage
             .update_task_metrics(
                 0,
-                vec![OperatorMetricsSet {
+                task_metrics(OperatorMetricsSet {
                     metrics: vec![OperatorMetric {
                         metric: Some(operator_metric::Metric::OutputRows(4200)),
                         partition: Some(1),
                     }],
-                }],
+                }),
             )
             .unwrap();
 
@@ -2383,12 +2384,12 @@ mod tests {
         stage
             .update_task_metrics(
                 0,
-                vec![OperatorMetricsSet {
+                task_metrics(OperatorMetricsSet {
                     metrics: vec![OperatorMetric {
                         metric: Some(operator_metric::Metric::OutputRows(500)),
                         partition: Some(8),
                     }],
-                }],
+                }),
             )
             .unwrap();
 
