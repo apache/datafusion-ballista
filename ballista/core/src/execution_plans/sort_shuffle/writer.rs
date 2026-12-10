@@ -2321,24 +2321,29 @@ mod tests {
         Ok(writer.column_null_counts())
     }
 
-    /// Drive a sort-shuffle writer hash-partitioned on "a" over two input
-    /// partitions whose "a" values overlap (0..1000 and 500..1500), and return
-    /// the column stats it reports.
+    /// Drive a sort-shuffle writer hash-partitioned on UInt32 "a" and Int64 "c"
+    /// over two inputs with two batches each and overlapping keys
+    /// (0..1000 and 500..1500), and return the column stats it reports.
     async fn collect_column_stats(config: SessionConfig) -> Result<Vec<TaskColumnStats>> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::UInt32, false),
             Field::new("b", DataType::UInt32, false),
+            Field::new("c", DataType::Int64, false),
         ]));
         let batch = |range: std::ops::Range<u32>| {
             RecordBatch::try_new(
                 schema.clone(),
                 vec![
                     Arc::new(UInt32Array::from_iter_values(range.clone())),
-                    Arc::new(UInt32Array::from_iter_values(range)),
+                    Arc::new(UInt32Array::from_iter_values(range.clone())),
+                    Arc::new(Int64Array::from_iter_values(range.map(i64::from))),
                 ],
             )
         };
-        let partitions = vec![vec![batch(0..1000)?], vec![batch(500..1500)?]];
+        let partitions = vec![
+            vec![batch(0..500)?, batch(500..1000)?],
+            vec![batch(500..1000)?, batch(1000..1500)?],
+        ];
         let source = MemorySourceConfig::try_new_exec(&partitions, schema.clone(), None)?;
         let work_dir = TempDir::new()?;
         let writer = Arc::new(SortShuffleWriterExec::try_new(
@@ -2346,28 +2351,54 @@ mod tests {
             1,
             source,
             work_dir.path().to_str().unwrap().to_string(),
-            Partitioning::Hash(vec![Arc::new(Column::new("a", 0))], 4),
+            Partitioning::Hash(
+                vec![Arc::new(Column::new("a", 0)), Arc::new(Column::new("c", 2))],
+                4,
+            ),
             SortShuffleConfig::default(),
         )?);
         let task_ctx = SessionContext::new_with_config(config).task_ctx();
-        for r in drive_partition_results(writer.clone(), task_ctx).await {
-            r.expect("partition drive should succeed");
+        let mut total_rows = 0;
+        for result in drive_partition_results(writer.clone(), task_ctx).await {
+            for summary in result.expect("partition drive should succeed") {
+                let rows = summary
+                    .column(3)
+                    .as_struct()
+                    .column_by_name("num_rows")
+                    .unwrap()
+                    .as_primitive::<UInt64Type>();
+                total_rows += rows.values().iter().sum::<u64>();
+            }
         }
-        Ok(writer.column_stats())
+        assert_eq!(total_rows, 2000);
+        let stats = writer.column_stats();
+        assert_eq!(stats.len(), 3);
+        for (column, stat) in stats.iter().enumerate() {
+            assert_eq!(stat.column, column as u32);
+            assert_eq!(stat.null_count, 0);
+        }
+        Ok(stats)
     }
 
-    // Only the hash key is sketched, and the sketch covers every input
+    // Only the hash keys are sketched, and each sketch covers every input
     // partition the task drained.
     #[tokio::test]
     async fn column_stats_sketch_the_hash_key_across_inputs() -> Result<()> {
         let stats = collect_column_stats(SessionConfig::new_with_ballista()).await?;
-        assert_eq!(stats.len(), 2);
-        let [sketch] = stats[0].sketches.as_slice() else {
-            panic!("expected one sketch on the hash key, got {:?}", stats[0]);
-        };
-        assert_eq!(sketch.r#type, SketchType::Hll as i32);
-        let distinct = HyperLogLog::from_bytes(&sketch.data).unwrap().count();
-        assert!((1425..=1575).contains(&distinct), "estimated {distinct}");
+        for column in [0, 2] {
+            let [sketch] = stats[column].sketches.as_slice() else {
+                panic!(
+                    "expected one sketch on the hash key, got {:?}",
+                    stats[column]
+                );
+            };
+            assert_eq!(sketch.r#type, SketchType::Hll as i32);
+            assert!(!sketch.data.is_empty());
+            let hll = HyperLogLog::from_bytes(&sketch.data).unwrap();
+            assert_eq!(hll.precision(), crate::hll::DEFAULT_PRECISION);
+            let distinct = hll.count();
+            assert!((1425..=1575).contains(&distinct), "estimated {distinct}");
+        }
         assert!(stats[1].sketches.is_empty());
         Ok(())
     }
@@ -2380,14 +2411,22 @@ mod tests {
             10,
         );
         let stats = collect_column_stats(config).await?;
-        let [sketch] = stats[0].sketches.as_slice() else {
-            panic!("expected one sketch on the hash key, got {:?}", stats[0]);
-        };
-        let hll = HyperLogLog::from_bytes(&sketch.data).unwrap();
-        assert_eq!(hll.precision(), 10);
-        let distinct = hll.count();
-        // 1500 distinct values at a standard error of 3.3%.
-        assert!((1200..=1800).contains(&distinct), "estimated {distinct}");
+        for column in [0, 2] {
+            let [sketch] = stats[column].sketches.as_slice() else {
+                panic!(
+                    "expected one sketch on the hash key, got {:?}",
+                    stats[column]
+                );
+            };
+            assert_eq!(sketch.r#type, SketchType::Hll as i32);
+            assert!(!sketch.data.is_empty());
+            let hll = HyperLogLog::from_bytes(&sketch.data).unwrap();
+            assert_eq!(hll.precision(), 10);
+            let distinct = hll.count();
+            // 1500 distinct values at a standard error of 3.3%.
+            assert!((1200..=1800).contains(&distinct), "estimated {distinct}");
+        }
+        assert!(stats[1].sketches.is_empty());
         Ok(())
     }
 
@@ -2398,7 +2437,6 @@ mod tests {
             false,
         );
         let stats = collect_column_stats(config).await?;
-        assert_eq!(stats.len(), 2);
         assert!(stats.iter().all(|s| s.sketches.is_empty()));
         Ok(())
     }
