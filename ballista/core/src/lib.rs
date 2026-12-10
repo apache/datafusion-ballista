@@ -97,6 +97,9 @@ pub mod optimizer;
 pub mod planner;
 /// Runtime registry for codec and function registration.
 pub mod registry;
+#[cfg(feature = "build-binary")]
+/// Pluggable S3 credential providers.
+pub mod s3_credentials;
 /// Serialization and deserialization for Ballista messages and plans.
 pub mod serde;
 /// Serves partition fetches over Arrow Flight.
