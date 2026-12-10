@@ -21,6 +21,7 @@ use crate::config::SchedulerConfig;
 use crate::physical_optimizer::file_group_balance::BalanceAndPruneFileGroups;
 use crate::planner::DefaultDistributedPlanner;
 use crate::scheduler_server::event::{QueryStageSchedulerEvent, SubmitPlan};
+use crate::scheduler_server::timestamp_millis;
 use crate::state::aqe::AdaptiveExecutionGraph;
 use crate::state::aqe::SchedulerExtensions;
 use crate::state::aqe::adaptive_rules::AdaptiveRules;
@@ -762,9 +763,9 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                 self.get_active_execution_graph(&job_id.clone().into())
             {
                 let mut graph = cached.write().await;
-                // A failure updating one job must not abort the batch and
-                // drop the remaining jobs' task updates. Log the failure and
-                // continue with the next job.
+                // An error updating one job must not drop the other jobs'
+                // updates. Fail that job, since skipping its updates would
+                // leave it stuck, and continue with the next.
                 match graph.update_task_status(
                     executor,
                     statuses,
@@ -772,12 +773,25 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                     self.stage_max_failures,
                 ) {
                     Ok(events) => events,
-                    Err(error) => {
-                        warn!(
-                            "Failed to update task statuses for job {job_id}, skipping its updates: {error}"
-                        );
-                        vec![]
-                    }
+                    Err(error) => match &graph.status().status {
+                        Some(job_status::Status::Running(running)) => {
+                            let fail_message =
+                                format!("Failed to apply task status updates: {error}");
+                            error!("Job {job_id}: {fail_message}");
+                            vec![QueryStageSchedulerEvent::JobRunningFailed {
+                                job_id: job_id.into(),
+                                fail_message,
+                                queued_at: running.queued_at,
+                                failed_at: timestamp_millis(),
+                            }]
+                        }
+                        _ => {
+                            warn!(
+                                "Ignoring a task status update error for job {job_id}, which is no longer running: {error}"
+                            );
+                            vec![]
+                        }
+                    },
                 }
             } else {
                 // TODO Deal with curator changed case
@@ -1786,9 +1800,31 @@ mod tests {
             .active_job_cache
             .insert(valid_job_id.clone(), JobInfoCache::new(valid_graph));
 
-        manager
+        let (invalid_job_id, invalid_queued_at) = {
+            let graph = invalid_graph.read().await;
+            let queued_at = match &graph.status().status {
+                Some(job_status::Status::Running(running)) => running.queued_at,
+                other => panic!("job should be running, got {other:?}"),
+            };
+            (graph.job_id().clone(), queued_at)
+        };
+        let events = manager
             .update_task_statuses(&executor, vec![invalid_status, valid_status])
             .await?;
+
+        // The job whose update failed is failed instead of left waiting.
+        assert!(events.iter().any(|event| matches!(
+            event,
+            QueryStageSchedulerEvent::JobRunningFailed { job_id, fail_message, queued_at, .. }
+                if *job_id == invalid_job_id
+                    && *queued_at == invalid_queued_at
+                    && fail_message.contains("Invalid stage ID")
+        )));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            QueryStageSchedulerEvent::JobRunningFailed { job_id, .. }
+                if *job_id == valid_job_id
+        )));
 
         let graph = manager
             .get_active_execution_graph(&valid_job_id)
