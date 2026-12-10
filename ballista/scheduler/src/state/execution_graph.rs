@@ -380,6 +380,22 @@ pub trait ExecutionGraph: Debug {
     }
 }
 
+/// The lowest id of a running stage of `stages` with a task to hand out.
+/// [`ExecutionGraph::pop_next_task`] hands out a task of this stage, so two
+/// graphs of one plan hand out the same tasks.
+#[cfg(test)]
+pub(crate) fn lowest_ready_stage_id(
+    stages: &HashMap<usize, ExecutionStage>,
+) -> Option<usize> {
+    stages
+        .iter()
+        .filter(|(_, stage)| {
+            matches!(stage, ExecutionStage::Running(stage) if stage.available_tasks() > 0)
+        })
+        .map(|(stage_id, _)| *stage_id)
+        .min()
+}
+
 /// Reset a still-Running task_info slot so its partitions return to pending.
 ///
 /// The reset only applies when the stage is still on the attempt `task` was
@@ -1802,13 +1818,8 @@ impl ExecutionGraph for StaticExecutionGraph {
         let job_id = self.job_id.clone();
         let session_id = self.session_id.clone();
 
-        let mut next_task = self.stages.iter_mut().find(|(_stage_id, stage)| {
-            if let ExecutionStage::Running(stage) = stage {
-                stage.available_tasks() > 0
-            } else {
-                false
-            }
-        }).map(|(stage_id, stage)| {
+        let ready_id = lowest_ready_stage_id(&self.stages);
+        let mut next_task = ready_id.and_then(|id| self.stages.get_mut(&id).map(|stage| (id, stage))).map(|(stage_id, stage)| {
             if let ExecutionStage::Running(stage) = stage {
                 // pop_next_task hands out a single-partition task — bind path
                 // sized to `exec.vcores` lives in `cluster::bind_task_*`.
@@ -2374,11 +2385,23 @@ mod test {
 
         let mut join_graph = test_join_plan(4).await;
 
-        drain_tasks(&mut join_graph)?;
+        let join_tasks = drain_tasks(&mut join_graph)?;
 
         println!("{join_graph:?}");
 
         assert!(join_graph.is_successful(), "Failed to complete join plan");
+        let join_task_stages: Vec<usize> =
+            join_tasks.iter().map(|(stage_id, _)| *stage_id).collect();
+        assert!(
+            join_task_stages.is_sorted(),
+            "the stages of the join plan's tasks, in the order they were handed out: \
+             {join_task_stages:?}"
+        );
+        assert_eq!(
+            drain_tasks(&mut test_join_plan(4).await)?,
+            join_tasks,
+            "the tasks another graph of the join plan hands out"
+        );
 
         let mut union_all_graph = test_union_all_plan(4).await;
 

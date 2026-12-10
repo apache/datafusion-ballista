@@ -23,7 +23,7 @@ use crate::state::aqe::test::{mock_batch, mock_context};
 use crate::state::execution_graph::ExecutionGraph;
 use crate::state::execution_stage::ExecutionStage;
 use crate::test_utils::{
-    mock_completed_task, mock_executor, revive_graph_and_complete_next_stage,
+    drain_tasks, mock_completed_task, mock_executor, revive_graph_and_complete_next_stage,
 };
 use ballista_core::error::Result;
 use ballista_core::serde::protobuf::{OperatorMetricsSet, job_status};
@@ -205,5 +205,38 @@ async fn mismatched_first_task_does_not_crowd_out_the_stage_metrics() -> Result<
             assert!(stage.stage_metrics.is_empty(), "stage {stage_id}");
         }
     }
+    Ok(())
+}
+
+/// A job whose two inputs run at once hands out the tasks of the lower stage
+/// first, so two graphs of the job hand out the same tasks.
+#[tokio::test]
+async fn two_graphs_of_one_job_hand_out_the_same_tasks() -> Result<()> {
+    let sql = "with l as (select c, sum(a) as s from t group by c), \
+               r as (select c, max(b) as m from t group by c) \
+               select l.c, l.s, r.m from l join r on l.c = r.c";
+    let mut graph = plan_job(sql).await?;
+    graph.revive();
+    let running_stages = graph
+        .stages()
+        .values()
+        .filter(|stage| matches!(stage, ExecutionStage::Running(_)))
+        .count();
+    assert_eq!(running_stages, 2, "the job's stages running at once");
+
+    let tasks = drain_tasks(&mut graph)?;
+
+    assert!(graph.is_successful(), "the job succeeded");
+    let task_stages: Vec<usize> = tasks.iter().map(|(stage_id, _)| *stage_id).collect();
+    assert!(
+        task_stages.is_sorted(),
+        "the stages of the job's tasks, in the order they were handed out: \
+         {task_stages:?}"
+    );
+    assert_eq!(
+        drain_tasks(&mut plan_job(sql).await?)?,
+        tasks,
+        "the tasks another graph of the job hands out"
+    );
     Ok(())
 }
