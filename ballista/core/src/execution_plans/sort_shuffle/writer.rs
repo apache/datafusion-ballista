@@ -941,7 +941,6 @@ fn spill_all_partitions(
 ///
 /// Returns (data_path, index_path, partition_stats) where partition_stats is
 /// a vector of (partition_id, num_batches, num_rows, num_bytes) tuples.
-#[allow(clippy::too_many_arguments)]
 fn write_task_consolidated(
     work_dir: &str,
     job_id: &JobId,

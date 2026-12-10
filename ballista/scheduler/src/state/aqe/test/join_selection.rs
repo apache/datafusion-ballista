@@ -58,14 +58,6 @@ fn make_table(schema: Arc<Schema>) -> Arc<MemTable> {
 
 fn make_ctx(prefer_hash_join: bool) -> SessionContext {
     let config = SessionConfig::new()
-        // .set_u64(
-        //     "datafusion.optimizer.hash_join_single_partition_threshold",
-        //     0,
-        // )
-        // .set_u64(
-        //     "datafusion.optimizer.hash_join_single_partition_threshold_rows",
-        //     0,
-        // )
         .set_bool("datafusion.optimizer.prefer_hash_join", prefer_hash_join)
         .with_target_partitions(4)
         .with_round_robin_repartition(false);

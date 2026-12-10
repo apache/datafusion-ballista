@@ -312,7 +312,6 @@ pub struct FailedStage {
     pub partitions: usize,
     /// Stage ID of the stage that will take this stages outputs as inputs.
     /// If `output_links` is empty then this the final stage in the `ExecutionGraph`
-    #[allow(dead_code)] // not used at the moment, will be used later
     pub output_links: Vec<usize>,
     /// `ExecutionPlan` for this stage
     pub plan: Arc<dyn ExecutionPlan>,
@@ -320,7 +319,6 @@ pub struct FailedStage {
     /// Append-only, indexed by task_id (bind order).
     pub task_infos: Vec<TaskInfo>,
     /// Combined metrics of the already finished tasks in the stage, If it is None, no task is finished yet.
-    #[allow(dead_code)] // not used at the moment, will be used later
     pub stage_metrics: Option<Vec<MetricsSet>>,
     /// Error message
     pub error_message: String,
@@ -394,7 +392,6 @@ impl PendingPartitions {
 
 /// Information about a task's execution lifecycle and current status.
 #[derive(Clone)]
-#[allow(dead_code)] // we may use the fields later
 pub struct TaskInfo {
     /// Unique task identifier within the execution graph.
     pub task_id: usize,
