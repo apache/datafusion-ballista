@@ -430,8 +430,7 @@ fn failed_reason(failed: &FailedTask) -> String {
 ///
 /// Executors flatten a task's metrics with
 /// [`ballista_core::utils::collect_plan_metrics`]: a pre-order walk of the
-/// stage plan that appends one [`MetricsSet`] per operator that reports
-/// metrics. The scheduler holds the same plan, so walking it the same way
+/// stage plan that appends one [`MetricsSet`] per operator. The scheduler holds the same plan, so walking it the same way
 /// recovers which slot belongs to which operator; the wire format carries no
 /// operator names.
 ///
@@ -442,9 +441,7 @@ fn failed_reason(failed: &FailedTask) -> String {
 /// probe side as `input_rows`, so a scan-join-write stage looked like it read
 /// its input twice and wrote more rows than it scanned.
 pub struct StageMetricSlots {
-    /// Slot of the root operator; `None` if it reports no metrics.
-    root: Option<usize>,
-    /// Slots of the leaf operators, in plan order.
+    /// Slots of the leaf operators, in plan order. The root's slot is 0.
     leaves: Vec<usize>,
     /// Number of slots the plan produces. A metrics vector of any other
     /// length was collected from a different plan shape and cannot be mapped.
@@ -454,28 +451,21 @@ pub struct StageMetricSlots {
 impl StageMetricSlots {
     pub fn of(plan: &dyn ExecutionPlan) -> Self {
         let mut slots = Self {
-            root: None,
             leaves: Vec::new(),
             len: 0,
         };
-        slots.visit(plan, true);
+        slots.visit(plan);
         slots
     }
 
-    /// Mirrors `collect_plan_metrics`: pre-order, and an operator without
-    /// metrics takes no slot.
-    fn visit(&mut self, plan: &dyn ExecutionPlan, is_root: bool) {
-        if plan.metrics().is_some() {
-            if is_root {
-                self.root = Some(self.len);
-            }
-            if plan.children().is_empty() {
-                self.leaves.push(self.len);
-            }
-            self.len += 1;
+    /// Mirrors `collect_plan_metrics`: pre-order, one slot per operator.
+    fn visit(&mut self, plan: &dyn ExecutionPlan) {
+        if plan.children().is_empty() {
+            self.leaves.push(self.len);
         }
+        self.len += 1;
         for child in plan.children() {
-            self.visit(child.as_ref(), false);
+            self.visit(child.as_ref());
         }
     }
 
@@ -498,7 +488,7 @@ impl StageMetricSlots {
         let output_rows_of =
             |slot: usize| sum_metric(&metrics[slot], "output_rows", partitions);
         let input_rows = self.leaves.iter().map(|&slot| output_rows_of(slot)).sum();
-        let output_rows = self.root.map(output_rows_of).unwrap_or(0);
+        let output_rows = output_rows_of(0);
         (input_rows, output_rows)
     }
 }
@@ -556,8 +546,8 @@ mod tests {
         MemorySourceConfig::try_new_exec(&[vec![]], test_schema(), None).unwrap()
     }
 
-    /// `CoalescePartitionsExec <- UnionExec <- [scan, scan]`. Every operator
-    /// reports metrics, so pre-order gives slots root=0, union=1, scans=2,3.
+    /// `CoalescePartitionsExec <- UnionExec <- [scan, scan]`. Pre-order gives
+    /// slots root=0, union=1, scans=2,3.
     fn union_plan() -> Arc<dyn ExecutionPlan> {
         Arc::new(CoalescePartitionsExec::new(
             UnionExec::try_new(vec![scan(), scan()]).unwrap(),
@@ -598,23 +588,21 @@ mod tests {
         let plan = union_plan();
         let slots = StageMetricSlots::of(plan.as_ref());
         assert_eq!(slots.len, collect_plan_metrics(plan.as_ref()).len());
-        assert_eq!(slots.root, Some(0));
         assert_eq!(slots.leaves, vec![2, 3]);
     }
 
     #[test]
-    fn test_operators_without_metrics_take_no_slot() {
-        // `EmptyExec` reports no metrics, so the plan has a single slot (the
-        // root) and no leaf slot at all.
+    fn test_operators_without_metrics_take_an_empty_slot() {
+        // `EmptyExec` reports no metrics, so its slot holds an empty set.
         let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(
             Arc::new(EmptyExec::new(test_schema())),
         ));
         let slots = StageMetricSlots::of(plan.as_ref());
         assert_eq!(slots.len, collect_plan_metrics(plan.as_ref()).len());
-        assert_eq!(slots.len, 1);
-        assert_eq!(slots.root, Some(0));
-        assert!(slots.leaves.is_empty());
-        let (input_rows, output_rows) = slots.row_counts(&[output_rows(&[(0, 3)])], None);
+        assert_eq!(slots.len, 2);
+        assert_eq!(slots.leaves, vec![1]);
+        let metrics = [output_rows(&[(0, 3)]), MetricsSet::new()];
+        let (input_rows, output_rows) = slots.row_counts(&metrics, None);
         assert_eq!((input_rows, output_rows), (0, 3));
     }
 

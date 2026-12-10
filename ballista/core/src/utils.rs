@@ -535,12 +535,11 @@ pub fn create_grpc_server_incoming(
     Ok(tcp_incoming_from_listener(listener, config))
 }
 
-/// Recursively collects metrics from an execution plan and all its children.
+/// Recursively collects metrics from an execution plan and all its children,
+/// in pre-order. Every node takes one set, an empty one if it has no metrics,
+/// so a task whose plan had a leaf replaced still lines up with the stage plan.
 pub fn collect_plan_metrics(plan: &dyn ExecutionPlan) -> Vec<MetricsSet> {
-    let mut metrics_array = Vec::<MetricsSet>::new();
-    if let Some(metrics) = plan.metrics() {
-        metrics_array.push(metrics);
-    }
+    let mut metrics_array = vec![plan.metrics().unwrap_or_default()];
     plan.children().iter().for_each(|c| {
         collect_plan_metrics(c.as_ref())
             .into_iter()
