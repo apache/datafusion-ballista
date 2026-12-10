@@ -17,7 +17,7 @@
 
 [package]
 name = "pyballista"
-version = "55.0.0"
+version = "56.0.0"
 homepage = "https://datafusion.apache.org/ballista/"
 repository = "https://github.com/apache/datafusion-ballista"
 authors = ["Apache DataFusion <dev@datafusion.apache.org>"]
@@ -25,7 +25,7 @@ description = "Apache DataFusion Ballista Python Client"
 readme = "README.md"
 license = "Apache-2.0"
 edition = "2024"
-rust-version = "1.94.0"
+rust-version = "1.95.0"
 include = ["/src", "/ballista", "/LICENSE.txt", "pyproject.toml", "Cargo.toml", "Cargo.lock"]
 publish = false
 
@@ -34,32 +34,22 @@ publish = false
 async-ffi = { version = "0.5" }
 async-trait = { version = "0.1.92" }
 
-# The Rust workspace is pinned to a DataFusion commit on branch-56 ahead of the
-# DataFusion 56 release, but this crate builds against the DataFusion 55
-# release of datafusion-python. The path dependencies below would pull the
-# pinned DataFusion into this build next to DataFusion 55, so build against a
-# Ballista commit from before the pin, which is still on DataFusion 55. It is
-# not a release, so the Python release check rejects it. Restore the path
-# dependencies once the workspace is back on a DataFusion release that
-# datafusion-python supports.
-ballista = { git = "https://github.com/apache/datafusion-ballista", rev = "d98720804369917151052e1c280a1dae711817fb" }
-ballista-core = { git = "https://github.com/apache/datafusion-ballista", rev = "d98720804369917151052e1c280a1dae711817fb", features = [
-    "build-binary",
-] }
-ballista-executor = { git = "https://github.com/apache/datafusion-ballista", rev = "d98720804369917151052e1c280a1dae711817fb", default-features = false }
-ballista-scheduler = { git = "https://github.com/apache/datafusion-ballista", rev = "d98720804369917151052e1c280a1dae711817fb", default-features = false }
+# The published Ballista crates, which is what the Python release is built
+# from, see python/dev/release/README.md. To build against the workspace
+# instead, swap in the path dependencies below, but only while the workspace
+# is on the same DataFusion release as datafusion-python.
+#
+# ballista = { path = "../ballista/client", version = "56.0.0" }
+# ballista-core = { path = "../ballista/core", version = "56.0.0", features = ["build-binary"] }
+# ballista-executor = { path = "../ballista/executor", version = "56.0.0", default-features = false }
+# ballista-scheduler = { path = "../ballista/scheduler", version = "56.0.0", default-features = false }
 
-# ballista = { path = "../ballista/client", version = "55.0.0" }
-# ballista-core = { path = "../ballista/core", version = "55.0.0", features = ["build-binary"] }
-# ballista-executor = { path = "../ballista/executor", version = "55.0.0", default-features = false }
-# ballista-scheduler = { path = "../ballista/scheduler", version = "55.0.0", default-features = false }
+ballista = { version = "=56.0.0" }
+ballista-core = { version = "=56.0.0", features = ["build-binary"] }
+ballista-executor = { version = "=56.0.0", default-features = false }
+ballista-scheduler = { version = "=56.0.0", default-features = false }
 
-# ballista = { version = "=55.0.0" }
-# ballista-core = { version = "=55.0.0", features = ["build-binary"] }
-# ballista-executor = { version = "=55.0.0", default-features = false }
-# ballista-scheduler = { version = "=55.0.0", default-features = false }
-
-# DataFusion crates are pinned to exactly 55.2.0 because of a workaround for
+# DataFusion crates are pinned to exactly 56.0.0 because of a workaround for
 # missing file-format support in `datafusion-ffi`, see
 # `src/ffi_planner_workaround.rs`. The workaround relies on the private field
 # layouts of `FFI_QueryPlanner` and `FFI_SessionRef`, so it is only valid for
@@ -68,10 +58,17 @@ ballista-scheduler = { git = "https://github.com/apache/datafusion-ballista", re
 # Remove once `datafusion-ffi` delegates file formats to
 # `DefaultLogicalExtensionCodec` in `ForeignLogicalExtensionCodec`.
 
-datafusion = { version = "=55.2.0", features = ["avro"] }
-datafusion-ffi = { version = "=55.2.0" }
-datafusion-proto = { version = "=55.2.0" }
-datafusion-python = { version = "55.0.0", default-features = false }
+datafusion = { version = "=56.0.0", features = ["avro"] }
+datafusion-ffi = { version = "=56.0.0" }
+datafusion-proto = { version = "=56.0.0" }
+
+# datafusion-python 56.0.0 is not released yet, so build against a commit of its
+# main branch. The `datafusion` package in pyproject.toml is built from the same
+# commit, because the two exchange objects over the FFI. Once 56.0.0 is
+# published, switch to `version = "=56.0.0"` here, because the Python release
+# check only accepts crates.io dependencies, and undo the other pins described
+# under "Prepare the Python Client" in python/dev/release/README.md.
+datafusion-python = { git = "https://github.com/apache/datafusion-python.git", rev = "f029726011bce9dd49ffb091d120f400f08217b1", default-features = false }
 futures = { version = "0.3" }
 log = { version = "0.4" }
 prost = { version = "0.14" }

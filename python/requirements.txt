@@ -1,4 +1,6 @@
-datafusion==55.0.0
+# datafusion 56.0.0 is not on PyPI yet, so build it from the datafusion-python
+# commit that Cargo.toml links. Use `datafusion==56.0.0` once it is published.
+datafusion @ git+https://github.com/apache/datafusion-python.git@f029726011bce9dd49ffb091d120f400f08217b1
 pyarrow>=16.0.0;python_version<'3.14'
 pyarrow>=22.0.0;python_version>='3.14'
 pytest

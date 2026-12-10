@@ -28,11 +28,6 @@ TEST_PARQUET = "testdata/test.parquet"
 
 # Known gaps in distributed execution, kept as strict xfails so they are
 # noticed once fixed.
-XFAIL_COMPRESSED_READ = pytest.mark.xfail(
-    strict=True,
-    reason="file_compression_type is not applied on executors, "
-    "compressed files are parsed as plain text",
-)
 XFAIL_IN_MEMORY = pytest.mark.xfail(
     strict=True,
     reason="in-memory table providers cannot be serialized "
