@@ -19,5 +19,4 @@
 
 [lint.per-file-ignores]
 # Benchmark scripts intentionally run code before their imports.
-"benchmarks/db-benchmark/*.py" = ["E402"]
 "benchmarks/tpch.py" = ["E402"]
