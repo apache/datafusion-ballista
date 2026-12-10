@@ -295,6 +295,54 @@ mod supported {
         Ok(())
     }
 
+    /// A standalone context that plans with the static planner.
+    async fn standalone_static_context() -> SessionContext {
+        use ballista::prelude::SessionContextExt;
+        let state = crate::common::ballista_state(&[(
+            ballista_core::config::BALLISTA_ADAPTIVE_PLANNER_ENABLED,
+            "false",
+        )]);
+        SessionContext::standalone_with_state(state).await.unwrap()
+    }
+
+    /// `datafusion.execution.time_zone` set with `SET` reaches the scheduler and
+    /// the executors, so `to_timestamp` returns timestamps in that zone, as
+    /// planned (#2965).
+    #[rstest]
+    #[case::standalone(standalone_context())]
+    #[case::remote(remote_context())]
+    #[case::standalone_push(standalone_push_context())]
+    #[case::remote_push(remote_push_context())]
+    #[case::standalone_with_state(standalone_context_with_state())]
+    #[case::remote_with_state(remote_context_with_state())]
+    #[case::standalone_static(standalone_static_context())]
+    #[tokio::test]
+    async fn should_apply_time_zone_set_on_session(
+        #[future(awt)]
+        #[case]
+        ctx: SessionContext,
+    ) -> datafusion::error::Result<()> {
+        set_option(&ctx, "datafusion.execution.time_zone", "UTC").await;
+
+        let result = ctx
+            .sql("select arrow_typeof(to_timestamp(s)) as t, to_timestamp(s) as ts from (values ('2020-09-08T13:42:29')) as v(s)")
+            .await?
+            .collect()
+            .await?;
+
+        let expected = [
+            "+----------------------+----------------------+",
+            "| t                    | ts                   |",
+            "+----------------------+----------------------+",
+            "| Timestamp(ns, \"UTC\") | 2020-09-08T13:42:29Z |",
+            "+----------------------+----------------------+",
+        ];
+
+        assert_batches_eq!(expected, &result);
+
+        Ok(())
+    }
+
     // select from ballista config
     // check for SET =
     #[rstest]

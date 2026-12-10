@@ -379,7 +379,10 @@ async fn run_received_task<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
     let session_config = executor.produce_config();
     let session_config = session_config.update_from_key_value_pair(&task.props);
 
-    let task_scalar_functions = executor.function_registry.scalar_functions.clone();
+    let task_scalar_functions = ballista_core::extension::scalar_functions_with_config(
+        executor.function_registry.scalar_functions.clone(),
+        session_config.options(),
+    );
     let task_aggregate_functions = executor.function_registry.aggregate_functions.clone();
     let task_window_functions = executor.function_registry.window_functions.clone();
     let task_higher_order_functions =

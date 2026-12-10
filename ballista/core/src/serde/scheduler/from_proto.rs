@@ -478,6 +478,10 @@ pub fn get_task_definition<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
     codec: BallistaCodec<T, U>,
 ) -> Result<TaskDefinition, BallistaError> {
     let session_config = session_config.update_from_key_value_pair(&task.props);
+    let scalar_functions = crate::extension::scalar_functions_with_config(
+        scalar_functions,
+        session_config.options(),
+    );
     let runtime = produce_runtime(&session_config)?;
 
     let function_registry = Arc::new(BallistaFunctionRegistry {
@@ -551,6 +555,10 @@ pub fn get_task_definition_vec<
     codec: BallistaCodec<T, U>,
 ) -> Result<Vec<TaskDefinition>, BallistaError> {
     let session_config = session_config.update_from_key_value_pair(&multi_task.props);
+    let scalar_functions = crate::extension::scalar_functions_with_config(
+        scalar_functions,
+        session_config.options(),
+    );
     let runtime = runtime_producer(&session_config)?;
 
     let function_registry = Arc::new(BallistaFunctionRegistry {
