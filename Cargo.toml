@@ -46,6 +46,7 @@ version = "56.0.0"
 [workspace.dependencies]
 arrow = { version = "60.2.0", features = ["ipc_compression"] }
 arrow-flight = { version = "60.2.0", features = ["flight-sql"] }
+arrow-select = { version = "60.2.0" }
 ballista = { path = "ballista/client", version = "56.0.0" }
 ballista-api-types = { path = "ballista/api-types", version = "56.0.0" }
 ballista-core = { path = "ballista/core", version = "56.0.0" }

@@ -27,9 +27,9 @@ use crate::serde::scheduler::{
 use crate::utils::{create_grpc_client_endpoint, with_retry};
 use arrow_flight;
 use arrow_flight::Ticket;
-use arrow_flight::utils::flight_data_to_arrow_batch;
+use arrow_flight::decode::FlightRecordBatchStream;
+use arrow_flight::error::FlightError;
 use arrow_flight::{FlightData, flight_service_client::FlightServiceClient};
-use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::buffer::{Buffer, MutableBuffer};
 use datafusion::arrow::ipc::convert::try_schema_from_ipc_buffer;
 use datafusion::arrow::ipc::reader::StreamDecoder;
@@ -41,9 +41,8 @@ use datafusion::arrow::{
 use datafusion::error::DataFusionError;
 use datafusion::error::Result;
 use datafusion::physical_plan::{RecordBatchStream, SendableRecordBatchStream};
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use log::debug;
-use std::collections::HashMap;
 use std::error::Error as _;
 use std::sync::Arc;
 use std::{
@@ -357,7 +356,11 @@ impl BallistaClient {
                     .map_err(|e| answered(Status::internal(e.to_string())))?;
                 // All the remaining stream messages should be dictionary and
                 // record batches.
-                Ok(Box::pin(FlightDataStream::new(stream, Arc::new(schema))))
+                Ok(Box::pin(FlightDataStream::new(
+                    flight_data,
+                    stream,
+                    Arc::new(schema),
+                )))
             }
             None => Err(answered(Status::internal(
                 "Did not receive schema batch from flight server",
@@ -520,17 +523,26 @@ impl BallistaClient {
 /// For further discussion regarding performance implications, refer to:
 /// <https://github.com/apache/datafusion-ballista/issues/1315>
 struct FlightDataStream {
-    stream: Streaming<FlightData>,
+    stream: FlightRecordBatchStream,
     schema: SchemaRef,
-    dictionaries_by_id: HashMap<i64, ArrayRef>,
 }
 
 impl FlightDataStream {
-    pub fn new(stream: Streaming<FlightData>, schema: SchemaRef) -> Self {
+    /// `schema_message` is the first message of the response, which the
+    /// caller has already read to get `schema`.
+    pub fn new(
+        schema_message: FlightData,
+        stream: Streaming<FlightData>,
+        schema: SchemaRef,
+    ) -> Self {
+        // The decoder also reads dictionary batches, so dictionary columns
+        // stay dictionary-encoded. It takes the schema from the first
+        // message, so the schema message goes back in front.
+        let messages = futures::stream::once(futures::future::ready(Ok(schema_message)))
+            .chain(stream.map_err(FlightError::from));
         Self {
-            stream,
+            stream: FlightRecordBatchStream::new_from_flight_data(messages),
             schema,
-            dictionaries_by_id: HashMap::new(),
         }
     }
 }
@@ -542,21 +554,19 @@ impl Stream for FlightDataStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        self.stream.poll_next_unpin(cx).map(|x| match x {
-            Some(flight_data_chunk_result) => {
-                let converted_chunk = flight_data_chunk_result
-                    .map_err(|e| ArrowError::from_external_error(Box::new(e)).into())
-                    .and_then(|flight_data_chunk| {
-                        flight_data_to_arrow_batch(
-                            &flight_data_chunk,
-                            self.schema.clone(),
-                            &self.dictionaries_by_id,
-                        )
-                        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
-                    });
-                Some(converted_chunk)
-            }
-            None => None,
+        self.stream.poll_next_unpin(cx).map(|x| {
+            x.map(|batch| {
+                batch.map_err(|e| {
+                    let e = match e {
+                        FlightError::Arrow(e) => e,
+                        FlightError::Tonic(status) => {
+                            ArrowError::from_external_error(status)
+                        }
+                        other => ArrowError::from_external_error(Box::new(other)),
+                    };
+                    DataFusionError::ArrowError(Box::new(e), None)
+                })
+            })
         })
     }
 }
