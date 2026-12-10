@@ -490,170 +490,6 @@ class PartitionGroup(_message.Message):
     upstream_indices: _containers.RepeatedScalarFieldContainer[int]
     def __init__(self, upstream_indices: _Optional[_Iterable[int]] = ...) -> None: ...
 
-class ExecutionGraph(_message.Message):
-    __slots__ = ("job_id", "session_id", "status", "stages", "output_partitions", "output_locations", "scheduler_id", "failed_attempts", "job_name", "start_time", "end_time", "queued_at")
-    JOB_ID_FIELD_NUMBER: _ClassVar[int]
-    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
-    STATUS_FIELD_NUMBER: _ClassVar[int]
-    STAGES_FIELD_NUMBER: _ClassVar[int]
-    OUTPUT_PARTITIONS_FIELD_NUMBER: _ClassVar[int]
-    OUTPUT_LOCATIONS_FIELD_NUMBER: _ClassVar[int]
-    SCHEDULER_ID_FIELD_NUMBER: _ClassVar[int]
-    FAILED_ATTEMPTS_FIELD_NUMBER: _ClassVar[int]
-    JOB_NAME_FIELD_NUMBER: _ClassVar[int]
-    START_TIME_FIELD_NUMBER: _ClassVar[int]
-    END_TIME_FIELD_NUMBER: _ClassVar[int]
-    QUEUED_AT_FIELD_NUMBER: _ClassVar[int]
-    job_id: str
-    session_id: str
-    status: JobStatus
-    stages: _containers.RepeatedCompositeFieldContainer[ExecutionGraphStage]
-    output_partitions: int
-    output_locations: _containers.RepeatedCompositeFieldContainer[PartitionLocation]
-    scheduler_id: str
-    failed_attempts: _containers.RepeatedCompositeFieldContainer[StageAttempts]
-    job_name: str
-    start_time: int
-    end_time: int
-    queued_at: int
-    def __init__(self, job_id: _Optional[str] = ..., session_id: _Optional[str] = ..., status: _Optional[_Union[JobStatus, _Mapping]] = ..., stages: _Optional[_Iterable[_Union[ExecutionGraphStage, _Mapping]]] = ..., output_partitions: _Optional[int] = ..., output_locations: _Optional[_Iterable[_Union[PartitionLocation, _Mapping]]] = ..., scheduler_id: _Optional[str] = ..., failed_attempts: _Optional[_Iterable[_Union[StageAttempts, _Mapping]]] = ..., job_name: _Optional[str] = ..., start_time: _Optional[int] = ..., end_time: _Optional[int] = ..., queued_at: _Optional[int] = ...) -> None: ...
-
-class StageAttempts(_message.Message):
-    __slots__ = ("stage_id", "stage_attempt_num")
-    STAGE_ID_FIELD_NUMBER: _ClassVar[int]
-    STAGE_ATTEMPT_NUM_FIELD_NUMBER: _ClassVar[int]
-    stage_id: int
-    stage_attempt_num: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, stage_id: _Optional[int] = ..., stage_attempt_num: _Optional[_Iterable[int]] = ...) -> None: ...
-
-class ExecutionGraphStage(_message.Message):
-    __slots__ = ("unresolved_stage", "resolved_stage", "successful_stage", "failed_stage")
-    UNRESOLVED_STAGE_FIELD_NUMBER: _ClassVar[int]
-    RESOLVED_STAGE_FIELD_NUMBER: _ClassVar[int]
-    SUCCESSFUL_STAGE_FIELD_NUMBER: _ClassVar[int]
-    FAILED_STAGE_FIELD_NUMBER: _ClassVar[int]
-    unresolved_stage: UnResolvedStage
-    resolved_stage: ResolvedStage
-    successful_stage: SuccessfulStage
-    failed_stage: FailedStage
-    def __init__(self, unresolved_stage: _Optional[_Union[UnResolvedStage, _Mapping]] = ..., resolved_stage: _Optional[_Union[ResolvedStage, _Mapping]] = ..., successful_stage: _Optional[_Union[SuccessfulStage, _Mapping]] = ..., failed_stage: _Optional[_Union[FailedStage, _Mapping]] = ...) -> None: ...
-
-class UnResolvedStage(_message.Message):
-    __slots__ = ("stage_id", "output_links", "inputs", "plan", "stage_attempt_num", "last_attempt_failure_reasons")
-    STAGE_ID_FIELD_NUMBER: _ClassVar[int]
-    OUTPUT_LINKS_FIELD_NUMBER: _ClassVar[int]
-    INPUTS_FIELD_NUMBER: _ClassVar[int]
-    PLAN_FIELD_NUMBER: _ClassVar[int]
-    STAGE_ATTEMPT_NUM_FIELD_NUMBER: _ClassVar[int]
-    LAST_ATTEMPT_FAILURE_REASONS_FIELD_NUMBER: _ClassVar[int]
-    stage_id: int
-    output_links: _containers.RepeatedScalarFieldContainer[int]
-    inputs: _containers.RepeatedCompositeFieldContainer[GraphStageInput]
-    plan: bytes
-    stage_attempt_num: int
-    last_attempt_failure_reasons: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, stage_id: _Optional[int] = ..., output_links: _Optional[_Iterable[int]] = ..., inputs: _Optional[_Iterable[_Union[GraphStageInput, _Mapping]]] = ..., plan: _Optional[bytes] = ..., stage_attempt_num: _Optional[int] = ..., last_attempt_failure_reasons: _Optional[_Iterable[str]] = ...) -> None: ...
-
-class ResolvedStage(_message.Message):
-    __slots__ = ("stage_id", "partitions", "output_links", "inputs", "plan", "stage_attempt_num", "last_attempt_failure_reasons")
-    STAGE_ID_FIELD_NUMBER: _ClassVar[int]
-    PARTITIONS_FIELD_NUMBER: _ClassVar[int]
-    OUTPUT_LINKS_FIELD_NUMBER: _ClassVar[int]
-    INPUTS_FIELD_NUMBER: _ClassVar[int]
-    PLAN_FIELD_NUMBER: _ClassVar[int]
-    STAGE_ATTEMPT_NUM_FIELD_NUMBER: _ClassVar[int]
-    LAST_ATTEMPT_FAILURE_REASONS_FIELD_NUMBER: _ClassVar[int]
-    stage_id: int
-    partitions: int
-    output_links: _containers.RepeatedScalarFieldContainer[int]
-    inputs: _containers.RepeatedCompositeFieldContainer[GraphStageInput]
-    plan: bytes
-    stage_attempt_num: int
-    last_attempt_failure_reasons: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, stage_id: _Optional[int] = ..., partitions: _Optional[int] = ..., output_links: _Optional[_Iterable[int]] = ..., inputs: _Optional[_Iterable[_Union[GraphStageInput, _Mapping]]] = ..., plan: _Optional[bytes] = ..., stage_attempt_num: _Optional[int] = ..., last_attempt_failure_reasons: _Optional[_Iterable[str]] = ...) -> None: ...
-
-class SuccessfulStage(_message.Message):
-    __slots__ = ("stage_id", "partitions", "output_links", "inputs", "plan", "task_infos", "stage_metrics", "stage_attempt_num")
-    STAGE_ID_FIELD_NUMBER: _ClassVar[int]
-    PARTITIONS_FIELD_NUMBER: _ClassVar[int]
-    OUTPUT_LINKS_FIELD_NUMBER: _ClassVar[int]
-    INPUTS_FIELD_NUMBER: _ClassVar[int]
-    PLAN_FIELD_NUMBER: _ClassVar[int]
-    TASK_INFOS_FIELD_NUMBER: _ClassVar[int]
-    STAGE_METRICS_FIELD_NUMBER: _ClassVar[int]
-    STAGE_ATTEMPT_NUM_FIELD_NUMBER: _ClassVar[int]
-    stage_id: int
-    partitions: int
-    output_links: _containers.RepeatedScalarFieldContainer[int]
-    inputs: _containers.RepeatedCompositeFieldContainer[GraphStageInput]
-    plan: bytes
-    task_infos: _containers.RepeatedCompositeFieldContainer[TaskInfo]
-    stage_metrics: _containers.RepeatedCompositeFieldContainer[OperatorMetricsSet]
-    stage_attempt_num: int
-    def __init__(self, stage_id: _Optional[int] = ..., partitions: _Optional[int] = ..., output_links: _Optional[_Iterable[int]] = ..., inputs: _Optional[_Iterable[_Union[GraphStageInput, _Mapping]]] = ..., plan: _Optional[bytes] = ..., task_infos: _Optional[_Iterable[_Union[TaskInfo, _Mapping]]] = ..., stage_metrics: _Optional[_Iterable[_Union[OperatorMetricsSet, _Mapping]]] = ..., stage_attempt_num: _Optional[int] = ...) -> None: ...
-
-class FailedStage(_message.Message):
-    __slots__ = ("stage_id", "partitions", "output_links", "plan", "task_infos", "stage_metrics", "error_message", "stage_attempt_num")
-    STAGE_ID_FIELD_NUMBER: _ClassVar[int]
-    PARTITIONS_FIELD_NUMBER: _ClassVar[int]
-    OUTPUT_LINKS_FIELD_NUMBER: _ClassVar[int]
-    PLAN_FIELD_NUMBER: _ClassVar[int]
-    TASK_INFOS_FIELD_NUMBER: _ClassVar[int]
-    STAGE_METRICS_FIELD_NUMBER: _ClassVar[int]
-    ERROR_MESSAGE_FIELD_NUMBER: _ClassVar[int]
-    STAGE_ATTEMPT_NUM_FIELD_NUMBER: _ClassVar[int]
-    stage_id: int
-    partitions: int
-    output_links: _containers.RepeatedScalarFieldContainer[int]
-    plan: bytes
-    task_infos: _containers.RepeatedCompositeFieldContainer[TaskInfo]
-    stage_metrics: _containers.RepeatedCompositeFieldContainer[OperatorMetricsSet]
-    error_message: str
-    stage_attempt_num: int
-    def __init__(self, stage_id: _Optional[int] = ..., partitions: _Optional[int] = ..., output_links: _Optional[_Iterable[int]] = ..., plan: _Optional[bytes] = ..., task_infos: _Optional[_Iterable[_Union[TaskInfo, _Mapping]]] = ..., stage_metrics: _Optional[_Iterable[_Union[OperatorMetricsSet, _Mapping]]] = ..., error_message: _Optional[str] = ..., stage_attempt_num: _Optional[int] = ...) -> None: ...
-
-class TaskInfo(_message.Message):
-    __slots__ = ("task_id", "partition_id", "scheduled_time", "launch_time", "start_exec_time", "end_exec_time", "finish_time", "running", "failed", "successful")
-    TASK_ID_FIELD_NUMBER: _ClassVar[int]
-    PARTITION_ID_FIELD_NUMBER: _ClassVar[int]
-    SCHEDULED_TIME_FIELD_NUMBER: _ClassVar[int]
-    LAUNCH_TIME_FIELD_NUMBER: _ClassVar[int]
-    START_EXEC_TIME_FIELD_NUMBER: _ClassVar[int]
-    END_EXEC_TIME_FIELD_NUMBER: _ClassVar[int]
-    FINISH_TIME_FIELD_NUMBER: _ClassVar[int]
-    RUNNING_FIELD_NUMBER: _ClassVar[int]
-    FAILED_FIELD_NUMBER: _ClassVar[int]
-    SUCCESSFUL_FIELD_NUMBER: _ClassVar[int]
-    task_id: int
-    partition_id: int
-    scheduled_time: int
-    launch_time: int
-    start_exec_time: int
-    end_exec_time: int
-    finish_time: int
-    running: RunningTask
-    failed: FailedTask
-    successful: SuccessfulTask
-    def __init__(self, task_id: _Optional[int] = ..., partition_id: _Optional[int] = ..., scheduled_time: _Optional[int] = ..., launch_time: _Optional[int] = ..., start_exec_time: _Optional[int] = ..., end_exec_time: _Optional[int] = ..., finish_time: _Optional[int] = ..., running: _Optional[_Union[RunningTask, _Mapping]] = ..., failed: _Optional[_Union[FailedTask, _Mapping]] = ..., successful: _Optional[_Union[SuccessfulTask, _Mapping]] = ...) -> None: ...
-
-class GraphStageInput(_message.Message):
-    __slots__ = ("stage_id", "partition_locations", "complete")
-    STAGE_ID_FIELD_NUMBER: _ClassVar[int]
-    PARTITION_LOCATIONS_FIELD_NUMBER: _ClassVar[int]
-    COMPLETE_FIELD_NUMBER: _ClassVar[int]
-    stage_id: int
-    partition_locations: _containers.RepeatedCompositeFieldContainer[TaskInputPartitions]
-    complete: bool
-    def __init__(self, stage_id: _Optional[int] = ..., partition_locations: _Optional[_Iterable[_Union[TaskInputPartitions, _Mapping]]] = ..., complete: _Optional[bool] = ...) -> None: ...
-
-class TaskInputPartitions(_message.Message):
-    __slots__ = ("partition", "partition_location")
-    PARTITION_FIELD_NUMBER: _ClassVar[int]
-    PARTITION_LOCATION_FIELD_NUMBER: _ClassVar[int]
-    partition: int
-    partition_location: _containers.RepeatedCompositeFieldContainer[PartitionLocation]
-    def __init__(self, partition: _Optional[int] = ..., partition_location: _Optional[_Iterable[_Union[PartitionLocation, _Mapping]]] = ...) -> None: ...
-
 class KeyValuePair(_message.Message):
     __slots__ = ("key", "value")
     KEY_FIELD_NUMBER: _ClassVar[int]
@@ -671,22 +507,6 @@ class Action(_message.Message):
     fetch_pipelined_partition: FetchPipelinedPartition
     settings: _containers.RepeatedCompositeFieldContainer[KeyValuePair]
     def __init__(self, fetch_partition: _Optional[_Union[FetchPartition, _Mapping]] = ..., fetch_pipelined_partition: _Optional[_Union[FetchPipelinedPartition, _Mapping]] = ..., settings: _Optional[_Iterable[_Union[KeyValuePair, _Mapping]]] = ...) -> None: ...
-
-class ExecutePartition(_message.Message):
-    __slots__ = ("job_id", "stage_id", "partition_id", "plan", "partition_location", "output_partitioning")
-    JOB_ID_FIELD_NUMBER: _ClassVar[int]
-    STAGE_ID_FIELD_NUMBER: _ClassVar[int]
-    PARTITION_ID_FIELD_NUMBER: _ClassVar[int]
-    PLAN_FIELD_NUMBER: _ClassVar[int]
-    PARTITION_LOCATION_FIELD_NUMBER: _ClassVar[int]
-    OUTPUT_PARTITIONING_FIELD_NUMBER: _ClassVar[int]
-    job_id: str
-    stage_id: int
-    partition_id: _containers.RepeatedScalarFieldContainer[int]
-    plan: _datafusion_pb2.PhysicalPlanNode
-    partition_location: _containers.RepeatedCompositeFieldContainer[PartitionLocation]
-    output_partitioning: _datafusion_pb2.PhysicalHashRepartition
-    def __init__(self, job_id: _Optional[str] = ..., stage_id: _Optional[int] = ..., partition_id: _Optional[_Iterable[int]] = ..., plan: _Optional[_Union[_datafusion_pb2.PhysicalPlanNode, _Mapping]] = ..., partition_location: _Optional[_Iterable[_Union[PartitionLocation, _Mapping]]] = ..., output_partitioning: _Optional[_Union[_datafusion_pb2.PhysicalHashRepartition, _Mapping]] = ...) -> None: ...
 
 class ByteRange(_message.Message):
     __slots__ = ("offset", "length")
@@ -994,12 +814,6 @@ class AvailableVcores(_message.Message):
     vcores: int
     def __init__(self, executor_id: _Optional[str] = ..., vcores: _Optional[int] = ...) -> None: ...
 
-class ExecutorVcores(_message.Message):
-    __slots__ = ("vcores",)
-    VCORES_FIELD_NUMBER: _ClassVar[int]
-    vcores: _containers.RepeatedCompositeFieldContainer[AvailableVcores]
-    def __init__(self, vcores: _Optional[_Iterable[_Union[AvailableVcores, _Mapping]]] = ...) -> None: ...
-
 class ExecutorData(_message.Message):
     __slots__ = ("executor_id", "resources")
     EXECUTOR_ID_FIELD_NUMBER: _ClassVar[int]
@@ -1242,14 +1056,6 @@ class MultiTaskDefinition(_message.Message):
     props: _containers.RepeatedCompositeFieldContainer[KeyValuePair]
     def __init__(self, task_ids: _Optional[_Iterable[_Union[TaskId, _Mapping]]] = ..., job_id: _Optional[str] = ..., stage_id: _Optional[int] = ..., stage_attempt_num: _Optional[int] = ..., plan: _Optional[bytes] = ..., session_id: _Optional[str] = ..., launch_time: _Optional[int] = ..., props: _Optional[_Iterable[_Union[KeyValuePair, _Mapping]]] = ...) -> None: ...
 
-class JobSessionConfig(_message.Message):
-    __slots__ = ("session_id", "configs")
-    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
-    CONFIGS_FIELD_NUMBER: _ClassVar[int]
-    session_id: str
-    configs: _containers.RepeatedCompositeFieldContainer[KeyValuePair]
-    def __init__(self, session_id: _Optional[str] = ..., configs: _Optional[_Iterable[_Union[KeyValuePair, _Mapping]]] = ...) -> None: ...
-
 class PollWorkResult(_message.Message):
     __slots__ = ("tasks", "jobs_to_clean")
     TASKS_FIELD_NUMBER: _ClassVar[int]
@@ -1358,20 +1164,6 @@ class CreateUpdateSessionResult(_message.Message):
     session_id: str
     def __init__(self, session_id: _Optional[str] = ...) -> None: ...
 
-class UpdateSessionParams(_message.Message):
-    __slots__ = ("session_id", "settings")
-    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
-    SETTINGS_FIELD_NUMBER: _ClassVar[int]
-    session_id: str
-    settings: _containers.RepeatedCompositeFieldContainer[KeyValuePair]
-    def __init__(self, session_id: _Optional[str] = ..., settings: _Optional[_Iterable[_Union[KeyValuePair, _Mapping]]] = ...) -> None: ...
-
-class UpdateSessionResult(_message.Message):
-    __slots__ = ("success",)
-    SUCCESS_FIELD_NUMBER: _ClassVar[int]
-    success: bool
-    def __init__(self, success: _Optional[bool] = ...) -> None: ...
-
 class RemoveSessionParams(_message.Message):
     __slots__ = ("session_id",)
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
@@ -1383,12 +1175,6 @@ class RemoveSessionResult(_message.Message):
     SUCCESS_FIELD_NUMBER: _ClassVar[int]
     success: bool
     def __init__(self, success: _Optional[bool] = ...) -> None: ...
-
-class ExecuteSqlParams(_message.Message):
-    __slots__ = ("sql",)
-    SQL_FIELD_NUMBER: _ClassVar[int]
-    sql: str
-    def __init__(self, sql: _Optional[str] = ...) -> None: ...
 
 class ExecuteQueryResult(_message.Message):
     __slots__ = ("success", "failure", "operation_id")
@@ -1527,12 +1313,6 @@ class GetJobStatusResult(_message.Message):
     local: bool
     external: str
     def __init__(self, status: _Optional[_Union[JobStatus, _Mapping]] = ..., local: _Optional[bool] = ..., external: _Optional[str] = ...) -> None: ...
-
-class FilePartitionMetadata(_message.Message):
-    __slots__ = ("filename",)
-    FILENAME_FIELD_NUMBER: _ClassVar[int]
-    filename: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, filename: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class CancelJobParams(_message.Message):
     __slots__ = ("job_id",)
