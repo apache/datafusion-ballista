@@ -128,6 +128,7 @@ use ballista_core::execution_plans::{
     PerPartitionFilterExec, PrefixMergeExec, RangeFilterExec, RuntimeStatsExec,
 };
 use datafusion::config::ConfigOptions;
+use datafusion::physical_expr::AcrossPartitions;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
 #[allow(deprecated)]
@@ -282,11 +283,19 @@ impl PhysicalOptimizerRule for CoalescePartitionsRule {
         }
 
         // A sorted leaf is read with one k-way merge per partition, and the
-        // coalesced reader can't merge (see module docs).
-        if leaves
-            .iter()
-            .any(|arc| as_exchange(arc).input().output_ordering().is_some())
-        {
+        // coalesced reader can't merge (see module docs). A leaf that keeps a
+        // constant of each input partition is sorted on it too, and merging
+        // its partitions breaks the constant.
+        if leaves.iter().any(|arc| {
+            let ex = as_exchange(arc);
+            ex.input().output_ordering().is_some()
+                || ex
+                    .properties()
+                    .eq_properties
+                    .constants()
+                    .iter()
+                    .any(|c| c.across_partitions == AcrossPartitions::Heterogeneous)
+        }) {
             debug!("[coalesce-rule] sorted leaf present; bail entire group");
             return Ok(plan);
         }

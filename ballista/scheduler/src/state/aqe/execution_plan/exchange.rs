@@ -212,8 +212,12 @@ impl ExchangeExec {
         // `EnforceSorting` drop sort keys that are no longer constant — a
         // `UNION ALL` branch projecting a literal, reshuffled by hash on that
         // same column. `RepartitionExec` clears them for the same reason.
+        // Without a partitioning the input's partitions are kept as they are,
+        // so the constants still hold, and a merge above may rely on them.
         let mut eq_properties = input.properties().eq_properties.clone();
-        eq_properties.clear_per_partition_constants();
+        if partitioning.is_some() || broadcast {
+            eq_properties.clear_per_partition_constants();
+        }
         let properties = Arc::new(PlanProperties::new(
             eq_properties,
             plan_partitioning,
