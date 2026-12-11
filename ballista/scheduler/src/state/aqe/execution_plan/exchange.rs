@@ -149,6 +149,7 @@ impl ExchangeExec {
             false,
         )
     }
+
     /// new broadcast exchange
     pub fn new_broadcast(
         input: Arc<dyn ExecutionPlan>,
@@ -214,6 +215,13 @@ impl ExchangeExec {
         // same column. `RepartitionExec` clears them for the same reason.
         let mut eq_properties = input.properties().eq_properties.clone();
         eq_properties.clear_per_partition_constants();
+        // A shuffle to a new partitioning interleaves the rows of every input
+        // partition, so the input's ordering is gone too, as for a
+        // `RepartitionExec` that doesn't preserve order. Keeping it lets
+        // `EnforceSorting` drop the sort a window above needs.
+        if partitioning.is_some() {
+            eq_properties.clear_orderings();
+        }
         let properties = Arc::new(PlanProperties::new(
             eq_properties,
             plan_partitioning,

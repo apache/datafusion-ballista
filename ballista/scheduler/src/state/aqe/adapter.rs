@@ -196,11 +196,15 @@ impl BallistaAdapter {
                 )?)
             }
             (None, false) => {
-                // Ordered-writer path: when the child declared an output
+                // Ordered-writer path: when the exchange claims an output
                 // ordering, preserve it across the shuffle boundary with a
                 // k-way merge instead of the arrival-order concat that the
-                // regular reader does.
-                if let Some(ordering) = exchange.input().output_ordering() {
+                // regular reader does. Merging on the exchange's own ordering
+                // keeps the two in step: an exchange to a new partitioning
+                // claims none, since each of its files can hold several sorted
+                // runs back to back, and merging them as if each were one run
+                // would give rows out of the order the reader then claims.
+                if let Some(ordering) = exchange.properties().output_ordering() {
                     Arc::new(
                         RangeShuffleReaderExec::try_new(
                             stage_id,
@@ -553,6 +557,7 @@ fn raw_bounds_from_cuts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::planner::replace_with_shuffle;
     use ballista_core::execution_plans::RangeShuffleReaderExec;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
@@ -622,6 +627,99 @@ mod tests {
             out.name()
         );
         assert!(out.downcast_ref::<RangeShuffleReaderExec>().is_none());
+    }
+
+    /// A hash shuffle mixes the rows of every input partition, so a sorted
+    /// child's ordering doesn't survive it: the exchange must not claim it,
+    /// or `EnforceSorting` drops the sort above, and the reader must not
+    /// merge on it.
+    #[test]
+    fn hash_exchange_over_sorted_child_drops_the_ordering() {
+        let schema = f64_schema();
+        let empty: Vec<Vec<RecordBatch>> = vec![vec![], vec![]];
+        let source =
+            MemorySourceConfig::try_new_exec(&empty, schema.clone(), None).unwrap();
+        let sort_lex = LexOrdering::new(vec![asc(&schema, "v")]).unwrap();
+        let sorted =
+            Arc::new(SortExec::new(sort_lex, source).with_preserve_partitioning(true))
+                as Arc<dyn ExecutionPlan>;
+        let column = Arc::new(Column::new_with_schema("v", &schema).unwrap());
+        let partitioning = Partitioning::Hash(vec![column], 2);
+
+        let exchange = ExchangeExec::new(sorted, Some(partitioning), 0);
+        assert!(exchange.properties().output_ordering().is_none());
+        exchange.set_stage_id(1);
+        exchange.resolve_shuffle_partitions(vec![vec![], vec![]]);
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(exchange);
+
+        let mut adapter = BallistaAdapter::default();
+        let out = adapter.transform_children(plan).unwrap().data;
+
+        assert!(
+            out.downcast_ref::<ShuffleReaderExec>().is_some(),
+            "expected ShuffleReaderExec but got {}",
+            out.name()
+        );
+    }
+
+    /// A hash repartition that claims its input's order becomes an exchange
+    /// with a sort on top, since the shuffle itself loses the order the
+    /// operators above rely on. It claims it when planned to preserve it, and
+    /// also when its input has a single partition.
+    #[test]
+    fn order_claiming_hash_repartition_is_sorted_after_the_exchange() {
+        let schema = f64_schema();
+        let sort_lex = LexOrdering::new(vec![asc(&schema, "v")]).unwrap();
+        let sorted = |partitions: usize| {
+            let empty: Vec<Vec<RecordBatch>> = vec![vec![]; partitions];
+            let source =
+                MemorySourceConfig::try_new_exec(&empty, schema.clone(), None).unwrap();
+            Arc::new(
+                SortExec::new(sort_lex.clone(), source).with_preserve_partitioning(true),
+            ) as Arc<dyn ExecutionPlan>
+        };
+        let column = Arc::new(Column::new_with_schema("v", &schema).unwrap());
+        let partitioning = Partitioning::Hash(vec![column], 2);
+        let exchange_for = |repartition: &RepartitionExec| {
+            let exchange = ExchangeExec::new(
+                Arc::clone(repartition.input()),
+                Some(repartition.partitioning().clone()),
+                0,
+            );
+            replace_with_shuffle(repartition, Arc::new(exchange))
+        };
+        let assert_sorted_exchange = |plan: Arc<dyn ExecutionPlan>| {
+            let sort = plan
+                .downcast_ref::<SortExec>()
+                .unwrap_or_else(|| panic!("expected SortExec but got {}", plan.name()));
+            assert!(sort.preserve_partitioning());
+            assert_eq!(sort.expr(), &sort_lex);
+            assert!(sort.input().is::<ExchangeExec>());
+            assert_eq!(plan.output_ordering(), Some(&sort_lex));
+        };
+
+        let repartition = RepartitionExec::try_new(sorted(2), partitioning.clone())
+            .unwrap()
+            .with_preserve_order();
+        assert!(repartition.preserve_order(), "setup: must preserve order");
+        assert_sorted_exchange(exchange_for(&repartition));
+
+        let repartition =
+            RepartitionExec::try_new(sorted(1), partitioning.clone()).unwrap();
+        assert!(!repartition.preserve_order(), "setup: one input partition");
+        assert!(
+            repartition.properties().output_ordering().is_some(),
+            "setup: claims order"
+        );
+        assert_sorted_exchange(exchange_for(&repartition));
+
+        let repartition = RepartitionExec::try_new(sorted(2), partitioning).unwrap();
+        assert!(
+            repartition.properties().output_ordering().is_none(),
+            "setup: claims none"
+        );
+        let plan = exchange_for(&repartition);
+        assert!(plan.is::<ExchangeExec>(), "got {}", plan.name());
     }
 
     /// The consuming merge's row limit must reach the reader. The merge is
