@@ -33,6 +33,7 @@ use crate::test_utils::{
     revive_graph_and_complete_next_stage_with_executor,
 };
 use ballista_core::extension::SessionConfigExt;
+use ballista_core::serde::protobuf::job_status;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
@@ -223,6 +224,30 @@ async fn a_copy_of_a_job_sharing_a_stage_runs_apart_from_it(
         output_partitions(&graph),
         output_partitions(copy.as_ref()),
         "the output partitions of the job and its copy"
+    );
+
+    assert!(
+        matches!(
+            graph.status().status,
+            Some(job_status::Status::Successful(_))
+        ),
+        "the job succeeded"
+    );
+    let finished_copy = graph.cloned();
+    assert_eq!(
+        finished_copy.status(),
+        graph.status(),
+        "the status of the finished job and its copy"
+    );
+    assert_eq!(
+        stages(finished_copy.as_ref()),
+        stages(&graph),
+        "the stages of the finished job and its copy"
+    );
+    assert_eq!(
+        output_partitions(finished_copy.as_ref()),
+        output_partitions(&graph),
+        "the output partitions of the finished job and its copy"
     );
 }
 

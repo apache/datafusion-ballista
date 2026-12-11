@@ -892,10 +892,17 @@ fn cannot_rerun_finished_stage(stage_id: usize) -> String {
 
 impl ExecutionGraph for AdaptiveExecutionGraph {
     /// A copy of this graph whose planner shares no state with this one's
-    /// (see [`AdaptivePlanner::detached`]). A planner that can't be copied
-    /// so is shared, as by a plain clone, and logged.
+    /// (see [`AdaptivePlanner::detached`]). A finished job's planner never
+    /// plans again, so its copy shares it, as does the copy of a planner that
+    /// can't be copied, which is logged.
     fn cloned(&self) -> ExecutionGraphBox {
         let mut copy = self.clone();
+        if matches!(
+            self.status.status,
+            Some(Status::Successful(_) | Status::Failed(_))
+        ) {
+            return Box::new(copy);
+        }
         match self.planner.detached() {
             Ok(planner) => copy.planner = planner,
             Err(error) => warn!(
