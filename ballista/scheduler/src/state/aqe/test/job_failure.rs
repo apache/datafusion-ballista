@@ -24,39 +24,15 @@ use crate::state::aqe::test::{mock_batch, mock_context};
 use crate::state::execution_graph::ExecutionGraph;
 use crate::state::execution_stage::ExecutionStage;
 use crate::test_utils::{
-    fetch_partition_failure, join_aggregate_sort_logical_plan, mock_executor,
-    mock_failed_task, revive_graph_and_complete_next_stage_with_executor,
+    fetch_partition_failure, mock_executor, mock_failed_task,
+    revive_graph_and_complete_next_stage_with_executor, test_adaptive_join_plan,
 };
 use ballista_core::error::Result;
 use ballista_core::serde::protobuf::{
     FailedTask, JobStatus, ShuffleWritePartition, SuccessfulTask, failed_task,
     job_status, task_status,
 };
-use datafusion::execution::context::{SessionConfig, SessionContext};
-
-/// Builds an adaptive graph for a join (two concurrent leaf stages).
-async fn test_join_plan(partition: usize) -> AdaptiveExecutionGraph {
-    let mut config = SessionConfig::new().with_target_partitions(partition);
-    config
-        .options_mut()
-        .optimizer
-        .enable_round_robin_repartition = false;
-    let ctx = SessionContext::new_with_config(config);
-
-    let logical_plan = join_aggregate_sort_logical_plan();
-
-    AdaptiveExecutionGraph::try_new(
-        "localhost:50050",
-        &"job".into(),
-        "",
-        &ctx,
-        &logical_plan,
-        0,
-        SchedulerExtensions::default(),
-    )
-    .await
-    .unwrap()
-}
+use datafusion::execution::context::SessionContext;
 
 /// Builds an adaptive graph for an aggregation: a map stage, then a reduce
 /// stage reading its shuffle output.
@@ -166,7 +142,7 @@ async fn a_fetch_failure_on_the_output_of_a_finished_stage_fails_the_job() -> Re
 #[tokio::test]
 async fn test_abort_running_cancels_stages_and_returns_inflight_tasks() -> Result<()> {
     let executor = mock_executor("executor-id1".to_string());
-    let mut graph = test_join_plan(2).await;
+    let mut graph = test_adaptive_join_plan(2).await;
 
     // Call revive to move the two leaf Resolved stages to Running
     graph.revive();
@@ -231,7 +207,7 @@ async fn test_abort_running_cancels_stages_and_returns_inflight_tasks() -> Resul
 #[tokio::test]
 async fn test_replan_cancelled_stage_is_retired_and_late_task_discarded() -> Result<()> {
     let executor = mock_executor("executor-id1".to_string());
-    let mut graph = test_join_plan(2).await;
+    let mut graph = test_adaptive_join_plan(2).await;
 
     // Move the two leaf stages to Running so tasks can be dispatched
     graph.revive();

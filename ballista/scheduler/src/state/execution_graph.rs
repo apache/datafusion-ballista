@@ -2170,9 +2170,9 @@ mod test {
         aggregation_logical_plan, drain_tasks, execution_failure, fail_plan_rewrites,
         fetch_partition_failure, graph_from_physical, mock_completed_task, mock_executor,
         mock_failed_task, revive_graph_and_complete_next_stage,
-        revive_graph_and_complete_next_stage_with_executor, test_aggregation_plan,
-        test_coalesce_plan, test_join_plan, test_two_aggregations_plan,
-        test_union_all_plan, test_union_plan,
+        revive_graph_and_complete_next_stage_with_executor, test_adaptive_join_plan,
+        test_aggregation_plan, test_coalesce_plan, test_join_plan,
+        test_two_aggregations_plan, test_union_all_plan, test_union_plan,
     };
     use ballista_core::JobId;
     use ballista_core::execution_plans::ShuffleReaderExec;
@@ -2361,6 +2361,9 @@ mod test {
         Ok(())
     }
 
+    /// Draining a graph of each plan completes it. A graph of the join, static
+    /// or adaptive, hands out its tasks in stage id order, and another graph
+    /// of the join hands out the same tasks.
     #[tokio::test]
     async fn test_drain_tasks() -> Result<()> {
         let mut agg_graph = test_aggregation_plan(4).await;
@@ -2401,6 +2404,27 @@ mod test {
             drain_tasks(&mut test_join_plan(4).await)?,
             join_tasks,
             "the tasks another graph of the join plan hands out"
+        );
+
+        let mut adaptive_join_graph = test_adaptive_join_plan(4).await;
+        let adaptive_join_tasks = drain_tasks(&mut adaptive_join_graph)?;
+        assert!(
+            adaptive_join_graph.is_successful(),
+            "the adaptive graph of the join plan succeeded"
+        );
+        let adaptive_join_task_stages: Vec<usize> = adaptive_join_tasks
+            .iter()
+            .map(|(stage_id, _)| *stage_id)
+            .collect();
+        assert!(
+            adaptive_join_task_stages.is_sorted(),
+            "the stages of the adaptive join's tasks, in the order they were handed \
+             out: {adaptive_join_task_stages:?}"
+        );
+        assert_eq!(
+            drain_tasks(&mut test_adaptive_join_plan(4).await)?,
+            adaptive_join_tasks,
+            "the tasks another adaptive graph of the join plan hands out"
         );
 
         let mut union_all_graph = test_union_all_plan(4).await;

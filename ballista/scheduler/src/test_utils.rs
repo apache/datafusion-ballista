@@ -63,6 +63,7 @@ use datafusion::test_util::scan_empty_with_partitions;
 use crate::cluster::{BallistaCluster, CacheState, JobStateEventStream};
 use crate::scheduler_server::event::QueryStageSchedulerEvent;
 
+use crate::state::aqe::{AdaptiveExecutionGraph, SchedulerExtensions};
 use crate::state::execution_graph::{
     ExecutionGraph, ExecutionStage, StaticExecutionGraph, TaskDescription,
     lowest_ready_stage_id,
@@ -1401,6 +1402,29 @@ pub async fn test_join_plan(partition: usize) -> StaticExecutionGraph {
         Arc::new(SessionConfig::new_with_ballista()),
     )
     .await
+}
+
+/// An adaptive graph of the join [`test_join_plan`] plans, whose two leaf
+/// stages run at once.
+pub(crate) async fn test_adaptive_join_plan(partition: usize) -> AdaptiveExecutionGraph {
+    let mut config = SessionConfig::new().with_target_partitions(partition);
+    config
+        .options_mut()
+        .optimizer
+        .enable_round_robin_repartition = false;
+    let ctx = SessionContext::new_with_config(config);
+
+    AdaptiveExecutionGraph::try_new(
+        "localhost:50050",
+        &"job".into(),
+        "",
+        &ctx,
+        &join_aggregate_sort_logical_plan(),
+        0,
+        SchedulerExtensions::default(),
+    )
+    .await
+    .unwrap()
 }
 
 /// Creates a test execution graph with a UNION ALL operation.
