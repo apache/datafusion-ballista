@@ -998,6 +998,7 @@ dependencies = [
  "ctor",
  "datafusion",
  "datafusion-proto",
+ "datafusion-spark",
  "env_logger",
  "futures",
  "insta",
