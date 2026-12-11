@@ -64,6 +64,7 @@ datafusion-cli = "56"
 datafusion-functions-aggregate-common = "56"
 datafusion-proto = "56"
 datafusion-proto-common = "56"
+datafusion-spark = "56"
 datafusion-substrait = "56"
 
 ctor = { version = "1.0" }

@@ -389,6 +389,13 @@ impl SessionStateExt for SessionState {
         let optimizer_rules =
             crate::optimizer::with_ballista_optimizer_rules(self.optimizers());
 
+        let scalar_functions =
+            keep_registered(self.scalar_functions(), ballista_scalar_functions());
+        let aggregate_functions =
+            keep_registered(self.aggregate_functions(), ballista_aggregate_functions());
+        let window_functions =
+            keep_registered(self.window_functions(), ballista_window_functions());
+
         let builder = SessionStateBuilder::new_from_existing(self)
             .with_config(session_config)
             .with_optimizer_rules(optimizer_rules)
@@ -407,13 +414,96 @@ impl SessionStateExt for SessionState {
         };
 
         let session_state = builder
-            .with_scalar_functions(ballista_scalar_functions())
-            .with_aggregate_functions(ballista_aggregate_functions())
-            .with_window_functions(ballista_window_functions())
+            .with_scalar_functions(scalar_functions)
+            .with_aggregate_functions(aggregate_functions)
+            .with_window_functions(window_functions)
             .build();
 
         Ok(session_state)
     }
+}
+
+/// A function that can be looked up by its name or any of its aliases.
+trait FunctionNames {
+    fn names(&self) -> Vec<&str>;
+}
+
+macro_rules! impl_function_names {
+    ($($ty:ty),*) => {$(
+        impl FunctionNames for $ty {
+            fn names(&self) -> Vec<&str> {
+                std::iter::once(self.name())
+                    .chain(self.aliases().iter().map(String::as_str))
+                    .collect()
+            }
+        }
+    )*};
+}
+
+impl_function_names!(ScalarUDF, AggregateUDF, WindowUDF);
+
+/// Lists the functions to register on an upgraded session, in registration order:
+/// the Ballista defaults whose names and aliases are all still free, then the
+/// session's own functions.
+///
+/// A session's registry maps each name to the function registered last under it.
+/// [`SessionStateBuilder`] registers functions in the order given, so a function
+/// that lost a name to a later registration must come before the one that took it.
+fn keep_registered<F: FunctionNames>(
+    registry: &HashMap<String, Arc<F>>,
+    defaults: Vec<Arc<F>>,
+) -> Vec<Arc<F>> {
+    let mut ordered: Vec<Arc<F>> = defaults
+        .into_iter()
+        .filter(|f| f.names().iter().all(|name| !registry.contains_key(*name)))
+        .collect();
+
+    // Each function appears once in `own`, however many names it is registered under.
+    let mut own = Vec::new();
+    let mut index = HashMap::new();
+    for f in registry.values() {
+        index.entry(Arc::as_ptr(f)).or_insert_with(|| {
+            own.push(f);
+            own.len() - 1
+        });
+    }
+
+    // Topological sort (Kahn): an edge leads from a function to each function
+    // that now holds one of its names.
+    let mut successors = vec![Vec::new(); own.len()];
+    let mut predecessors = vec![0usize; own.len()];
+    for (i, f) in own.iter().enumerate() {
+        for name in f.names() {
+            if let Some(owner) = registry.get(name) {
+                let j = index[&Arc::as_ptr(owner)];
+                if j != i {
+                    successors[i].push(j);
+                    predecessors[j] += 1;
+                }
+            }
+        }
+    }
+    let mut placed = vec![false; own.len()];
+    let mut ready: Vec<usize> =
+        (0..own.len()).filter(|&i| predecessors[i] == 0).collect();
+    while let Some(i) = ready.pop() {
+        placed[i] = true;
+        ordered.push(Arc::clone(own[i]));
+        for &j in &successors[i] {
+            predecessors[j] -= 1;
+            if predecessors[j] == 0 {
+                ready.push(j);
+            }
+        }
+    }
+    // Registrations alone cannot form a cycle; deregistrations can. Keep every
+    // function anyway, in arbitrary order.
+    for (i, f) in own.iter().enumerate() {
+        if !placed[i] {
+            ordered.push(Arc::clone(f));
+        }
+    }
+    ordered
 }
 
 /// Calls the `SessionConfig` setter matching `$ty`, converting `$val` first
@@ -1108,9 +1198,13 @@ impl UserDefinedLogicalNodeCore for BallistaCacheNode {
 }
 #[cfg(test)]
 mod test {
+    use std::sync::Arc;
+
     use datafusion::{
-        execution::{SessionState, SessionStateBuilder},
-        prelude::SessionConfig,
+        arrow::datatypes::DataType,
+        execution::{FunctionRegistry, SessionState, SessionStateBuilder},
+        logical_expr::{ScalarUDF, Volatility, create_udf},
+        prelude::{SessionConfig, SessionContext},
     };
 
     use crate::{
@@ -1455,5 +1549,110 @@ mod test {
         assert!(state.scalar_functions().contains_key("abs"));
         assert!(state.aggregate_functions().contains_key("count"));
         assert!(state.window_functions().contains_key("row_number"));
+    }
+
+    /// A scalar UDF named `name` that returns its `Int64` argument.
+    fn identity(name: &str) -> ScalarUDF {
+        create_udf(
+            name,
+            vec![DataType::Int64],
+            DataType::Int64,
+            Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        )
+    }
+
+    #[tokio::test]
+    async fn upgrade_preserves_registered_functions() -> datafusion::error::Result<()> {
+        let ctx = SessionContext::new();
+        // `ceil` overrides the built-in and takes the alias over from `my_identity`.
+        for name in ["my_identity", "ceil"] {
+            ctx.register_udf(identity(name).with_aliases(["shared_identity"]));
+        }
+        let state = ctx.state();
+        ctx.register_udaf(
+            state.aggregate_functions()["count"]
+                .as_ref()
+                .clone()
+                .with_aliases(["my_count"]),
+        );
+        ctx.register_udwf(
+            state.window_functions()["rank"]
+                .as_ref()
+                .clone()
+                .with_aliases(["my_rank"]),
+        );
+        let state = ctx.state().upgrade_for_ballista("scheduler_url".into())?;
+        let plan = state.create_logical_plan("SELECT ceil(1)").await?;
+        assert_eq!(plan.schema().field(0).data_type(), &DataType::Int64);
+        state
+            .create_logical_plan("SELECT my_identity(1), my_count(1), my_rank() OVER ()")
+            .await?;
+        assert_eq!(state.scalar_functions()["shared_identity"].name(), "ceil");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upgrade_keeps_override_of_aliased_builtin() -> datafusion::error::Result<()>
+    {
+        // The built-in `date_part` keeps its alias `datepart` after being overridden,
+        // and must not take its name back during the upgrade.
+        let ctx = SessionContext::new();
+        let date_part = Arc::new(identity("date_part"));
+        ctx.register_udf(date_part.as_ref().clone());
+        let state = ctx.state().upgrade_for_ballista("scheduler_url".into())?;
+        assert!(Arc::ptr_eq(
+            state.udf("date_part")?.inner(),
+            date_part.inner()
+        ));
+        assert!(!Arc::ptr_eq(
+            state.udf("datepart")?.inner(),
+            date_part.inner()
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upgrade_preserves_overlapping_alias_chains() -> datafusion::error::Result<()>
+    {
+        // Each registration takes over a name from up to two earlier functions.
+        let names = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+            "p", "q", "r", "s", "t",
+        ];
+        let mut state = SessionStateBuilder::new().build();
+        for i in 0..names.len() {
+            let aliases = names[i + 1..(i + 3).min(names.len())].iter().copied();
+            state.register_udf(identity(names[i]).with_aliases(aliases).into())?;
+        }
+        let state = state.upgrade_for_ballista("scheduler_url".into())?;
+        for name in names {
+            assert_eq!(state.udf(name)?.name(), name);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn caller_power_blocks_default_pow_alias() -> datafusion::error::Result<()> {
+        let mut state = SessionStateBuilder::new().build();
+        let power = Arc::new(identity("power"));
+        state.register_udf(Arc::clone(&power))?;
+
+        let upgraded = state.upgrade_for_ballista("scheduler_url".into())?;
+        assert!(Arc::ptr_eq(upgraded.udf("power")?.inner(), power.inner()));
+        assert!(upgraded.udf("pow").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upgrade_fills_empty_registries() -> datafusion::error::Result<()> {
+        let state = SessionStateBuilder::new()
+            .build()
+            .upgrade_for_ballista("scheduler_url".into())?;
+        assert_eq!(state.udf("pow")?.name(), "power");
+        state.udf("array_length")?;
+        state.udaf("count")?;
+        state.udwf("row_number")?;
+        Ok(())
     }
 }
