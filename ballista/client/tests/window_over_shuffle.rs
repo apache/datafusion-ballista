@@ -49,11 +49,12 @@ mod window_over_shuffle {
     //
     // With `prefer_existing_sort` DataFusion keeps the order across the hash
     // repartition instead of sorting again above it, which a shuffle can't do,
-    // so the adaptive planner sorts again above the exchange.
+    // so both planners sort again above the shuffle.
     #[rstest]
     #[case::adaptive("true", "false")]
     #[case::static_planner("false", "false")]
     #[case::adaptive_prefer_existing_sort("true", "true")]
+    #[case::static_planner_prefer_existing_sort("false", "true")]
     #[tokio::test]
     async fn window_partitioned_by_a_prefix_of_a_shuffled_window(
         #[case] adaptive: &str,
