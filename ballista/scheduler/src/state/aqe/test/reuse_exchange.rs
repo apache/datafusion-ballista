@@ -38,14 +38,15 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::union::UnionExec;
+use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::physical_plan::{Partitioning, PhysicalExpr, expressions::Column};
 use datafusion::prelude::SessionConfig;
 use datafusion::prelude::SessionContext;
 use parking_lot::Mutex;
 use rstest::rstest;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// A common table expression read twice by a union.
@@ -160,6 +161,69 @@ async fn a_job_reading_an_aggregate_twice_runs_one_stage_fewer(
     let with = run_to_completion(&mut graph(&context(true), sql).await);
 
     assert_eq!(with, without - 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_copy_of_a_job_sharing_a_stage_runs_apart_from_it(
+    #[values(UNION, SELF_JOIN, Q15_SHAPE)] sql: &str,
+) {
+    let mut graph = graph(&context(true), sql).await;
+    revive_graph_and_complete_next_stage(&mut graph).unwrap();
+    let plan = |graph: &AdaptiveExecutionGraph| {
+        displayable(graph.planner.plan.as_ref())
+            .indent(true)
+            .to_string()
+    };
+    let stages = |graph: &dyn ExecutionGraph| {
+        graph
+            .stages()
+            .iter()
+            .map(|(stage_id, stage)| (*stage_id, stage.variant_name().to_string()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let output_partitions = |graph: &dyn ExecutionGraph| {
+        let mut partitions: Vec<_> = graph
+            .output_locations()
+            .into_iter()
+            .map(|location| location.partition_id.partition_id)
+            .collect();
+        partitions.sort_unstable();
+        partitions
+    };
+    let plan_before = plan(&graph);
+    let stages_before = stages(&graph);
+    assert!(
+        !graph.planner.reusable_stages.is_empty(),
+        "the job shares a stage between the readers of its subquery"
+    );
+
+    let mut copy = graph.cloned();
+    while !copy.is_successful() {
+        revive_graph_and_complete_next_stage(copy.as_mut()).unwrap();
+    }
+
+    assert_eq!(
+        plan(&graph),
+        plan_before,
+        "the job's plan after its copy ran"
+    );
+    assert_eq!(
+        stages(&graph),
+        stages_before,
+        "the job's stages after its copy ran"
+    );
+    run_to_completion(&mut graph);
+    assert_eq!(
+        stages(&graph),
+        stages(copy.as_ref()),
+        "the stages of the job and its copy"
+    );
+    assert_eq!(
+        output_partitions(&graph),
+        output_partitions(copy.as_ref()),
+        "the output partitions of the job and its copy"
+    );
 }
 
 // AQE does not yet rerun a finished stage whose output was lost (#1986,
