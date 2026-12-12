@@ -27,6 +27,23 @@ pub struct LogicalPlanCacheNode {
     #[prost(string, tag = "2")]
     pub session_id: ::prost::alloc::string::String,
 }
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BallistaTableProviderNode {
+    #[prost(oneof = "ballista_table_provider_node::TableProviderType", tags = "1")]
+    pub table_provider_type: ::core::option::Option<
+        ballista_table_provider_node::TableProviderType,
+    >,
+}
+/// Nested message and enum types in `BallistaTableProviderNode`.
+pub mod ballista_table_provider_node {
+    #[allow(clippy::all)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum TableProviderType {
+        #[prost(message, tag = "1")]
+        GenerateSeries(::datafusion_proto::protobuf::GenerateSeriesNode),
+    }
+}
 /// /////////////////////////////////////////////////////////////////////////////////////////////////
 /// Ballista Physical Plan
 /// /////////////////////////////////////////////////////////////////////////////////////////////////
