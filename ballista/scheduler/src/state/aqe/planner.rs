@@ -110,7 +110,7 @@ pub struct AdaptivePlanner {
     /// The codec stages are encoded with to ship to executors, which
     /// [`reuse_key`] encodes them with too. The session's codec unless
     /// [`Self::with_physical_codec`] sets the scheduler's.
-    physical_codec: Arc<dyn PhysicalExtensionCodec>,
+    pub(super) physical_codec: Arc<dyn PhysicalExtensionCodec>,
     /// The scheduler embedder's rules, if any, which partition coalescing
     /// asks about operators of their own.
     adaptive_rules: Option<Arc<dyn AdaptiveRules>>,

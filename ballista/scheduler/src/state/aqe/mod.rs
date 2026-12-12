@@ -718,7 +718,13 @@ impl AdaptiveExecutionGraph {
             return;
         };
         let plan = self.stages[&id].plan_arc();
-        match registry.prepare(id, plan.clone(), &self.stages, &self.session_config) {
+        match registry.prepare(
+            id,
+            plan.clone(),
+            &self.stages,
+            &self.session_config,
+            self.planner.physical_codec.as_ref(),
+        ) {
             Ok(prepared) if !Arc::ptr_eq(&prepared, &plan) => {
                 let ExecutionStage::Running(stage) = self.stages.get_mut(&id).unwrap()
                 else {

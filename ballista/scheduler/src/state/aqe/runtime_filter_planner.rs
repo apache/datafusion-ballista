@@ -54,6 +54,8 @@ pub(super) struct ProbeBinding {
     pub filter_id: u64,
     pub column: usize,
     pub field: FieldRef,
+    // Without a downstream predicate or shuffle, only reader pruning pays off.
+    pub reader_only: bool,
 }
 
 #[derive(Clone, Default)]
@@ -244,7 +246,7 @@ impl RuntimeFilterPlanner {
         let input = writer.children()[0];
         let mut bindings = vec![];
         for filter in self.probes.get(&stage).into_iter().flatten() {
-            if let Some((column, field)) =
+            if let Some((column, field, reader_only)) =
                 probe_column(input.as_ref(), filter.key.as_ref(), true)
             {
                 bindings.push(ProbeBinding {
@@ -252,6 +254,7 @@ impl RuntimeFilterPlanner {
                     filter_id: filter.id,
                     column,
                     field,
+                    reader_only,
                 });
             }
         }
@@ -276,7 +279,7 @@ impl RuntimeFilterPlanner {
             && let Some((left, right)) = join.on().first()
             && let Some(build_key) = left.downcast_ref::<Column>()
             && let Some(filter) = self.builds.get(&(reader.stage_id, build_key.index()))
-            && let Some((column, field)) =
+            && let Some((column, field, reader_only)) =
                 probe_column(join.right().as_ref(), right.as_ref(), false)
         {
             // The build reader is a leaf and the eligible probe is unary.
@@ -286,6 +289,7 @@ impl RuntimeFilterPlanner {
                 filter_id: filter.id,
                 column,
                 field,
+                reader_only,
             });
         }
         for child in node.children() {
@@ -303,26 +307,28 @@ fn supported_join(kind: JoinType, null_aware: bool) -> bool {
 }
 
 /// Find a scan key without constructing a speculative plan. Only cross
-/// value-preserving unary operators; a predicate or shuffle must benefit.
+/// value-preserving unary operators. A bare Parquet scan can still prune row groups.
 fn probe_column(
     mut plan: &dyn ExecutionPlan,
     key: &dyn PhysicalExpr,
     mut useful: bool,
-) -> Option<(usize, FieldRef)> {
+) -> Option<(usize, FieldRef, bool)> {
     let mut column = key.downcast_ref::<Column>()?.index();
     loop {
         if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
-            // An ordinary filter can already be inside the Parquet reader.
-            let filtered_parquet = scan
-                .data_source()
-                .downcast_ref::<FileScanConfig>()
-                .is_some_and(|files| {
-                    files.limit.is_none()
-                        && files.file_source.downcast_ref::<ParquetSource>().is_some()
-                        && files.file_source.filter().is_some()
-                });
-            return (useful || filtered_parquet)
-                .then(|| (column, scan.schema().fields()[column].clone()));
+            let parquet =
+                scan.data_source()
+                    .downcast_ref::<FileScanConfig>()
+                    .filter(|files| {
+                        files.limit.is_none()
+                            && files.file_source.downcast_ref::<ParquetSource>().is_some()
+                    });
+            if !useful && parquet.is_none() {
+                return None;
+            }
+            let reader_only = !useful
+                && parquet.is_some_and(|files| files.file_source.filter().is_none());
+            return Some((column, scan.schema().fields()[column].clone(), reader_only));
         }
         // LIMIT may be fused into a filter or coalesce. Never change which
         // rows it selects by inserting a runtime filter below it.
@@ -466,7 +472,7 @@ mod tests {
             .unwrap(),
         );
         let key = Column::new("join_key", 1);
-        let (column, field) = probe_column(probe.as_ref(), &key, false).unwrap();
+        let (column, field, _) = probe_column(probe.as_ref(), &key, false).unwrap();
         assert_eq!(column, 1);
         assert_eq!(field.name(), "k");
     }

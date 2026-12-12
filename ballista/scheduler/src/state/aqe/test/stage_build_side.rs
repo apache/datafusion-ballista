@@ -229,6 +229,7 @@ async fn runtime_filter_applies_after_staged_build_broadcasts() {
         [super::super::runtime_filter_planner::ProbeBinding {
             scan_index: 0,
             filter_id: 0,
+            reader_only: false,
             column: 0,
             field: Arc::new(Field::new("id", DataType::Int64, false)),
         }]
@@ -258,6 +259,7 @@ async fn runtime_filter_reuses_completed_build_for_partitioned_fallback() {
         [super::super::runtime_filter_planner::ProbeBinding {
             scan_index: 0,
             filter_id: 0,
+            reader_only: false,
             column: 0,
             field: Arc::new(Field::new("id", DataType::Int64, false)),
         }]

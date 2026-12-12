@@ -32,8 +32,7 @@ async fn run(ctx: &SessionContext, sql: &str) -> String {
     pretty_format_batches(&batches).unwrap().to_string()
 }
 
-#[tokio::test]
-async fn distributed_runtime_filter_matches_unfiltered_joins() {
+async fn join_fixture() -> (tempfile::TempDir, SessionContext, Arc<Schema>) {
     let dir = tempfile::tempdir().unwrap();
     for name in ["build", "probe"] {
         std::fs::create_dir(dir.path().join(name)).unwrap();
@@ -88,8 +87,16 @@ async fn distributed_runtime_filter_matches_unfiltered_joins() {
     )
     .await
     .unwrap();
+    (dir, ctx, schema)
+}
+
+const INNER_JOIN: &str = "SELECT b.k, b.v, p.v FROM build b JOIN probe p ON b.k = p.k WHERE b.v > 0 AND p.v >= 0 ORDER BY b.k, b.v, p.v";
+
+#[tokio::test]
+async fn distributed_runtime_filter_matches_unfiltered_joins() {
+    let (_dir, ctx, _) = join_fixture().await;
     let queries = [
-        "SELECT b.k, b.v, p.v FROM build b JOIN probe p ON b.k = p.k WHERE b.v > 0 AND p.v >= 0 ORDER BY b.k, b.v, p.v",
+        INNER_JOIN,
         "SELECT b.k, b.v, p.v FROM build b JOIN probe p ON b.k IS NOT DISTINCT FROM p.k WHERE b.v > 0 AND p.v >= 0 ORDER BY b.k, b.v, p.v",
         "SELECT p.k FROM build b RIGHT JOIN probe p ON b.k = p.k ORDER BY p.k",
         "SELECT b.k, p.k FROM build b JOIN (SELECT k FROM probe ORDER BY k LIMIT 3) p ON b.k = p.k ORDER BY b.k, p.k",
@@ -105,9 +112,30 @@ async fn distributed_runtime_filter_matches_unfiltered_joins() {
     assert!(
         plan.lines()
             .any(|line| line.contains("RuntimeFilterApplyExec")
-                && line.contains("ready=true")),
-        "CSV keeps the bound Apply: {plan}"
+                && line.contains("rows_pruned=")
+                && !line.contains("rows_pruned=0")),
+        "CSV Apply must prune nonmatching probe rows: {plan}"
     );
+    // Independently runnable partitioned stages must preserve results even
+    // when the producer has not reported before the probe is dispatched.
+    for setting in [
+        "ballista.optimizer.broadcast_join_threshold_bytes = 0",
+        "ballista.optimizer.broadcast_join_threshold_rows = 0",
+        "ballista.optimizer.stage_build_side = false",
+    ] {
+        run(&ctx, &format!("SET {setting}")).await;
+    }
+    let partitioned = run(&ctx, queries[0]).await;
+    let plan = run(&ctx, &format!("EXPLAIN ANALYZE {}", queries[0])).await;
+    assert!(plan.contains("mode=Partitioned"), "{plan}");
+    run(&ctx, "SET ballista.planner.runtime_filter.enabled = false").await;
+    assert_eq!(partitioned, run(&ctx, queries[0]).await);
+}
+
+#[tokio::test]
+async fn parquet_prunes_row_groups_with_or_without_row_filtering() {
+    let (dir, ctx, schema) = join_fixture().await;
+    run(&ctx, "SET ballista.planner.runtime_filter.enabled = true").await;
     // The build keys (2 and 98) bracket the two middle row groups. Only the
     // exact IN predicate can prune those groups by statistics.
     let parquet_dir = dir.path().join("parquet_probe");
@@ -154,9 +182,35 @@ async fn distributed_runtime_filter_matches_unfiltered_joins() {
         "SET datafusion.optimizer.enable_join_dynamic_filter_pushdown = false",
     )
     .await;
-    let parquet_query = queries[0].replace("JOIN probe", "JOIN parquet_probe");
+    let assert_pruning = |plan: &str| {
+        let reader = plan
+            .lines()
+            .find(|line| {
+                line.contains("DataSourceExec:") && line.contains("parquet_probe/")
+            })
+            .unwrap_or_else(|| panic!("missing probe scan: {plan}"));
+        assert!(reader.contains(" IN "), "{reader}");
+        let (total, matched) = reader
+            .split_once("row_groups_pruned_statistics=")
+            .and_then(|(_, metrics)| metrics.split_once(" total → "))
+            .map(|(total, matched)| {
+                (total.trim(), matched.split_whitespace().next().unwrap())
+            })
+            .unwrap_or_else(|| panic!("missing row-group pruning metrics: {reader}"));
+        assert!(
+            total.parse::<usize>().unwrap() > matched.parse::<usize>().unwrap(),
+            "{reader}"
+        );
+    };
+    let parquet_query = INNER_JOIN.replace("JOIN probe", "JOIN parquet_probe");
+    // A bare broadcast probe can still benefit from row-group pruning.
+    let bare = parquet_query.replace(" AND p.v >= 0", "");
+    let plan = run(&ctx, &format!("EXPLAIN ANALYZE {bare}")).await;
+    assert_pruning(&plan);
+    assert!(!plan.contains("RuntimeFilterApplyExec"), "{plan}");
     let filtered = run(&ctx, &parquet_query).await;
     let plan = run(&ctx, &format!("EXPLAIN ANALYZE {parquet_query}")).await;
+    assert_pruning(&plan);
     assert!(
         plan.lines()
             .any(|line| line.contains("RuntimeFilterApplyExec")
@@ -170,40 +224,10 @@ async fn distributed_runtime_filter_matches_unfiltered_joins() {
     .await;
     assert_eq!(filtered, run(&ctx, &parquet_query).await);
     let plan = run(&ctx, &format!("EXPLAIN ANALYZE {parquet_query}")).await;
-    let reader = plan
-        .lines()
-        .find(|line| line.contains("DataSourceExec:") && line.contains("parquet_probe/"))
-        .unwrap_or_else(|| panic!("missing probe scan: {plan}"));
-    assert!(reader.contains(" IN "), "{reader}");
-    let (total, matched) = reader
-        .split_once("row_groups_pruned_statistics=")
-        .and_then(|(_, metrics)| metrics.split_once(" total → "))
-        .map(|(total, matched)| {
-            (total.trim(), matched.split_whitespace().next().unwrap())
-        })
-        .unwrap_or_else(|| panic!("missing row-group pruning metrics: {reader}"));
-    assert!(
-        total.parse::<usize>().unwrap() > matched.parse::<usize>().unwrap(),
-        "{reader}"
-    );
+    assert_pruning(&plan);
     assert!(!plan.contains("RuntimeFilterApplyExec"), "{plan}");
     run(&ctx, "SET ballista.planner.runtime_filter.enabled = false").await;
     assert_eq!(filtered, run(&ctx, &parquet_query).await);
-    run(&ctx, "SET ballista.planner.runtime_filter.enabled = true").await;
-    // Independently runnable partitioned stages must preserve results even
-    // when the producer has not reported before the probe is dispatched.
-    for setting in [
-        "ballista.optimizer.broadcast_join_threshold_bytes = 0",
-        "ballista.optimizer.broadcast_join_threshold_rows = 0",
-        "ballista.optimizer.stage_build_side = false",
-    ] {
-        run(&ctx, &format!("SET {setting}")).await;
-    }
-    let partitioned = run(&ctx, queries[0]).await;
-    let plan = run(&ctx, &format!("EXPLAIN ANALYZE {}", queries[0])).await;
-    assert!(plan.contains("mode=Partitioned"), "{plan}");
-    run(&ctx, "SET ballista.planner.runtime_filter.enabled = false").await;
-    assert_eq!(partitioned, run(&ctx, queries[0]).await);
 }
 
 #[tokio::test]
