@@ -134,10 +134,8 @@ impl RuntimeFilterRegistry {
                     };
                     let key: Arc<dyn PhysicalExpr> =
                         Arc::new(Column::new(field.name(), binding.column));
-                    if let Some(reader) =
-                        push_into_parquet(&scan, &key, &payload, config)?
-                    {
-                        scan = order_reader_predicates(reader, true, &mut probe_scans)?;
+                    if push_into_parquet(&mut scan, &key, &payload, config)? {
+                        scan = order_reader_predicates(scan, true, &mut probe_scans)?;
                     } else {
                         fallback.push((key, payload));
                     }
@@ -176,25 +174,28 @@ fn leads_to_probe_scan(
     false
 }
 
+/// Keep statistics-only IN pushdown even when the reader leaves row filtering to Apply.
+/// Returns true only if the reader also evaluates the predicate on rows.
 fn push_into_parquet(
-    child: &Arc<dyn ExecutionPlan>,
+    child: &mut Arc<dyn ExecutionPlan>,
     key: &Arc<dyn PhysicalExpr>,
     payload: &RuntimeFilterPayload,
     config: &SessionConfig,
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+) -> Result<bool> {
     let Some(exec) = child.downcast_ref::<DataSourceExec>() else {
-        return Ok(None);
+        return Ok(false);
     };
     let Some(files) = exec.data_source().downcast_ref::<FileScanConfig>() else {
-        return Ok(None);
+        return Ok(false);
     };
     let Some(parquet) = files.file_source.downcast_ref::<ParquetSource>() else {
-        return Ok(None);
+        return Ok(false);
     };
-    if !parquet.table_parquet_options().global.pushdown_filters
+    if !has_exact_in(payload)
+        && !parquet.table_parquet_options().global.pushdown_filters
         && !config.options().execution.parquet.pushdown_filters
     {
-        return Ok(None);
+        return Ok(false);
     }
     let reader_schema = files
         .file_source
@@ -215,20 +216,23 @@ fn push_into_parquet(
             .transpose()?
             .unwrap_or(false)
     {
-        return Ok(None);
+        return Ok(false);
     }
     // FileScanConfig remaps keys for projected scans and reports unsupported predicates.
     let Some(predicate) = probe_predicate(key, payload, child.schema().as_ref(), config)?
     else {
-        return Ok(None);
+        return Ok(false);
     };
     let result = files.try_pushdown_filters(vec![predicate], config.options())?;
-    match (result.filters.as_slice(), result.updated_node) {
-        ([PushedDown::Yes], Some(source)) => {
-            Ok(Some(Arc::new(exec.clone().with_data_source(source))))
-        }
-        _ => Ok(None),
-    }
+    let Some(source) = result.updated_node else {
+        return Ok(false);
+    };
+    *child = Arc::new(exec.clone().with_data_source(source));
+    Ok(matches!(result.filters.as_slice(), [PushedDown::Yes]))
+}
+
+fn has_exact_in(payload: &RuntimeFilterPayload) -> bool {
+    payload.has_in_set && payload.in_values.len() == payload.in_hashes.len()
 }
 
 fn probe_predicate(
@@ -237,30 +241,29 @@ fn probe_predicate(
     schema: &datafusion::arrow::datatypes::Schema,
     config: &SessionConfig,
 ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    let predicate: Arc<dyn PhysicalExpr> =
-        if payload.has_in_set && payload.in_values.len() == payload.in_hashes.len() {
-            let values = payload
-                .in_values
-                .iter()
-                .map(|value| Ok(ScalarValue::try_from(value)?))
-                .collect::<Result<Vec<_>>>()?;
-            exact_in_predicate(key, values, payload.has_null, schema)?
-        } else {
-            // Every complete summary carries Bloom bits, even when exact literals were omitted.
-            let bloom: Arc<dyn PhysicalExpr> = Arc::new(RuntimeFilterBloomExpr::try_new(
-                key.clone(),
-                payload.clone(),
-            )?);
-            if datafusion_proto::physical_plan::to_proto::serialize_physical_expr(
-                &bloom,
-                config.ballista_physical_extension_codec().as_ref(),
-            )
-            .is_err()
-            {
-                return Ok(None);
-            }
-            bloom
-        };
+    let predicate: Arc<dyn PhysicalExpr> = if has_exact_in(payload) {
+        let values = payload
+            .in_values
+            .iter()
+            .map(|value| Ok(ScalarValue::try_from(value)?))
+            .collect::<Result<Vec<_>>>()?;
+        exact_in_predicate(key, values, payload.has_null, schema)?
+    } else {
+        // Every complete summary carries Bloom bits, even when exact literals were omitted.
+        let bloom: Arc<dyn PhysicalExpr> = Arc::new(RuntimeFilterBloomExpr::try_new(
+            key.clone(),
+            payload.clone(),
+        )?);
+        if datafusion_proto::physical_plan::to_proto::serialize_physical_expr(
+            &bloom,
+            config.ballista_physical_extension_codec().as_ref(),
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        bloom
+    };
 
     Ok(Some(predicate))
 }
@@ -412,10 +415,8 @@ mod tests {
             .unwrap()
             .unwrap();
         for payload in [report(0..160).await, small] {
-            let reader = push_into_parquet(&scan, &key, &payload, &config)
-                .unwrap()
-                .unwrap();
-            scan = order_reader_predicates(reader, true, &mut vec![]).unwrap();
+            assert!(push_into_parquet(&mut scan, &key, &payload, &config).unwrap());
+            scan = order_reader_predicates(scan, true, &mut vec![]).unwrap();
         }
         let exec = scan.downcast_ref::<DataSourceExec>().unwrap();
         let files = exec.data_source().downcast_ref::<FileScanConfig>().unwrap();

@@ -21,11 +21,12 @@
 //! Missing/partial reports are never interpreted as empty filters. The scheduler
 //! unions all successful producer tasks before specializing a probe stage.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, AsArray, BooleanArray, RecordBatch};
+use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::hash_utils::{RandomState, with_hashes};
@@ -89,8 +90,8 @@ pub fn supports_key(data_type: &DataType) -> bool {
 pub struct RuntimeFilter {
     bloom: Vec<u8>,
     has_null: bool,
-    in_hashes: Option<BTreeSet<u64>>,
-    in_values: Option<BTreeMap<u64, ScalarValue>>,
+    // A hash with no literal still supports hash probes, but prevents exact IN pushdown.
+    in_values: Option<BTreeMap<u64, Option<ScalarValue>>>,
     bounds: Option<(ScalarValue, ScalarValue)>,
     bounds_disabled: bool,
 }
@@ -100,7 +101,6 @@ impl Default for RuntimeFilter {
         Self {
             bloom: vec![0; BLOOM_BYTES],
             has_null: false,
-            in_hashes: Some(BTreeSet::new()),
             in_values: Some(BTreeMap::new()),
             bounds: None,
             bounds_disabled: false,
@@ -124,8 +124,9 @@ fn probe_mask(
     contains: impl Fn(u64, bool) -> bool,
 ) -> Result<BooleanArray> {
     with_hashes([keys], &HASH_STATE, |hashes| {
-        Ok(BooleanArray::from_iter(hashes.iter().enumerate().map(
-            |(row, &hash)| Some(contains(hash, keys.is_null(row))),
+        Ok(BooleanArray::from(BooleanBuffer::collect_bool(
+            hashes.len(),
+            |row| contains(hashes[row], keys.is_null(row)),
         )))
     })
 }
@@ -187,13 +188,13 @@ impl RuntimeFilter {
     /// Whether the summary accepts every non-NULL key. Union cannot make a
     /// saturated Bloom selective again; its range bounds may still be useful.
     pub fn is_saturated(&self) -> bool {
-        self.in_hashes.is_none() && self.bloom.iter().all(|&byte| byte == u8::MAX)
+        self.in_values.is_none() && self.bloom.iter().all(|&byte| byte == u8::MAX)
     }
 
     /// Whether Bloom occupancy is high enough to skip probe-side checks.
     pub fn is_nearly_saturated(&self) -> bool {
         // With four probes, 99% occupancy implies about 96% false positives.
-        self.in_hashes.is_none()
+        self.in_values.is_none()
             && self
                 .bloom
                 .iter()
@@ -214,30 +215,21 @@ impl RuntimeFilter {
                     for bit in bloom_bits(hash) {
                         self.bloom[bit / 8] |= 1 << (bit % 8);
                     }
-                    if let Some(values) = &mut self.in_hashes {
-                        values.insert(hash);
-                        if values.len() > MAX_VALUES {
-                            self.in_hashes = None;
-                        }
-                    }
                     if let Some(values) = &mut self.in_values {
-                        let retain = self.in_hashes.is_some()
-                            && match values.entry(hash) {
-                                // A collision still permits hash filtering, but
-                                // this hash cannot stand for a single exact key.
-                                Entry::Occupied(entry) => {
-                                    entry.get().eq_array(keys, row)?
+                        match values.entry(hash) {
+                            Entry::Occupied(mut entry) => {
+                                if let Some(value) = entry.get()
+                                    && !value.eq_array(keys, row)?
+                                {
+                                    // A collision rules out using this hash as a literal.
+                                    entry.insert(None);
                                 }
-                                Entry::Vacant(entry) => {
-                                    if let Some(value) = bounded_key(keys, row)? {
-                                        entry.insert(value);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                }
-                            };
-                        if !retain {
+                            }
+                            Entry::Vacant(entry) => {
+                                entry.insert(bounded_key(keys, row)?);
+                            }
+                        }
+                        if values.len() > MAX_VALUES {
                             self.in_values = None;
                         }
                     }
@@ -281,8 +273,8 @@ impl RuntimeFilter {
         if is_null {
             return self.has_null;
         }
-        if let Some(values) = &self.in_hashes {
-            return values.contains(&hash);
+        if let Some(values) = &self.in_values {
+            return values.contains_key(&hash);
         }
         bloom_contains(&self.bloom, hash)
     }
@@ -293,29 +285,21 @@ impl RuntimeFilter {
             *a |= b;
         }
         self.has_null |= other.has_null;
-        match (&mut self.in_hashes, &other.in_hashes) {
-            (Some(values), Some(more)) => {
-                values.extend(more);
-                if values.len() > MAX_VALUES {
-                    self.in_hashes = None;
-                }
-            }
-            _ => self.in_hashes = None,
-        }
-        let exact = self.in_hashes.is_some()
-            && match (&mut self.in_values, &other.in_values) {
-                (Some(values), Some(more)) => {
-                    more.iter().all(|(&hash, value)| match values.entry(hash) {
-                        Entry::Occupied(entry) => entry.get() == value,
-                        Entry::Vacant(entry) => {
-                            entry.insert(value.clone());
-                            true
+        if let (Some(values), Some(more)) = (&mut self.in_values, &other.in_values) {
+            for (&hash, value) in more {
+                values
+                    .entry(hash)
+                    .and_modify(|previous| {
+                        if previous != value {
+                            *previous = None;
                         }
                     })
-                }
-                _ => false,
-            };
-        if !exact {
+                    .or_insert_with(|| value.clone());
+            }
+            if values.len() > MAX_VALUES {
+                self.in_values = None;
+            }
+        } else {
             self.in_values = None;
         }
         self.bounds_disabled |= other.bounds_disabled;
@@ -333,16 +317,17 @@ impl RuntimeFilter {
             version: VERSION,
             bloom: self.bloom.clone(),
             has_null: self.has_null,
-            has_in_set: self.in_hashes.is_some(),
+            has_in_set: self.in_values.is_some(),
             in_hashes: self
-                .in_hashes
+                .in_values
                 .iter()
-                .flat_map(|hashes| hashes.iter().copied())
+                .flat_map(|values| values.keys().copied())
                 .collect(),
             in_values: self
                 .in_values
                 .iter()
-                .flat_map(BTreeMap::values)
+                .filter(|values| values.values().all(Option::is_some))
+                .flat_map(|values| values.values().flatten())
                 .map(|value| Ok(value.try_into()?))
                 .collect::<Result<_>>()?,
             min: self
@@ -371,21 +356,19 @@ impl RuntimeFilter {
         Ok(Self {
             bloom: payload.bloom.clone(),
             has_null: payload.has_null,
-            in_hashes: payload
-                .has_in_set
-                .then(|| payload.in_hashes.iter().copied().collect()),
-            in_values: (payload.has_in_set
-                && payload.in_hashes.len() == payload.in_values.len())
-            .then(|| {
-                payload
+            in_values: if !payload.has_in_set {
+                None
+            } else if payload.in_hashes.len() == payload.in_values.len() {
+                let values = payload
                     .in_hashes
                     .iter()
-                    .copied()
                     .zip(&payload.in_values)
-                    .map(|(hash, value)| Ok((hash, value.try_into()?)))
-                    .collect::<Result<_>>()
-            })
-            .transpose()?,
+                    .map(|(&hash, value)| Ok((hash, Some(value.try_into()?))))
+                    .collect::<Result<_>>()?;
+                Some(values)
+            } else {
+                Some(payload.in_hashes.iter().map(|&hash| (hash, None)).collect())
+            },
             // Empty/all-NULL producers are the identity for range union. A
             // nonempty Bloom without bounds means a large bound was omitted.
             bounds_disabled: bounds.is_none()

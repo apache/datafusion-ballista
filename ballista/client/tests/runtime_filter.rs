@@ -154,9 +154,30 @@ async fn distributed_runtime_filter_matches_unfiltered_joins() {
         "SET datafusion.optimizer.enable_join_dynamic_filter_pushdown = false",
     )
     .await;
+    let assert_pruning = |plan: &str| {
+        let reader = plan
+            .lines()
+            .find(|line| {
+                line.contains("DataSourceExec:") && line.contains("parquet_probe/")
+            })
+            .unwrap_or_else(|| panic!("missing probe scan: {plan}"));
+        assert!(reader.contains(" IN "), "{reader}");
+        let (total, matched) = reader
+            .split_once("row_groups_pruned_statistics=")
+            .and_then(|(_, metrics)| metrics.split_once(" total → "))
+            .map(|(total, matched)| {
+                (total.trim(), matched.split_whitespace().next().unwrap())
+            })
+            .unwrap_or_else(|| panic!("missing row-group pruning metrics: {reader}"));
+        assert!(
+            total.parse::<usize>().unwrap() > matched.parse::<usize>().unwrap(),
+            "{reader}"
+        );
+    };
     let parquet_query = queries[0].replace("JOIN probe", "JOIN parquet_probe");
     let filtered = run(&ctx, &parquet_query).await;
     let plan = run(&ctx, &format!("EXPLAIN ANALYZE {parquet_query}")).await;
+    assert_pruning(&plan);
     assert!(
         plan.lines()
             .any(|line| line.contains("RuntimeFilterApplyExec")
@@ -170,22 +191,7 @@ async fn distributed_runtime_filter_matches_unfiltered_joins() {
     .await;
     assert_eq!(filtered, run(&ctx, &parquet_query).await);
     let plan = run(&ctx, &format!("EXPLAIN ANALYZE {parquet_query}")).await;
-    let reader = plan
-        .lines()
-        .find(|line| line.contains("DataSourceExec:") && line.contains("parquet_probe/"))
-        .unwrap_or_else(|| panic!("missing probe scan: {plan}"));
-    assert!(reader.contains(" IN "), "{reader}");
-    let (total, matched) = reader
-        .split_once("row_groups_pruned_statistics=")
-        .and_then(|(_, metrics)| metrics.split_once(" total → "))
-        .map(|(total, matched)| {
-            (total.trim(), matched.split_whitespace().next().unwrap())
-        })
-        .unwrap_or_else(|| panic!("missing row-group pruning metrics: {reader}"));
-    assert!(
-        total.parse::<usize>().unwrap() > matched.parse::<usize>().unwrap(),
-        "{reader}"
-    );
+    assert_pruning(&plan);
     assert!(!plan.contains("RuntimeFilterApplyExec"), "{plan}");
     run(&ctx, "SET ballista.planner.runtime_filter.enabled = false").await;
     assert_eq!(filtered, run(&ctx, &parquet_query).await);
