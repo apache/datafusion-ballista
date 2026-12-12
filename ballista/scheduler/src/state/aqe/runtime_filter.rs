@@ -20,30 +20,56 @@
 //! Reports stay in TaskInfo: task/stage retry and executor-loss handling already
 //! invalidate those statuses, so a separate partial-report cache cannot go stale.
 
+use super::runtime_filter_planner::ProbeBinding;
+use crate::physical_optimizer::filter_pushdown::FilterPushdown;
 use crate::state::execution_stage::ExecutionStage;
 use ballista_core::execution_plans::runtime_filter::RuntimeFilter;
+use ballista_core::execution_plans::runtime_filter::{
+    RuntimeFilterBloomExpr, exact_in_predicate,
+};
 use ballista_core::execution_plans::{RuntimeFilterApplyExec, RuntimeFilterBuildExec};
+use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::protobuf::{RuntimeFilterPayload, task_status};
-use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Result, ScalarValue};
+use datafusion::datasource::physical_plan::{FileScanConfig, ParquetSource};
+use datafusion::datasource::source::{DataSource, DataSourceExec};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{PhysicalExpr, conjunction, split_conjunction};
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter_pushdown::PushedDown;
+use datafusion::prelude::SessionConfig;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct RuntimeFilterRegistry {
     producers: HashMap<u64, usize>,
-    // Retried consumer stages keep the filter (or bypass) chosen the first time.
-    prepared: HashSet<usize>,
+    // Consumed once before dispatch; retries keep the specialized plan.
+    probes: HashMap<usize, Vec<ProbeBinding>>,
 }
 
 impl RuntimeFilterRegistry {
-    pub fn register(&mut self, stage_id: usize, plan: &dyn ExecutionPlan) {
+    pub fn register(
+        &mut self,
+        stage_id: usize,
+        plan: &dyn ExecutionPlan,
+        probes: Vec<ProbeBinding>,
+    ) {
+        if !probes.is_empty() {
+            self.probes.insert(stage_id, probes);
+        }
+        self.register_builds(stage_id, plan);
+    }
+
+    fn register_builds(&mut self, stage_id: usize, plan: &dyn ExecutionPlan) {
         if let Some(build) = plan.downcast_ref::<RuntimeFilterBuildExec>() {
             self.producers.insert(build.filter_id, stage_id);
         }
         for child in plan.children() {
-            self.register(stage_id, child.as_ref());
+            self.register_builds(stage_id, child.as_ref());
         }
     }
 
@@ -54,31 +80,235 @@ impl RuntimeFilterRegistry {
         stage_id: usize,
         plan: Arc<dyn ExecutionPlan>,
         stages: &HashMap<usize, ExecutionStage>,
+        config: &SessionConfig,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // Binding is attempted once, including when the caller falls back
         // after an invalid report. Later tasks must keep the same stage plan.
-        if !self.prepared.insert(stage_id) {
+        let Some(bindings) = self.probes.remove(&stage_id) else {
             return Ok(plan);
-        }
+        };
+        let mut next_scan = 0;
+        let mut probe_scans = Vec::new();
         let plan = plan
             .transform_up(|node| {
-                let Some(apply) = node.downcast_ref::<RuntimeFilterApplyExec>() else {
+                // Let DataFusion move eligible ordinary predicates down the
+                // same probe pipeline, preserving projection and limit semantics.
+                if let Some(parent) = node.downcast_ref::<FilterExec>()
+                    && leads_to_probe_scan(parent.input(), &probe_scans)
+                {
+                    let plan = FilterPushdown::new().optimize(node, config.options())?;
+                    return Ok(Transformed::yes(order_reader_predicates(
+                        plan,
+                        false,
+                        &mut probe_scans,
+                    )?));
+                }
+                if !node.is::<DataSourceExec>() {
                     return Ok(Transformed::no(node));
-                };
-                let Some(payload) = completed_filter(
-                    apply.filter_id,
-                    self.producers
-                        .get(&apply.filter_id)
-                        .and_then(|id| stages.get(id)),
-                )?
-                else {
-                    return Ok(Transformed::yes(apply.children()[0].clone()));
-                };
-                Ok(Transformed::yes(Arc::new(apply.with_payload(payload)?)))
+                }
+                let scan_index = next_scan;
+                next_scan += 1;
+                let mut scan = node.clone();
+                let schema = node.schema();
+                let mut fallback = Vec::new();
+                for binding in bindings
+                    .iter()
+                    .filter(|probe| probe.scan_index == scan_index)
+                {
+                    let Some(field) =
+                        schema.fields().get(binding.column).filter(|field| {
+                            field.name() == binding.field.name()
+                                && field.data_type() == binding.field.data_type()
+                        })
+                    else {
+                        continue;
+                    };
+                    let Some(payload) = completed_filter(
+                        binding.filter_id,
+                        self.producers
+                            .get(&binding.filter_id)
+                            .and_then(|id| stages.get(id)),
+                    )?
+                    else {
+                        continue;
+                    };
+                    let key: Arc<dyn PhysicalExpr> =
+                        Arc::new(Column::new(field.name(), binding.column));
+                    if let Some(reader) =
+                        push_into_parquet(&scan, &key, &payload, config)?
+                    {
+                        scan = order_reader_predicates(reader, true, &mut probe_scans)?;
+                    } else {
+                        fallback.push((key, payload));
+                    }
+                }
+                for (key, payload) in fallback {
+                    scan = Arc::new(RuntimeFilterApplyExec::try_new(
+                        scan,
+                        payload.filter_id,
+                        key,
+                        Some(payload),
+                    )?);
+                }
+                Ok(if Arc::ptr_eq(&scan, &node) {
+                    Transformed::no(node)
+                } else {
+                    Transformed::yes(scan)
+                })
             })?
             .data;
         Ok(plan)
     }
+}
+
+fn leads_to_probe_scan(
+    mut input: &Arc<dyn ExecutionPlan>,
+    scans: &[Arc<dyn ExecutionPlan>],
+) -> bool {
+    while !scans.is_empty() {
+        if scans.iter().any(|scan| Arc::ptr_eq(scan, input)) {
+            return true;
+        }
+        let children = input.children();
+        let [child] = children.as_slice() else { break };
+        input = *child;
+    }
+    false
+}
+
+fn push_into_parquet(
+    child: &Arc<dyn ExecutionPlan>,
+    key: &Arc<dyn PhysicalExpr>,
+    payload: &RuntimeFilterPayload,
+    config: &SessionConfig,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(exec) = child.downcast_ref::<DataSourceExec>() else {
+        return Ok(None);
+    };
+    let Some(files) = exec.data_source().downcast_ref::<FileScanConfig>() else {
+        return Ok(None);
+    };
+    let Some(parquet) = files.file_source.downcast_ref::<ParquetSource>() else {
+        return Ok(None);
+    };
+    if !parquet.table_parquet_options().global.pushdown_filters
+        && !config.options().execution.parquet.pushdown_filters
+    {
+        return Ok(None);
+    }
+    let reader_schema = files
+        .file_source
+        .table_schema()
+        .schema_without_virtual_columns();
+    if files.limit.is_some()
+        || files
+            .file_source
+            .filter()
+            .map(|p| {
+                p.exists(|e| {
+                    Ok(e.is_volatile_node()
+                        || e.downcast_ref::<Column>().is_some_and(|col| {
+                            reader_schema.index_of(col.name()).is_err()
+                        }))
+                })
+            })
+            .transpose()?
+            .unwrap_or(false)
+    {
+        return Ok(None);
+    }
+    // FileScanConfig remaps keys for projected scans and reports unsupported predicates.
+    let Some(predicate) = probe_predicate(key, payload, child.schema().as_ref(), config)?
+    else {
+        return Ok(None);
+    };
+    let result = files.try_pushdown_filters(vec![predicate], config.options())?;
+    match (result.filters.as_slice(), result.updated_node) {
+        ([PushedDown::Yes], Some(source)) => {
+            Ok(Some(Arc::new(exec.clone().with_data_source(source))))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn probe_predicate(
+    key: &Arc<dyn PhysicalExpr>,
+    payload: &RuntimeFilterPayload,
+    schema: &datafusion::arrow::datatypes::Schema,
+    config: &SessionConfig,
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    let predicate: Arc<dyn PhysicalExpr> =
+        if payload.has_in_set && payload.in_values.len() == payload.in_hashes.len() {
+            let values = payload
+                .in_values
+                .iter()
+                .map(|value| Ok(ScalarValue::try_from(value)?))
+                .collect::<Result<Vec<_>>>()?;
+            exact_in_predicate(key, values, payload.has_null, schema)?
+        } else {
+            // Every complete summary carries Bloom bits, even when exact literals were omitted.
+            let bloom: Arc<dyn PhysicalExpr> = Arc::new(RuntimeFilterBloomExpr::try_new(
+                key.clone(),
+                payload.clone(),
+            )?);
+            if datafusion_proto::physical_plan::to_proto::serialize_physical_expr(
+                &bloom,
+                config.ballista_physical_extension_codec().as_ref(),
+            )
+            .is_err()
+            {
+                return Ok(None);
+            }
+            bloom
+        };
+
+    Ok(Some(predicate))
+}
+
+fn order_reader_predicates(
+    plan: Arc<dyn ExecutionPlan>,
+    added_runtime_predicate: bool,
+    probe_scans: &mut Vec<Arc<dyn ExecutionPlan>>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_up(|node| {
+        let Some(exec) = node.downcast_ref::<DataSourceExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(files) = exec.data_source().downcast_ref::<FileScanConfig>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(parquet) = files.file_source.downcast_ref::<ParquetSource>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(predicate) = files.file_source.filter() else {
+            return Ok(Transformed::no(node));
+        };
+        let mut predicates = split_conjunction(&predicate);
+        // ParquetSource appends the remapped runtime predicate to the scan's
+        // existing conjunction. Give a new exact set first use of the rows.
+        if added_runtime_predicate
+            && predicates
+                .last()
+                .is_some_and(|p| !p.is::<RuntimeFilterBloomExpr>())
+        {
+            predicates.rotate_right(1);
+        }
+        // Stable ordering keeps SQL predicates (including SQL IN lists) in
+        // their original order and also handles a later ordinary pushdown.
+        predicates.sort_by_key(|p| p.is::<RuntimeFilterBloomExpr>());
+        let mut seen = HashSet::new();
+        let predicates = predicates
+            .into_iter()
+            .filter(|p| seen.insert((*p).clone()))
+            .cloned();
+        let mut files = files.clone();
+        files.file_source = Arc::new(parquet.with_predicate(conjunction(predicates)));
+        let scan: Arc<dyn ExecutionPlan> =
+            Arc::new(exec.clone().with_data_source(Arc::new(files)));
+        probe_scans.push(scan.clone());
+        Ok(Transformed::yes(scan))
+    })
+    .map(|t| t.data)
 }
 
 fn completed_filter(
@@ -120,7 +350,7 @@ mod tests {
     use datafusion::arrow::array::{Int64Array, RecordBatch};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::expressions::{BinaryExpr, InListExpr, lit};
     use datafusion::physical_plan::collect;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
@@ -144,6 +374,58 @@ mod tests {
             .await
             .unwrap();
         collect_reports(&build).unwrap().pop().unwrap()
+    }
+
+    #[tokio::test]
+    async fn runtime_filter_orders_join_predicates_around_existing_scan_filters() {
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::logical_expr::Operator;
+
+        let schema = source([]).schema();
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+        let range: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(key.clone(), Operator::Gt, lit(0_i64)));
+        let sql_in: Arc<dyn PhysicalExpr> = Arc::new(
+            InListExpr::try_new(
+                key.clone(),
+                vec![lit(2_i64), lit(3_i64)],
+                false,
+                &schema,
+            )
+            .unwrap(),
+        );
+        let parquet = ParquetSource::new(schema.clone())
+            .with_pushdown_filters(true)
+            .with_reorder_filters(true)
+            .with_predicate(conjunction([range.clone(), sql_in.clone()]));
+        let files = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(parquet),
+        )
+        .build();
+        let mut scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(files);
+        let config = SessionConfig::new();
+        let mut small = report([2, 98]).await;
+        small.filter_id = 4;
+        let expected_in = probe_predicate(&key, &small, &schema, &config)
+            .unwrap()
+            .unwrap();
+        for payload in [report(0..160).await, small] {
+            let reader = push_into_parquet(&scan, &key, &payload, &config)
+                .unwrap()
+                .unwrap();
+            scan = order_reader_predicates(reader, true, &mut vec![]).unwrap();
+        }
+        let exec = scan.downcast_ref::<DataSourceExec>().unwrap();
+        let files = exec.data_source().downcast_ref::<FileScanConfig>().unwrap();
+        let parquet = files.file_source.downcast_ref::<ParquetSource>().unwrap();
+        assert!(parquet.table_parquet_options().global.reorder_filters);
+        let predicate = files.file_source.filter().unwrap();
+        let expressions = split_conjunction(&predicate);
+        assert_eq!(expressions.len(), 4);
+        assert_eq!(&expressions[..3], [&expected_in, &range, &sql_in]);
+        assert!(expressions[3].is::<RuntimeFilterBloomExpr>());
     }
 
     fn task(
@@ -200,18 +482,20 @@ mod tests {
         stage.pending.next_slice(2);
         stage.task_infos = vec![task(0, 0, Some(report([1]).await)), task(1, 1, None)];
         let mut stages = HashMap::from([(1, ExecutionStage::Running(stage))]);
-        let probe: Arc<dyn ExecutionPlan> = Arc::new(
-            RuntimeFilterApplyExec::try_new(
-                source([1, 2, 3, 4]),
-                3,
-                Arc::new(Column::new("k", 0)),
-                None,
-            )
-            .unwrap(),
-        );
+        let probe = source([1, 2, 3, 4]);
         let mut hub = RuntimeFilterRegistry::default();
-        hub.register(1, stages[&1].plan());
-        let bypass = hub.prepare(2, probe.clone(), &stages).unwrap();
+        hub.register(1, stages[&1].plan(), vec![]);
+        let binding = ProbeBinding {
+            scan_index: 0,
+            filter_id: 3,
+            column: 0,
+            field: probe.schema().fields()[0].clone(),
+        };
+        hub.register(2, probe.as_ref(), vec![binding.clone()]);
+        let bypass = hub
+            .prepare(2, probe.clone(), &stages, &Default::default())
+            .unwrap();
+        assert!(Arc::ptr_eq(&bypass, &probe));
         assert_eq!(keys(bypass.clone()).await, [1, 2, 3, 4]);
         let ExecutionStage::Running(stage) = stages.get_mut(&1).unwrap() else {
             unreachable!()
@@ -222,10 +506,41 @@ mod tests {
         stage.pending.next_slice(1);
         stage.task_infos.push(task(2, 0, Some(report([3]).await)));
         // A stage already dispatched without a filter stays unchanged.
-        let frozen = hub.prepare(2, bypass, &stages).unwrap();
+        let frozen = hub
+            .prepare(2, bypass, &stages, &Default::default())
+            .unwrap();
         assert_eq!(keys(frozen).await, [1, 2, 3, 4]);
-        let plan = hub.prepare(3, probe, &stages).unwrap();
-        assert_eq!(keys(plan).await, [2, 3]);
+        // Only the targeted occurrence of a shared scan should be filtered.
+        let union = datafusion::physical_plan::union::UnionExec::try_new(vec![
+            probe.clone(),
+            probe.clone(),
+        ])
+        .unwrap();
+        hub.register(
+            3,
+            union.as_ref(),
+            vec![ProbeBinding {
+                scan_index: 1,
+                ..binding.clone()
+            }],
+        );
+        let plan = hub.prepare(3, union, &stages, &Default::default()).unwrap();
+        assert!(Arc::ptr_eq(plan.children()[0], &probe));
+        assert_eq!(keys(plan.children()[1].clone()).await, [2, 3]);
+
+        // A changed scan column must not receive the completed filter.
+        hub.register(4, probe.as_ref(), vec![binding]);
+        let other_schema = Arc::new(Schema::new(vec![Field::new(
+            "other",
+            DataType::Int64,
+            false,
+        )]));
+        let other: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![]], other_schema, None).unwrap();
+        let mismatch = hub
+            .prepare(4, other.clone(), &stages, &Default::default())
+            .unwrap();
+        assert!(Arc::ptr_eq(&mismatch, &other));
     }
 
     #[tokio::test]
