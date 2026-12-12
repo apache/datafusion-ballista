@@ -37,11 +37,15 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_expr::expressions::lit;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::union::UnionExec;
-use datafusion::physical_plan::{Partitioning, PhysicalExpr, expressions::Column};
+use datafusion::physical_plan::{
+    ExecutionPlan, Partitioning, PhysicalExpr, expressions::Column,
+    replace_children_if_necessary,
+};
 use datafusion::prelude::SessionConfig;
 use datafusion::prelude::SessionContext;
 use parking_lot::Mutex;
@@ -364,4 +368,167 @@ fn an_embedders_stages_are_matched_with_the_scheduler_codec(
 
     let stages = planner.identify_runnable_stages().unwrap().unwrap();
     assert_eq!(stages.len(), expected_stages);
+}
+
+/// Stands in for an embedder's replan rule that rewrites one unstarted stage
+/// (`plan_id`) by inserting a filter below its exchange.
+#[derive(Debug)]
+struct FilterPendingExchange(usize);
+
+impl PhysicalOptimizerRule for FilterPendingExchange {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        plan.transform_up(|node| match node.downcast_ref::<ExchangeExec>() {
+            Some(exchange)
+                if exchange.plan_id() == self.0
+                    && !exchange.is_inactive_stage()
+                    && exchange.stage_id().is_none()
+                    && !exchange.input().is::<FilterExec>() =>
+            {
+                let filter: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(
+                    lit(true),
+                    Arc::clone(exchange.input()),
+                )?);
+                Ok(Transformed::yes(replace_children_if_necessary(
+                    Arc::clone(&node),
+                    vec![filter],
+                )?))
+            }
+            _ => Ok(Transformed::no(node)),
+        })
+        .map(|transformed| transformed.data)
+    }
+
+    fn name(&self) -> &str {
+        "FilterPendingExchange"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+/// An exchange with a distinct partition count (3 vs 2 in [`exchange`]), so it
+/// does not match [`exchange`]'s reuse key.
+fn twin(plan_id: usize) -> ExchangeExec {
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+    let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+    ExchangeExec::new(
+        Arc::new(EmptyExec::new(schema)),
+        Some(Partitioning::Hash(vec![key], 3)),
+        plan_id,
+    )
+}
+
+// Per `reuse_exchange` module invariants (and issue 2939), matching at launch
+// keys each stage after every rule of the replan chain runs. When a repeat of
+// a finished stage triggers `Pass::StageReused`, twins about to launch must not
+// share a stage before that replan: if a rule rewrites one twin, both must
+// launch their own stages; if neither changes, they still share one stage on
+// the final pass.
+#[rstest]
+#[case::rewritten(true, vec![Some(1), Some(2)])]
+#[case::unchanged(false, vec![Some(1)])]
+fn twins_found_while_sharing_a_finished_stage_match_after_the_replan(
+    #[case] rewrite_second: bool,
+    #[case] expected_stage_ids: Vec<Option<usize>>,
+) {
+    let rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> = if rewrite_second {
+        vec![Arc::new(FilterPendingExchange(3))]
+    } else {
+        vec![]
+    };
+    let mut planner = planner_over(
+        vec![
+            exchange(0),
+            exchange(1).with_inactive_stage(true),
+            twin(2).with_inactive_stage(true),
+            twin(3).with_inactive_stage(true),
+        ],
+        rules,
+    );
+    planner.identify_runnable_stages().unwrap().unwrap();
+    planner
+        .finalise_stage_internal(0, mock_partitions_with_statistics())
+        .unwrap();
+
+    release_held_back_exchanges(&mut planner);
+    let stages = planner.identify_runnable_stages().unwrap().unwrap();
+
+    assert_eq!(stage_ids(&stages), expected_stage_ids);
+    if rewrite_second {
+        assert!(
+            !stages[0]
+                .downcast_ref::<ExchangeExec>()
+                .unwrap()
+                .input()
+                .is::<FilterExec>()
+        );
+        assert!(
+            stages[1]
+                .downcast_ref::<ExchangeExec>()
+                .unwrap()
+                .input()
+                .is::<FilterExec>()
+        );
+    }
+}
+
+// Per `reuse_exchange` module invariants (and `AdaptiveRules::replan_rules`),
+// a repeat of a still-running stage found in the same pass as a repeat of a
+// finished stage must also wait until after `Pass::StageReused` to share: if a
+// replan rule rewrites the pending exchange, it must launch its own stage
+// instead of inheriting the running stage's id; if unchanged, it still shares
+// the running stage on the final pass.
+#[rstest]
+#[case::rewritten(true, vec![Some(1), Some(2)])]
+#[case::unchanged(false, vec![Some(1)])]
+fn a_repeat_of_a_running_stage_matches_after_the_replan(
+    #[case] rewrite_repeat: bool,
+    #[case] expected_stage_ids: Vec<Option<usize>>,
+) {
+    let rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> = if rewrite_repeat {
+        vec![Arc::new(FilterPendingExchange(3))]
+    } else {
+        vec![]
+    };
+    let mut planner = planner_over(
+        vec![
+            exchange(0),
+            exchange(1).with_inactive_stage(true),
+            twin(2),
+            twin(3).with_inactive_stage(true),
+        ],
+        rules,
+    );
+    let initial = planner.identify_runnable_stages().unwrap().unwrap();
+    assert_eq!(stage_ids(&initial), vec![Some(0), Some(1)]);
+    // Stage 0 finishes while stage 1 is still running.
+    planner
+        .finalise_stage_internal(0, mock_partitions_with_statistics())
+        .unwrap();
+
+    release_held_back_exchanges(&mut planner);
+    let stages = planner.identify_runnable_stages().unwrap().unwrap();
+
+    assert_eq!(stage_ids(&stages), expected_stage_ids);
+    if rewrite_repeat {
+        assert!(
+            !stages[0]
+                .downcast_ref::<ExchangeExec>()
+                .unwrap()
+                .input()
+                .is::<FilterExec>()
+        );
+        assert!(
+            stages[1]
+                .downcast_ref::<ExchangeExec>()
+                .unwrap()
+                .input()
+                .is::<FilterExec>()
+        );
+    }
 }
