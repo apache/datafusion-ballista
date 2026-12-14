@@ -89,6 +89,11 @@ const HEARTBEAT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// lost: `Notify` stores the permit and the next `notified().await` returns
 /// immediately.
 ///
+/// The idle wait also ends as soon as a task on this executor finishes, and a
+/// poll that reported task statuses is followed by another poll without
+/// sleeping, so the next stage's tasks are picked up without waiting out the
+/// idle interval.
+///
 /// **Shared semaphores**: when one semaphore is shared across loops that
 /// connect to different schedulers, each scheduler independently sees the
 /// current free capacity and may dispatch up to that many vcores' worth of
