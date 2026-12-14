@@ -775,11 +775,21 @@ fn holds_a_broadcast(plan: &Arc<dyn ExecutionPlan>) -> bool {
 fn create_unresolved_shuffle(
     shuffle_writer: &dyn ShuffleWriter,
 ) -> Arc<UnresolvedShuffleExec> {
-    Arc::new(UnresolvedShuffleExec::new(
+    let unresolved = UnresolvedShuffleExec::new(
         shuffle_writer.stage_id(),
         shuffle_writer.schema(),
         shuffle_writer.properties().output_partitioning().clone(),
-    ))
+    );
+    // A passthrough writer preserves its input's ordering; a repartitioning
+    // writer re-buckets rows and does not. The writer's own properties already
+    // encode which case applies, so only carry the ordering through when the
+    // writer leaves the input partitioning alone.
+    let ordering = if shuffle_writer.shuffle_output_partitioning().is_none() {
+        shuffle_writer.properties().output_ordering().cloned()
+    } else {
+        None
+    };
+    Arc::new(unresolved.with_output_ordering(ordering))
 }
 
 /// Returns all unresolved shuffle nodes in the execution plan.
@@ -844,15 +854,22 @@ pub fn remove_unresolved_shuffles(
                         relevant_locations.push(vec![]);
                     }
                 }
-                new_children.push(Arc::new(ShuffleReaderExec::try_new(
-                    unresolved_shuffle.stage_id,
-                    relevant_locations,
-                    unresolved_shuffle.schema().clone(),
-                    unresolved_shuffle
-                        .properties()
-                        .output_partitioning()
-                        .clone(),
-                )?));
+                new_children.push(Arc::new(
+                    ShuffleReaderExec::try_new(
+                        unresolved_shuffle.stage_id,
+                        relevant_locations,
+                        unresolved_shuffle.schema().clone(),
+                        unresolved_shuffle
+                            .properties()
+                            .output_partitioning()
+                            .clone(),
+                    )?
+                    // A one-to-one read keeps the upstream ordering; the builder
+                    // drops it if any partition fanned in more than one file.
+                    .with_output_ordering(
+                        unresolved_shuffle.properties().output_ordering().cloned(),
+                    ),
+                ));
             }
         } else {
             new_children.push(remove_unresolved_shuffles(
@@ -886,11 +903,17 @@ pub fn rollback_resolved_shuffles(
                     shuffle_reader.upstream_partition_count,
                 ))
             } else {
-                Arc::new(UnresolvedShuffleExec::new(
-                    stage_id,
-                    shuffle_reader.schema(),
-                    shuffle_reader.properties().partitioning.clone(),
-                ))
+                Arc::new(
+                    UnresolvedShuffleExec::new(
+                        stage_id,
+                        shuffle_reader.schema(),
+                        shuffle_reader.properties().partitioning.clone(),
+                    )
+                    // Carry the ordering back so a later re-resolution keeps it.
+                    .with_output_ordering(
+                        shuffle_reader.properties().output_ordering().cloned(),
+                    ),
+                )
             };
             new_children.push(unresolved);
         } else if let Some(range_reader) = child.downcast_ref::<RangeShuffleReaderExec>()
@@ -959,7 +982,10 @@ mod range_shuffle_tests;
 
 #[cfg(test)]
 mod test {
-    use super::{can_stay_inline, holds_a_broadcast};
+    use super::{
+        can_stay_inline, create_shuffle_writer_with_config, create_unresolved_shuffle,
+        holds_a_broadcast,
+    };
     use crate::planner::{DefaultDistributedPlanner, DistributedPlanner};
     use crate::test_utils::payload::PayloadExec;
     use crate::test_utils::{datafusion_test_context, scan_with_file_groups};
@@ -1040,6 +1066,58 @@ mod test {
             plan,
             &datafusion::config::ConfigOptions::default(),
         )
+    }
+
+    /// A pass-through writer hands its sorted input straight to the next stage,
+    /// so the unresolved shuffle must advertise that ordering or the next stage
+    /// re-sorts rows the writer already wrote sorted. A repartitioning writer
+    /// re-buckets rows and must not claim it.
+    #[test]
+    fn unresolved_shuffle_carries_passthrough_ordering_only() -> Result<(), BallistaError>
+    {
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(
+            Column::new("a", 0),
+        ))])
+        .unwrap();
+        let sorted: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(ordering.clone(), scan_with_file_groups(2))
+                .with_preserve_partitioning(true),
+        );
+        let config = datafusion::config::ConfigOptions::default();
+
+        let passthrough = create_shuffle_writer_with_config(
+            &"job".into(),
+            1,
+            sorted.clone(),
+            None,
+            &config,
+        )?;
+        let unresolved = create_unresolved_shuffle(passthrough.as_ref());
+        assert_eq!(
+            unresolved.properties().output_ordering(),
+            Some(&ordering),
+            "a pass-through stage must keep its sorted input's ordering"
+        );
+
+        let repartitioned = create_shuffle_writer_with_config(
+            &"job".into(),
+            1,
+            sorted,
+            Some(ShuffleRouting::Hash {
+                exprs: vec![Arc::new(Column::new("a", 0))],
+                partition_count: 2,
+            }),
+            &config,
+        )?;
+        let unresolved = create_unresolved_shuffle(repartitioned.as_ref());
+        assert_eq!(
+            unresolved.properties().output_ordering(),
+            None,
+            "a repartitioning stage must not claim its input's ordering"
+        );
+        Ok(())
     }
 
     /// A union branch over an unknown leaf of several partitions gets a stage

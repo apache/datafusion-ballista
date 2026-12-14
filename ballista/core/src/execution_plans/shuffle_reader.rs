@@ -39,7 +39,7 @@ use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::TaskContext;
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
 use datafusion::physical_plan::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
 use datafusion::physical_plan::metrics::{
     self, BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
@@ -394,6 +394,36 @@ impl ShuffleReaderExec {
             client_pool: Some(client_pool),
             broadcast_cache: self.broadcast_cache.clone(),
         }
+    }
+
+    /// Advertise the ordering the upstream stage guaranteed for this read.
+    ///
+    /// Only a one-to-one read preserves it: a broadcast, coalesced or skew-join
+    /// reader concatenates several sources per output partition, and even a
+    /// plain reader does so whenever a partition holds more than one location
+    /// (a repartitioning upstream). In those cases the request is ignored. A
+    /// `None` ordering leaves the reader unchanged.
+    pub fn with_output_ordering(mut self, ordering: Option<LexOrdering>) -> Self {
+        let Some(ordering) = ordering else {
+            return self;
+        };
+        if self.broadcast
+            || self.coalesce.is_some()
+            || self.skew_join.is_some()
+            || self.partition.iter().any(|locations| locations.len() > 1)
+        {
+            return self;
+        }
+        self.properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new_with_orderings(
+                self.schema.clone(),
+                vec![ordering],
+            ),
+            self.properties.partitioning.clone(),
+            datafusion::physical_plan::execution_plan::EmissionType::Incremental,
+            datafusion::physical_plan::execution_plan::Boundedness::Bounded,
+        ));
+        self
     }
 }
 
@@ -1536,7 +1566,9 @@ impl RecordBatchStream for CoalescedShuffleReaderStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution_plans::test_util::{test_location, write_ipc_stream};
+    use crate::execution_plans::test_util::{
+        int32_schema, test_location, two_by_two_input, write_ipc_stream,
+    };
     use crate::execution_plans::{ShuffleWriterExec, create_shuffle_path};
     use crate::serde::scheduler::{ExecutorEndpoint, PartitionId};
     use crate::utils;
@@ -1545,6 +1577,8 @@ mod tests {
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::DataFusionError;
     use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_expr::PhysicalSortExpr;
+    use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_plan::StatisticsArgs;
     use datafusion::physical_plan::common;
     use datafusion::physical_plan::statistics::StatisticsContext;
@@ -1594,6 +1628,176 @@ mod tests {
             out.extend(upstream[i as usize].iter().cloned());
         }
         out
+    }
+
+    /// The sort key the ordering tests claim on the single column of
+    /// [`int32_schema`].
+    fn int32_ordering() -> LexOrdering {
+        LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(Column::new(
+            "a", 0,
+        )))])
+        .unwrap()
+    }
+
+    #[test]
+    fn one_to_one_reader_reports_the_upstream_ordering() {
+        let ordering = int32_ordering();
+        let partition = vec![
+            vec![test_location("job", 1, 0)],
+            vec![test_location("job", 1, 1)],
+        ];
+        let reader = ShuffleReaderExec::try_new(
+            1,
+            partition,
+            int32_schema(),
+            Partitioning::UnknownPartitioning(2),
+        )
+        .unwrap()
+        .with_output_ordering(Some(ordering.clone()));
+        assert_eq!(reader.properties().output_ordering(), Some(&ordering));
+        // Cloning helpers rebuild the reader but must keep the claim.
+        let moved = reader.with_work_dir("/tmp/shuffle".to_owned());
+        assert_eq!(moved.properties().output_ordering(), Some(&ordering));
+    }
+
+    #[test]
+    fn reader_drops_ordering_when_a_partition_fans_in_several_files() {
+        let partition = vec![
+            vec![test_location("job", 1, 0)],
+            vec![test_location("job", 1, 1), test_location("job", 1, 1)],
+        ];
+        let reader = ShuffleReaderExec::try_new(
+            1,
+            partition,
+            int32_schema(),
+            Partitioning::UnknownPartitioning(2),
+        )
+        .unwrap()
+        .with_output_ordering(Some(int32_ordering()));
+        assert_eq!(reader.properties().output_ordering(), None);
+    }
+
+    #[test]
+    fn broadcast_and_coalesced_readers_ignore_ordering() {
+        let broadcast = ShuffleReaderExec::try_new_broadcast(
+            1,
+            vec![test_location("job", 1, 0)],
+            int32_schema(),
+            1,
+        )
+        .unwrap()
+        .with_output_ordering(Some(int32_ordering()));
+        assert_eq!(broadcast.properties().output_ordering(), None);
+
+        let coalesce = CoalescePlan {
+            upstream_partition_count: 2,
+            groups: vec![
+                PartitionGroup {
+                    upstream_indices: vec![0],
+                },
+                PartitionGroup {
+                    upstream_indices: vec![1],
+                },
+            ],
+        };
+        let coalesced = ShuffleReaderExec::try_new_coalesced(
+            1,
+            vec![
+                vec![test_location("job", 1, 0)],
+                vec![test_location("job", 1, 1)],
+            ],
+            coalesce,
+            int32_schema(),
+            Partitioning::UnknownPartitioning(2),
+        )
+        .unwrap()
+        .with_output_ordering(Some(int32_ordering()));
+        assert_eq!(coalesced.properties().output_ordering(), None);
+    }
+
+    /// The pass-through writer's ordering claim must match the bytes on disk:
+    /// reading the written shuffle back through `ShuffleReaderExec` yields
+    /// partitions whose rows are ordered by the advertised key.
+    #[tokio::test]
+    async fn sorted_input_reads_back_sorted_under_the_advertised_ordering() -> Result<()>
+    {
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let ctx = SessionContext::new();
+        let task_ctx = ctx.task_ctx();
+        let work_dir = TempDir::new().unwrap();
+        let work_dir = work_dir.path().to_str().unwrap().to_owned();
+        let job_id: crate::JobId = "sorted_job".into();
+        let stage_id = 1;
+
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(
+            Column::new("a", 0),
+        ))])
+        .unwrap();
+        let input: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(ordering.clone(), two_by_two_input()?)
+                .with_preserve_partitioning(true),
+        );
+        let schema = input.schema();
+        let partitions = input.properties().output_partitioning().partition_count();
+        let writer = Arc::new(ShuffleWriterExec::try_new(
+            job_id.clone(),
+            stage_id,
+            input,
+            work_dir.clone(),
+        )?);
+        assert_eq!(writer.properties().output_ordering(), Some(&ordering));
+
+        for partition in 0..partitions {
+            let mut stream = writer.execute(partition, task_ctx.clone())?;
+            utils::collect_stream(&mut stream).await.map_err(|e| {
+                DataFusionError::Execution(format!("write partition {partition}: {e:?}"))
+            })?;
+        }
+
+        let locations = (0..partitions)
+            .map(|partition| {
+                // The writer names its file after the producing task id
+                // (`data-<task_id>.arrow`), which defaults to 0 here.
+                let mut location = test_location(job_id.as_str(), stage_id, partition);
+                location.file_id = Some(0);
+                vec![location]
+            })
+            .collect();
+        let reader = ShuffleReaderExec::try_new(
+            stage_id,
+            locations,
+            schema,
+            Partitioning::UnknownPartitioning(partitions),
+        )?
+        .with_work_dir(work_dir)
+        .with_output_ordering(Some(ordering.clone()));
+        assert_eq!(reader.properties().output_ordering(), Some(&ordering));
+
+        for partition in 0..partitions {
+            let batches =
+                utils::collect_stream(&mut reader.execute(partition, task_ctx.clone())?)
+                    .await
+                    .map_err(|e| {
+                        DataFusionError::Execution(format!(
+                            "read partition {partition}: {e:?}"
+                        ))
+                    })?;
+            let mut values = vec![];
+            for batch in &batches {
+                let array = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .unwrap();
+                values.extend(array.values().iter().copied());
+            }
+            assert!(
+                values.windows(2).all(|window| window[0] <= window[1]),
+                "partition {partition} must be sorted, got {values:?}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
