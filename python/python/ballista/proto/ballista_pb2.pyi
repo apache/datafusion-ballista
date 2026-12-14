@@ -419,23 +419,25 @@ class RangeShuffleWriterExecNode(_message.Message):
     def __init__(self, job_id: _Optional[str] = ..., stage_id: _Optional[int] = ..., input: _Optional[_Union[_datafusion_pb2.PhysicalPlanNode, _Mapping]] = ...) -> None: ...
 
 class UnresolvedShuffleExecNode(_message.Message):
-    __slots__ = ("stage_id", "schema", "partitioning", "broadcast", "upstream_partition_count", "coalesce")
+    __slots__ = ("stage_id", "schema", "partitioning", "broadcast", "upstream_partition_count", "coalesce", "output_ordering")
     STAGE_ID_FIELD_NUMBER: _ClassVar[int]
     SCHEMA_FIELD_NUMBER: _ClassVar[int]
     PARTITIONING_FIELD_NUMBER: _ClassVar[int]
     BROADCAST_FIELD_NUMBER: _ClassVar[int]
     UPSTREAM_PARTITION_COUNT_FIELD_NUMBER: _ClassVar[int]
     COALESCE_FIELD_NUMBER: _ClassVar[int]
+    OUTPUT_ORDERING_FIELD_NUMBER: _ClassVar[int]
     stage_id: int
     schema: _datafusion_common_pb2.Schema
     partitioning: _datafusion_pb2.Partitioning
     broadcast: bool
     upstream_partition_count: int
     coalesce: CoalescePlan
-    def __init__(self, stage_id: _Optional[int] = ..., schema: _Optional[_Union[_datafusion_common_pb2.Schema, _Mapping]] = ..., partitioning: _Optional[_Union[_datafusion_pb2.Partitioning, _Mapping]] = ..., broadcast: _Optional[bool] = ..., upstream_partition_count: _Optional[int] = ..., coalesce: _Optional[_Union[CoalescePlan, _Mapping]] = ...) -> None: ...
+    output_ordering: _containers.RepeatedCompositeFieldContainer[_datafusion_pb2.PhysicalSortExprNode]
+    def __init__(self, stage_id: _Optional[int] = ..., schema: _Optional[_Union[_datafusion_common_pb2.Schema, _Mapping]] = ..., partitioning: _Optional[_Union[_datafusion_pb2.Partitioning, _Mapping]] = ..., broadcast: _Optional[bool] = ..., upstream_partition_count: _Optional[int] = ..., coalesce: _Optional[_Union[CoalescePlan, _Mapping]] = ..., output_ordering: _Optional[_Iterable[_Union[_datafusion_pb2.PhysicalSortExprNode, _Mapping]]] = ...) -> None: ...
 
 class ShuffleReaderExecNode(_message.Message):
-    __slots__ = ("partition", "schema", "stage_id", "partitioning", "broadcast", "upstream_partition_count", "coalesce", "executors")
+    __slots__ = ("partition", "schema", "stage_id", "partitioning", "broadcast", "upstream_partition_count", "coalesce", "executors", "output_ordering")
     PARTITION_FIELD_NUMBER: _ClassVar[int]
     SCHEMA_FIELD_NUMBER: _ClassVar[int]
     STAGE_ID_FIELD_NUMBER: _ClassVar[int]
@@ -444,6 +446,7 @@ class ShuffleReaderExecNode(_message.Message):
     UPSTREAM_PARTITION_COUNT_FIELD_NUMBER: _ClassVar[int]
     COALESCE_FIELD_NUMBER: _ClassVar[int]
     EXECUTORS_FIELD_NUMBER: _ClassVar[int]
+    OUTPUT_ORDERING_FIELD_NUMBER: _ClassVar[int]
     partition: _containers.RepeatedCompositeFieldContainer[ShuffleReaderPartition]
     schema: _datafusion_common_pb2.Schema
     stage_id: int
@@ -452,7 +455,8 @@ class ShuffleReaderExecNode(_message.Message):
     upstream_partition_count: int
     coalesce: CoalescePlan
     executors: _containers.RepeatedCompositeFieldContainer[ExecutorEndpoint]
-    def __init__(self, partition: _Optional[_Iterable[_Union[ShuffleReaderPartition, _Mapping]]] = ..., schema: _Optional[_Union[_datafusion_common_pb2.Schema, _Mapping]] = ..., stage_id: _Optional[int] = ..., partitioning: _Optional[_Union[_datafusion_pb2.Partitioning, _Mapping]] = ..., broadcast: _Optional[bool] = ..., upstream_partition_count: _Optional[int] = ..., coalesce: _Optional[_Union[CoalescePlan, _Mapping]] = ..., executors: _Optional[_Iterable[_Union[ExecutorEndpoint, _Mapping]]] = ...) -> None: ...
+    output_ordering: _containers.RepeatedCompositeFieldContainer[_datafusion_pb2.PhysicalSortExprNode]
+    def __init__(self, partition: _Optional[_Iterable[_Union[ShuffleReaderPartition, _Mapping]]] = ..., schema: _Optional[_Union[_datafusion_common_pb2.Schema, _Mapping]] = ..., stage_id: _Optional[int] = ..., partitioning: _Optional[_Union[_datafusion_pb2.Partitioning, _Mapping]] = ..., broadcast: _Optional[bool] = ..., upstream_partition_count: _Optional[int] = ..., coalesce: _Optional[_Union[CoalescePlan, _Mapping]] = ..., executors: _Optional[_Iterable[_Union[ExecutorEndpoint, _Mapping]]] = ..., output_ordering: _Optional[_Iterable[_Union[_datafusion_pb2.PhysicalSortExprNode, _Mapping]]] = ...) -> None: ...
 
 class ShuffleReaderPartition(_message.Message):
     __slots__ = ("location",)

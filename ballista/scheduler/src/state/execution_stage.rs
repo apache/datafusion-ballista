@@ -1678,7 +1678,10 @@ pub(crate) fn with_external_locations(
                 .partition_locations(reader.partition.len()),
             reader.schema(),
             reader.properties().partitioning.clone(),
-        )?;
+        )?
+        // The rebuilt reader keeps the one-to-one shape, so its ordering survives;
+        // a folded multi-partition location list makes the builder drop it.
+        .with_output_ordering(reader.properties().output_ordering().cloned());
         Ok(Transformed::yes(Arc::new(read) as Arc<dyn ExecutionPlan>))
     })?;
     Ok(rewritten.data)

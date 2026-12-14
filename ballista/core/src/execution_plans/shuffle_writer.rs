@@ -50,6 +50,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::memory::MemoryStream;
@@ -736,8 +737,30 @@ impl ShuffleWriterExec {
         // exactly its input plan's.
         let partitioning = plan.properties().output_partitioning().clone();
         let output_partition_count = partitioning.partition_count();
+        // Passthrough preserves the input ordering, with one exception: when
+        // the child re-establishes a fresh K-space (a repartition) several
+        // tasks write to the same output partition, and the reader concatenates
+        // their files in arrival order. That read is not sorted, so it must not
+        // advertise an ordering.
+        let ordering = match plan.properties().output_ordering() {
+            Some(ordering)
+                if !matches!(
+                    walk_child_partition_mapping(&plan, &[]),
+                    GlobalPartitionMap::KSpace
+                ) =>
+            {
+                Some(ordering.clone())
+            }
+            _ => None,
+        };
+        let eq_properties = match ordering {
+            Some(ordering) => {
+                EquivalenceProperties::new_with_orderings(plan.schema(), vec![ordering])
+            }
+            None => EquivalenceProperties::new(plan.schema()),
+        };
         let properties = Arc::new(PlanProperties::new(
-            datafusion::physical_expr::EquivalenceProperties::new(plan.schema()),
+            eq_properties,
             partitioning,
             datafusion::physical_plan::execution_plan::EmissionType::Incremental,
             datafusion::physical_plan::execution_plan::Boundedness::Bounded,
@@ -1446,6 +1469,52 @@ mod tests {
         // Row conservation: 2 input partitions × 2 batches × 2 rows = 8.
         assert_eq!(8, total);
 
+        Ok(())
+    }
+
+    /// A passthrough writer keeps the child's sorted claim, so the stage above
+    /// the shuffle can see that its read is already ordered.
+    #[test]
+    fn passthrough_writer_preserves_sorted_input_ordering() -> Result<()> {
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(
+            Column::new("a", 0),
+        ))])
+        .unwrap();
+        let sorted = Arc::new(
+            SortExec::new(ordering.clone(), two_by_two_input()?)
+                .with_preserve_partitioning(true),
+        );
+        let writer =
+            ShuffleWriterExec::try_new(JobId::new("job"), 1, sorted, String::new())?;
+        assert_eq!(writer.properties().output_ordering(), Some(&ordering));
+        Ok(())
+    }
+
+    /// A repartitioning child re-numbers its output partitions; several tasks
+    /// can write to the same partition and the reader concatenates their files
+    /// in arrival order. The writer must therefore drop the child's ordering
+    /// even though the child still claims it.
+    #[test]
+    fn passthrough_writer_drops_ordering_over_repartition() -> Result<()> {
+        let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
+        let ordering = LexOrdering::new(vec![sort_expr.clone()]).unwrap();
+        let sorted: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(ordering, two_by_two_input()?).with_preserve_partitioning(true),
+        );
+        let repartitioned: Arc<dyn ExecutionPlan> = Arc::new(
+            OrderedRangeRepartitionExec::try_new(sorted, vec![sort_expr], 2)?,
+        );
+        assert!(
+            repartitioned.properties().output_ordering().is_some(),
+            "the range repartition itself preserves the ordering claim"
+        );
+        let writer = ShuffleWriterExec::try_new(
+            JobId::new("job"),
+            1,
+            repartitioned,
+            String::new(),
+        )?;
+        assert_eq!(writer.properties().output_ordering(), None);
         Ok(())
     }
 
