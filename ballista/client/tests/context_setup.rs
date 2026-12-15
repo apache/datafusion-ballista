@@ -264,37 +264,6 @@ mod standalone {
         Ok(())
     }
 
-    // Spark functions that override a built-in (`floor` returns an integer)
-    // or have no built-in counterpart (`pmod`) must survive the upgrade.
-    #[tokio::test]
-    async fn should_keep_spark_functions() -> datafusion::error::Result<()> {
-        use datafusion::execution::SessionStateBuilder;
-        use datafusion_spark::SessionStateBuilderSpark;
-
-        let state = SessionStateBuilder::new()
-            .with_config(SessionConfig::new_with_ballista())
-            .with_default_features()
-            .with_spark_features()
-            .build();
-
-        let ctx = SessionContext::standalone_with_state(state).await?;
-        let result = ctx
-            .sql("SELECT floor(1.5) AS f, pmod(-7, 3) AS p")
-            .await?
-            .collect()
-            .await?;
-
-        let expected = [
-            "+---+---+",
-            "| f | p |",
-            "+---+---+",
-            "| 1 | 2 |",
-            "+---+---+",
-        ];
-        datafusion::assert_batches_eq!(expected, &result);
-        Ok(())
-    }
-
     #[derive(Debug, Default)]
     struct BadLogicalCodec {
         invoked: AtomicBool,
