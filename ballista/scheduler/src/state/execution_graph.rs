@@ -2679,6 +2679,129 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_reset_stages_for_lost_executor_resolved_stage() -> Result<()> {
+        let executor1 = mock_executor("executor-id1".to_string());
+        let executor2 = mock_executor("executor-id2".to_string());
+        let mut join_graph = test_join_plan(4).await;
+        join_graph.revive();
+
+        // One leaf stage completes on executor1, the other on executor2, so the
+        // join stage is resolved with an input on each executor.
+        revive_graph_and_complete_next_stage_with_executor(&mut join_graph, &executor1)?;
+        revive_graph_and_complete_next_stage_with_executor(&mut join_graph, &executor2)?;
+
+        let resolved: Vec<usize> = join_graph
+            .stages()
+            .iter()
+            .filter(|(_, stage)| matches!(stage, ExecutionStage::Resolved(_)))
+            .map(|(id, _)| *id)
+            .collect();
+        let [resolved_id] = resolved[..] else {
+            panic!("expected one resolved stage, got {resolved:?}");
+        };
+        let Some(ExecutionStage::Resolved(stage)) = join_graph.stages().get(&resolved_id)
+        else {
+            unreachable!();
+        };
+        let on_executor1 = |output: &StageOutput| {
+            output
+                .partition_locations
+                .values()
+                .flatten()
+                .any(|loc| loc.executor_meta.id == executor1.id)
+        };
+        let lost_inputs: HashSet<usize> = stage
+            .inputs
+            .iter()
+            .filter(|(_, output)| on_executor1(output))
+            .map(|(id, _)| *id)
+            .collect();
+        assert!(!lost_inputs.is_empty());
+
+        let job_id = join_graph.job_id().clone();
+        let resets = reset_stages_for_lost_executor(
+            &job_id,
+            join_graph.stages_mut(),
+            &executor1.id,
+        );
+
+        assert!(resets.reset_running.is_empty());
+        assert!(resets.rollback_running.is_empty());
+        assert_eq!(resets.rollback_resolved, HashSet::from([resolved_id]));
+        assert_eq!(resets.resubmit_successful, lost_inputs);
+
+        // The stage is left resolved for the caller to roll back. The inputs it
+        // had on executor1 are incomplete and forget those locations; an input
+        // only on executor2 stays complete.
+        let Some(ExecutionStage::Resolved(stage)) = join_graph.stages().get(&resolved_id)
+        else {
+            panic!("stage {resolved_id} should still be resolved");
+        };
+        for (input_id, output) in &stage.inputs {
+            assert!(!on_executor1(output));
+            assert_eq!(output.complete, !lost_inputs.contains(input_id));
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reset_stages_for_lost_executor_external_input() -> Result<()> {
+        let executor1 = mock_executor("executor-id1".to_string());
+        let executor2 = mock_executor("executor-id2".to_string());
+        let mut agg_graph = test_aggregation_plan(4).await;
+        agg_graph.revive();
+
+        // Stage 1 completes on executor2, and running stage 2 also reads a
+        // cache whose data is on executor1.
+        revive_graph_and_complete_next_stage_with_executor(&mut agg_graph, &executor2)?;
+        agg_graph.revive();
+        let Some(ExecutionStage::Running(stage)) = agg_graph.stages_mut().get_mut(&2)
+        else {
+            panic!("stage 2 should be running");
+        };
+        let mut output = StageOutput::new();
+        output
+            .partition_locations
+            .insert(0, vec![external_location(7, 0, &executor1.id)]);
+        output.complete = true;
+        stage.inputs.insert(EXTERNAL_STAGE_ID_BASE, output);
+
+        let job_id = agg_graph.job_id().clone();
+        let resets = reset_stages_for_lost_executor(
+            &job_id,
+            agg_graph.stages_mut(),
+            &executor1.id,
+        );
+
+        // Stage 2 rolls back to wait for the cache. The cache is another job's
+        // output, so no stage of this job is resubmitted for it.
+        assert!(resets.reset_running.is_empty());
+        assert!(resets.rollback_resolved.is_empty());
+        assert_eq!(resets.rollback_running, HashSet::from([2]));
+        assert!(resets.resubmit_successful.is_empty());
+        assert!(matches!(
+            agg_graph.stages().get(&1),
+            Some(ExecutionStage::Successful(_))
+        ));
+
+        let Some(ExecutionStage::Running(stage)) = agg_graph.stages().get(&2) else {
+            panic!("stage 2 should still be running");
+        };
+        let cache = &stage.inputs[&EXTERNAL_STAGE_ID_BASE];
+        assert!(!cache.complete);
+        assert!(
+            cache
+                .partition_locations
+                .values()
+                .all(|locs| locs.is_empty())
+        );
+        assert!(stage.inputs[&1].complete);
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_do_not_retry_killed_task() -> Result<()> {
         let executor = mock_executor("executor-id-123".to_string());
         let mut agg_graph = test_aggregation_plan(4).await;
