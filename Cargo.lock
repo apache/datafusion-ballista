@@ -1126,6 +1126,7 @@ dependencies = [
  "rand 0.10.5",
  "rustc_version",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-stream",
