@@ -21,19 +21,20 @@
 //! Missing/partial reports are never interpreted as empty filters. The scheduler
 //! unions all successful producer tasks before specializing a probe stage.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, BooleanArray};
+use datafusion::arrow::array::{ArrayRef, AsArray, BooleanArray, RecordBatch};
+use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::compute::filter_record_batch;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::hash_utils::{RandomState, with_hashes};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue, Statistics, internal_err};
 use datafusion::execution::TaskContext;
 use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
-use datafusion::logical_expr::Accumulator;
+use datafusion::logical_expr::{Accumulator, ColumnarValue};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::metrics::{
@@ -83,13 +84,14 @@ pub fn supports_key(data_type: &DataType) -> bool {
     )
 }
 
-/// A Bloom filter with a bounded IN hash set and optional range summary.
+/// A Bloom filter with bounded IN hashes, optional exact keys, and range bounds.
 /// Hash collisions retain extra candidates; the join verifies actual equality.
 #[derive(Clone, Debug)]
 pub struct RuntimeFilter {
     bloom: Vec<u8>,
     has_null: bool,
-    in_hashes: Option<BTreeSet<u64>>,
+    // A hash with no literal still supports hash probes, but prevents exact IN pushdown.
+    in_values: Option<BTreeMap<u64, Option<ScalarValue>>>,
     bounds: Option<(ScalarValue, ScalarValue)>,
     bounds_disabled: bool,
 }
@@ -99,7 +101,7 @@ impl Default for RuntimeFilter {
         Self {
             bloom: vec![0; BLOOM_BYTES],
             has_null: false,
-            in_hashes: Some(BTreeSet::new()),
+            in_values: Some(BTreeMap::new()),
             bounds: None,
             bounds_disabled: false,
         }
@@ -113,17 +115,86 @@ fn bloom_bits(hash: u64) -> impl Iterator<Item = usize> {
     })
 }
 
+fn bloom_contains(bloom: &[u8], hash: u64) -> bool {
+    bloom_bits(hash).all(|bit| bloom[bit / 8] & (1 << (bit % 8)) != 0)
+}
+
+fn probe_mask(
+    keys: &ArrayRef,
+    contains: impl Fn(u64, bool) -> bool,
+) -> Result<BooleanArray> {
+    with_hashes([keys], &HASH_STATE, |hashes| {
+        Ok(BooleanArray::from(BooleanBuffer::collect_bool(
+            hashes.len(),
+            |row| contains(hashes[row], keys.is_null(row)),
+        )))
+    })
+}
+
+/// Construct a row predicate from a complete set of typed build keys.
+pub fn exact_in_predicate(
+    key: &Arc<dyn PhysicalExpr>,
+    values: Vec<ScalarValue>,
+    has_null: bool,
+    schema: &Schema,
+) -> Result<Arc<dyn PhysicalExpr>> {
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{
+        BinaryExpr, InListExpr, IsNullExpr, lit,
+    };
+    if values.is_empty() {
+        return Ok(if has_null {
+            Arc::new(IsNullExpr::new(key.clone()))
+        } else {
+            lit(false)
+        });
+    }
+    let exact = Arc::new(InListExpr::try_new(
+        key.clone(),
+        values.into_iter().map(lit).collect(),
+        false,
+        schema,
+    )?);
+    Ok(if has_null {
+        Arc::new(BinaryExpr::new(
+            exact,
+            Operator::Or,
+            Arc::new(IsNullExpr::new(key.clone())),
+        ))
+    } else {
+        exact
+    })
+}
+
+// Avoid copying an oversized variable-width key only to discard it.
+fn bounded_key(keys: &ArrayRef, row: usize) -> Result<Option<ScalarValue>> {
+    let bytes = match keys.data_type() {
+        DataType::Utf8 => keys.as_string::<i32>().value(row).len(),
+        DataType::LargeUtf8 => keys.as_string::<i64>().value(row).len(),
+        DataType::Utf8View => keys.as_string_view().value(row).len(),
+        DataType::Binary => keys.as_binary::<i32>().value(row).len(),
+        DataType::LargeBinary => keys.as_binary::<i64>().value(row).len(),
+        DataType::BinaryView => keys.as_binary_view().value(row).len(),
+        _ => 0,
+    };
+    if bytes > MAX_BOUND_BYTES {
+        return Ok(None);
+    }
+    let value = ScalarValue::try_from_array(keys, row)?;
+    Ok((value.size() <= MAX_BOUND_BYTES).then_some(value))
+}
+
 impl RuntimeFilter {
     /// Whether the summary accepts every non-NULL key. Union cannot make a
     /// saturated Bloom selective again; its range bounds may still be useful.
     pub fn is_saturated(&self) -> bool {
-        self.in_hashes.is_none() && self.bloom.iter().all(|&byte| byte == u8::MAX)
+        self.in_values.is_none() && self.bloom.iter().all(|&byte| byte == u8::MAX)
     }
 
     /// Whether Bloom occupancy is high enough to skip probe-side checks.
     pub fn is_nearly_saturated(&self) -> bool {
         // With four probes, 99% occupancy implies about 96% false positives.
-        self.in_hashes.is_none()
+        self.in_values.is_none()
             && self
                 .bloom
                 .iter()
@@ -144,10 +215,22 @@ impl RuntimeFilter {
                     for bit in bloom_bits(hash) {
                         self.bloom[bit / 8] |= 1 << (bit % 8);
                     }
-                    if let Some(values) = &mut self.in_hashes {
-                        values.insert(hash);
+                    if let Some(values) = &mut self.in_values {
+                        match values.entry(hash) {
+                            Entry::Occupied(mut entry) => {
+                                if let Some(value) = entry.get()
+                                    && !value.eq_array(keys, row)?
+                                {
+                                    // A collision rules out using this hash as a literal.
+                                    entry.insert(None);
+                                }
+                            }
+                            Entry::Vacant(entry) => {
+                                entry.insert(bounded_key(keys, row)?);
+                            }
+                        }
                         if values.len() > MAX_VALUES {
-                            self.in_hashes = None;
+                            self.in_values = None;
                         }
                     }
                 }
@@ -190,10 +273,10 @@ impl RuntimeFilter {
         if is_null {
             return self.has_null;
         }
-        if let Some(values) = &self.in_hashes {
-            return values.contains(&hash);
+        if let Some(values) = &self.in_values {
+            return values.contains_key(&hash);
         }
-        bloom_bits(hash).all(|bit| self.bloom[bit / 8] & (1 << (bit % 8)) != 0)
+        bloom_contains(&self.bloom, hash)
     }
 
     /// Union another complete producer summary into this filter.
@@ -202,14 +285,22 @@ impl RuntimeFilter {
             *a |= b;
         }
         self.has_null |= other.has_null;
-        match (&mut self.in_hashes, &other.in_hashes) {
-            (Some(values), Some(more)) => {
-                values.extend(more);
-                if values.len() > MAX_VALUES {
-                    self.in_hashes = None;
-                }
+        if let (Some(values), Some(more)) = (&mut self.in_values, &other.in_values) {
+            for (&hash, value) in more {
+                values
+                    .entry(hash)
+                    .and_modify(|previous| {
+                        if previous != value {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert_with(|| value.clone());
             }
-            _ => self.in_hashes = None,
+            if values.len() > MAX_VALUES {
+                self.in_values = None;
+            }
+        } else {
+            self.in_values = None;
         }
         self.bounds_disabled |= other.bounds_disabled;
         if self.bounds_disabled {
@@ -226,12 +317,19 @@ impl RuntimeFilter {
             version: VERSION,
             bloom: self.bloom.clone(),
             has_null: self.has_null,
-            has_in_set: self.in_hashes.is_some(),
+            has_in_set: self.in_values.is_some(),
             in_hashes: self
-                .in_hashes
+                .in_values
                 .iter()
-                .flat_map(|hashes| hashes.iter().copied())
+                .flat_map(|values| values.keys().copied())
                 .collect(),
+            in_values: self
+                .in_values
+                .iter()
+                .filter(|values| values.values().all(Option::is_some))
+                .flat_map(|values| values.values().flatten())
+                .map(|value| Ok(value.try_into()?))
+                .collect::<Result<_>>()?,
             min: self
                 .bounds
                 .as_ref()
@@ -258,9 +356,19 @@ impl RuntimeFilter {
         Ok(Self {
             bloom: payload.bloom.clone(),
             has_null: payload.has_null,
-            in_hashes: payload
-                .has_in_set
-                .then(|| payload.in_hashes.iter().copied().collect()),
+            in_values: if !payload.has_in_set {
+                None
+            } else if payload.in_hashes.len() == payload.in_values.len() {
+                let values = payload
+                    .in_hashes
+                    .iter()
+                    .zip(&payload.in_values)
+                    .map(|(&hash, value)| Ok((hash, Some(value.try_into()?))))
+                    .collect::<Result<_>>()?;
+                Some(values)
+            } else {
+                Some(payload.in_hashes.iter().map(|&hash| (hash, None)).collect())
+            },
             // Empty/all-NULL producers are the identity for range union. A
             // nonempty Bloom without bounds means a large bound was omitted.
             bounds_disabled: bounds.is_none()
@@ -517,11 +625,7 @@ impl ExecutionPlan for RuntimeFilterApplyExec {
         let stream = input.map(move |batch| {
             let batch = batch?;
             let keys = key.evaluate(&batch)?.into_array(batch.num_rows())?;
-            let keep = with_hashes([&keys], &HASH_STATE, |hashes| {
-                Ok(BooleanArray::from_iter(hashes.iter().enumerate().map(
-                    |(row, &hash)| Some(filter.contains(hash, keys.is_null(row))),
-                )))
-            })?;
+            let keep = probe_mask(&keys, |hash, is_null| filter.contains(hash, is_null))?;
             let filtered = filter_record_batch(&batch, &keep)?;
             pruned.add(batch.num_rows() - filtered.num_rows());
             Ok(filtered)
@@ -530,6 +634,115 @@ impl ExecutionPlan for RuntimeFilterApplyExec {
             self.schema(),
             stream,
         )))
+    }
+}
+
+/// A complete distributed Bloom predicate for evaluating decoded scan rows.
+#[derive(Eq)]
+pub struct RuntimeFilterBloomExpr {
+    key: Arc<dyn PhysicalExpr>,
+    filter_id: u64,
+    bloom: Arc<[u8]>,
+    has_null: bool,
+}
+
+impl RuntimeFilterBloomExpr {
+    /// Construct a probe predicate from a complete Bloom summary.
+    pub fn try_new(
+        key: Arc<dyn PhysicalExpr>,
+        payload: RuntimeFilterPayload,
+    ) -> Result<Self> {
+        if payload.version != VERSION || payload.bloom.len() != BLOOM_BYTES {
+            return internal_err!("Invalid runtime Bloom predicate payload");
+        }
+        Ok(Self {
+            key,
+            filter_id: payload.filter_id,
+            bloom: payload.bloom.into(),
+            has_null: payload.has_null,
+        })
+    }
+
+    pub(crate) fn payload(&self) -> RuntimeFilterPayload {
+        RuntimeFilterPayload {
+            filter_id: self.filter_id,
+            version: VERSION,
+            bloom: self.bloom.to_vec(),
+            has_null: self.has_null,
+            ..Default::default()
+        }
+    }
+}
+
+impl std::hash::Hash for RuntimeFilterBloomExpr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // The job assigns a unique id to each filter. Avoid hashing its bitset
+        // each time the optimizer looks up the expression.
+        self.filter_id.hash(state);
+        self.key.hash(state);
+    }
+}
+
+impl PartialEq for RuntimeFilterBloomExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.key.eq(&other.key)
+            && self.filter_id == other.filter_id
+            && self.bloom == other.bloom
+            && self.has_null == other.has_null
+    }
+}
+
+impl fmt::Display for RuntimeFilterBloomExpr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "runtime_bloom({}, {})", self.filter_id, self.key)
+    }
+}
+
+impl fmt::Debug for RuntimeFilterBloomExpr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl PhysicalExpr for RuntimeFilterBloomExpr {
+    fn fmt_sql(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+
+    fn data_type(&self, _: &Schema) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn nullable(&self, _: &Schema) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let keys = self.key.evaluate(batch)?.into_array(batch.num_rows())?;
+        let keep = probe_mask(&keys, |hash, is_null| {
+            if is_null {
+                self.has_null
+            } else {
+                bloom_contains(&self.bloom, hash)
+            }
+        })?;
+        Ok(ColumnarValue::Array(Arc::new(keep)))
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        vec![&self.key]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        Ok(Arc::new(Self {
+            key: children.remove(0),
+            filter_id: self.filter_id,
+            bloom: self.bloom.clone(),
+            has_null: self.has_null,
+        }))
     }
 }
 
@@ -704,6 +917,72 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn runtime_filter_bloom_survives_parquet_predicate_serde() {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::{
+            FileScanConfig, FileScanConfigBuilder, ParquetSource,
+        };
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion_proto::physical_plan::AsExecutionPlan;
+        use datafusion_proto::protobuf::PhysicalPlanNode;
+
+        let mut filter = RuntimeFilter::default();
+        let build: ArrayRef = Arc::new(Int64Array::from_iter(
+            (0..=MAX_VALUES as i64).map(Some).chain([None]),
+        ));
+        filter.update(&build).unwrap();
+        let key = Arc::new(Column::new("key", 0));
+        let predicate = Arc::new(
+            RuntimeFilterBloomExpr::try_new(key, filter.to_proto(3).unwrap()).unwrap(),
+        );
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, true)]));
+        let source = ParquetSource::new(schema.clone())
+            .with_predicate(predicate)
+            .with_pushdown_filters(true);
+        let conf = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source),
+        )
+        .with_file(PartitionedFile::new("probe.parquet", 1))
+        .build();
+        let scan = DataSourceExec::from_data_source(conf);
+        let codec = BallistaPhysicalExtensionCodec::default();
+        let proto = PhysicalPlanNode::try_from_physical_plan(scan, &codec).unwrap();
+        let ctx = SessionContext::new().task_ctx();
+        let scan = PhysicalPlanNode::decode(proto.encode_to_vec().as_slice())
+            .unwrap()
+            .try_into_physical_plan(&ctx, &codec)
+            .unwrap();
+        let conf = scan
+            .downcast_ref::<DataSourceExec>()
+            .unwrap()
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .unwrap();
+        let predicate = conf.file_source.filter().unwrap();
+        let keys: ArrayRef = Arc::new(Int64Array::from_iter(
+            [Some(0), None]
+                .into_iter()
+                .chain((10_000..10_100).map(Some)),
+        ));
+        let batch = RecordBatch::try_new(schema, vec![keys.clone()]).unwrap();
+        let result = predicate
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        let expected =
+            probe_mask(&keys, |hash, is_null| filter.contains(hash, is_null)).unwrap();
+        assert!(expected.value(0) && expected.value(1) && expected.has_false());
+        assert_eq!(
+            result.as_any().downcast_ref::<BooleanArray>().unwrap(),
+            &expected
+        );
     }
 
     #[test]

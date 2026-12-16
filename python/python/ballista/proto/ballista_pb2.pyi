@@ -119,7 +119,7 @@ class RuntimeFilterExecNode(_message.Message):
     def __init__(self, filter_id: _Optional[int] = ..., key: _Optional[_Union[_datafusion_pb2.PhysicalExprNode, _Mapping]] = ..., build: _Optional[bool] = ..., payload: _Optional[_Union[RuntimeFilterPayload, _Mapping]] = ...) -> None: ...
 
 class RuntimeFilterPayload(_message.Message):
-    __slots__ = ("filter_id", "version", "bloom", "has_null", "has_in_set", "in_hashes", "min", "max")
+    __slots__ = ("filter_id", "version", "bloom", "has_null", "has_in_set", "in_hashes", "min", "max", "in_values")
     FILTER_ID_FIELD_NUMBER: _ClassVar[int]
     VERSION_FIELD_NUMBER: _ClassVar[int]
     BLOOM_FIELD_NUMBER: _ClassVar[int]
@@ -128,6 +128,7 @@ class RuntimeFilterPayload(_message.Message):
     IN_HASHES_FIELD_NUMBER: _ClassVar[int]
     MIN_FIELD_NUMBER: _ClassVar[int]
     MAX_FIELD_NUMBER: _ClassVar[int]
+    IN_VALUES_FIELD_NUMBER: _ClassVar[int]
     filter_id: int
     version: int
     bloom: bytes
@@ -136,7 +137,8 @@ class RuntimeFilterPayload(_message.Message):
     in_hashes: _containers.RepeatedScalarFieldContainer[int]
     min: _datafusion_common_pb2.ScalarValue
     max: _datafusion_common_pb2.ScalarValue
-    def __init__(self, filter_id: _Optional[int] = ..., version: _Optional[int] = ..., bloom: _Optional[bytes] = ..., has_null: _Optional[bool] = ..., has_in_set: _Optional[bool] = ..., in_hashes: _Optional[_Iterable[int]] = ..., min: _Optional[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]] = ..., max: _Optional[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]] = ...) -> None: ...
+    in_values: _containers.RepeatedCompositeFieldContainer[_datafusion_common_pb2.ScalarValue]
+    def __init__(self, filter_id: _Optional[int] = ..., version: _Optional[int] = ..., bloom: _Optional[bytes] = ..., has_null: _Optional[bool] = ..., has_in_set: _Optional[bool] = ..., in_hashes: _Optional[_Iterable[int]] = ..., min: _Optional[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]] = ..., max: _Optional[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]] = ..., in_values: _Optional[_Iterable[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]]] = ...) -> None: ...
 
 class PipelinedShuffleWriterExecNode(_message.Message):
     __slots__ = ("job_id", "stage_id", "output_partitioning", "broadcast")

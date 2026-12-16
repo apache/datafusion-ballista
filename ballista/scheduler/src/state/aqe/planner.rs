@@ -126,6 +126,17 @@ impl Debug for AdaptivePlanner {
 }
 
 impl AdaptivePlanner {
+    pub(super) fn probe_bindings(
+        &self,
+        stage: usize,
+        writer: &dyn ExecutionPlan,
+    ) -> Vec<super::runtime_filter_planner::ProbeBinding> {
+        self.runtime_filters
+            .as_ref()
+            .map(|planner| planner.probe_bindings(stage, writer))
+            .unwrap_or_default()
+    }
+
     /// Creates a new `AdaptivePlanner` with the specified physical optimizer rules.
     ///
     /// # Arguments:
@@ -536,6 +547,13 @@ impl AdaptivePlanner {
             Some(stages) => {
                 if let Some(filters) = &mut self.runtime_filters {
                     filters.discover(&self.plan)?;
+                    // Stages narrowed for a single probe cannot be reused by a
+                    // different consumer discovered in a later AQE pass.
+                    self.reusable_stages.retain(|_, exchange| {
+                        !as_exchange(exchange)
+                            .stage_id()
+                            .is_some_and(|id| filters.filters_shuffle_output(id))
+                    });
                 }
                 let config = self.session_state.config().options();
                 let coalesce = CoalescePartitionsRule::new(self.adaptive_rules.clone());
