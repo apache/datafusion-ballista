@@ -21,17 +21,19 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, exec_err};
-use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, col, lit};
+use datafusion::logical_expr::{LogicalPlan, Values, lit};
 
 use crate::logical_plan_hook::LogicalPlanHook;
 
-/// Replaces every plan with `SELECT <n> AS run`, where `n` is the number of
-/// times it has run, starting at 1.
+/// Replaces every `VALUES` list in a plan with one row holding `n`, the number
+/// of times this hook has run, starting at 1.
 ///
-/// Run on `SELECT 0 AS run`, a query returns which run of the hook it is, so a
-/// result of 1 and then 2 shows the hook ran exactly once per run, and that the
-/// plan it returned is the one that ran.
+/// Run on `SELECT column1 AS run FROM (VALUES (0))`, a query returns which run
+/// of the hook it is, so a result of 1 and then 2 shows the hook ran exactly
+/// once per run, and that the plan it returned is the one that ran. A list in
+/// a cached frame shows which run hooked the cache.
 #[derive(Debug, Default)]
 pub struct CountRuns(AtomicI64);
 
@@ -39,13 +41,22 @@ pub struct CountRuns(AtomicI64);
 impl LogicalPlanHook for CountRuns {
     async fn before_submit(
         &self,
-        _plan: LogicalPlan,
+        plan: LogicalPlan,
         _session: &dyn Session,
     ) -> Result<LogicalPlan> {
         let run = self.0.fetch_add(1, Ordering::SeqCst) + 1;
-        LogicalPlanBuilder::values(vec![vec![lit(run)]])?
-            .project([col("column1").alias("run")])?
-            .build()
+        let plan = plan.transform_up(|node| {
+            Ok(match node {
+                LogicalPlan::Values(Values { schema, .. }) => {
+                    Transformed::yes(LogicalPlan::Values(Values {
+                        schema,
+                        values: vec![vec![lit(run)]],
+                    }))
+                }
+                node => Transformed::no(node),
+            })
+        })?;
+        Ok(plan.data)
     }
 }
 

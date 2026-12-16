@@ -1069,12 +1069,47 @@ impl CacheFactory for BallistaCacheFactory {
 }
 
 /// Ballista logical Extension for caching.
-#[derive(PartialEq, Eq, PartialOrd, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct BallistaCacheNode {
     cache_id: String,
     session_id: String,
     input: LogicalPlan,
     exprs: Vec<Expr>,
+    hooked_input: HookedInput,
+}
+
+/// The subplan the logical plan hooks returned for a cache. The first run that
+/// reaches the cache sets it, and every copy of the cache's node shares it, so
+/// later runs and rebuilds read the tables the cache was built from.
+///
+/// It records when the cache's tables were read, not which cache it is, so
+/// comparisons and hashing ignore it.
+#[derive(Clone, Default)]
+struct HookedInput(Arc<tokio::sync::OnceCell<LogicalPlan>>);
+
+impl PartialEq for HookedInput {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for HookedInput {}
+
+impl PartialOrd for HookedInput {
+    fn partial_cmp(&self, _other: &Self) -> Option<std::cmp::Ordering> {
+        Some(std::cmp::Ordering::Equal)
+    }
+}
+
+impl std::hash::Hash for HookedInput {
+    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+}
+
+impl std::fmt::Debug for HookedInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let state = if self.0.initialized() { "set" } else { "unset" };
+        write!(f, "HookedInput({state})")
+    }
 }
 
 impl BallistaCacheNode {
@@ -1085,7 +1120,40 @@ impl BallistaCacheNode {
             session_id,
             input,
             exprs: vec![],
+            hooked_input: HookedInput::default(),
         }
+    }
+
+    /// Passes this cache's input to `run_hooks` and keeps what it returns,
+    /// unless this node or a copy of it already has. Concurrent calls run it
+    /// once. If `run_hooks` fails, nothing is kept, so the next call runs it
+    /// again.
+    pub(crate) async fn hook_input<F, Fut>(
+        &self,
+        run_hooks: F,
+    ) -> datafusion::error::Result<()>
+    where
+        F: FnOnce(LogicalPlan) -> Fut,
+        Fut: Future<Output = datafusion::error::Result<LogicalPlan>>,
+    {
+        self.hooked_input
+            .0
+            .get_or_try_init(|| run_hooks(self.input.clone()))
+            .await?;
+        Ok(())
+    }
+
+    /// Returns this cache node reading the input [`Self::hook_input`] kept, or
+    /// `None` if it hasn't kept one.
+    pub(crate) fn with_hooked_input(&self) -> Option<Self> {
+        let input = self.hooked_input.0.get()?.clone();
+        Some(Self {
+            cache_id: self.cache_id.clone(),
+            session_id: self.session_id.clone(),
+            input,
+            exprs: self.exprs.clone(),
+            hooked_input: self.hooked_input.clone(),
+        })
     }
 
     /// Returns cache id.
@@ -1134,6 +1202,7 @@ impl UserDefinedLogicalNodeCore for BallistaCacheNode {
             session_id: self.session_id.clone(),
             input,
             exprs,
+            hooked_input: self.hooked_input.clone(),
         })
     }
 }

@@ -18,13 +18,18 @@
 //! Hooks that rewrite a query's logical plan each time it's submitted.
 
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
-use datafusion::common::Result;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{DFSchemaRef, Result, internal_datafusion_err};
+use datafusion::logical_expr::{
+    Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore,
+};
+use futures::future::BoxFuture;
 
-use crate::extension::SessionConfigExt;
+use crate::extension::{BallistaCacheNode, SessionConfigExt};
 
 /// Rewrites a query's logical plan each time it's submitted for distributed
 /// execution.
@@ -58,6 +63,21 @@ use crate::extension::SessionConfigExt;
 ///   delegates to [`BallistaQueryPlanner`].
 /// - A physical plan submitted with [`execute_physical_plan`].
 ///
+/// # Caches
+///
+/// A `DataFrame::cache()` is computed once and then reused, so its subplan is
+/// hooked once, not on every run. The first run that reaches a cache passes the
+/// cache's subplan to the hooks on its own, and the cache keeps what they
+/// return. That run and every later one submit the kept subplan, so a cache
+/// rebuilt after its data is lost reads the same tables as the first build. A
+/// cache in a cache's subplan is hooked once in the same way, before the
+/// subplan that holds it.
+///
+/// Hooks never see inside a cache. Where a plan holds one, a hook sees a
+/// childless `HiddenCache` node with the cache's schema, and the cache takes
+/// its place again once every hook has run. A hook should leave that node in
+/// place; if a hook drops it, the run doesn't read the cache.
+///
 /// # Contract
 ///
 /// The returned plan must have the same schema as `plan`. A client's plan is
@@ -81,27 +101,149 @@ pub trait LogicalPlanHook: Debug + Send + Sync {
 }
 
 /// Runs the [`LogicalPlanHook`]s registered in `session`'s config on `plan`, in
-/// the order they were added.
+/// the order they were added. Each cache's subplan is hooked once, as described
+/// in [Caches](LogicalPlanHook#caches).
 pub async fn run_logical_plan_hooks(
-    mut plan: LogicalPlan,
+    plan: LogicalPlan,
     session: &dyn Session,
 ) -> Result<LogicalPlan> {
-    for hook in session.config().ballista_logical_plan_hooks() {
-        plan = hook.before_submit(plan, session).await?;
+    let hooks = session.config().ballista_logical_plan_hooks();
+    if hooks.is_empty() {
+        return Ok(plan);
     }
-    Ok(plan)
+    run_hooks(&hooks, plan, session).await
+}
+
+/// Runs `hooks` on `plan` with each cache in it hidden, then puts each cache
+/// that is still there back, reading its hooked input. Boxed, as it calls
+/// itself to hook a cache's input.
+fn run_hooks<'a>(
+    hooks: &'a [Arc<dyn LogicalPlanHook>],
+    plan: LogicalPlan,
+    session: &'a dyn Session,
+) -> BoxFuture<'a, Result<LogicalPlan>> {
+    Box::pin(async move {
+        let hidden = hide_caches(plan)?;
+        let mut plan = hidden.data;
+        for hook in hooks {
+            plan = hook.before_submit(plan, session).await?;
+        }
+        if !hidden.transformed {
+            return Ok(plan);
+        }
+
+        for cache in hidden_caches(&plan)? {
+            cache
+                .hook_input(|input| run_hooks(hooks, input, session))
+                .await?;
+        }
+        restore_caches(plan)
+    })
+}
+
+/// Replaces each outermost cache in `plan` with a [`HiddenCache`]. The result
+/// is transformed if `plan` holds a cache.
+fn hide_caches(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    plan.transform_down(|node| {
+        let LogicalPlan::Extension(extension) = &node else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(cache) = extension.node.as_any().downcast_ref::<BallistaCacheNode>()
+        else {
+            return Ok(Transformed::no(node));
+        };
+        let hidden = LogicalPlan::Extension(Extension {
+            node: Arc::new(HiddenCache(cache.clone())),
+        });
+        // A cache's own input is hidden when it's hooked.
+        Ok(Transformed::new(hidden, true, TreeNodeRecursion::Jump))
+    })
+}
+
+/// Returns the caches hidden in `plan`.
+fn hidden_caches(plan: &LogicalPlan) -> Result<Vec<&BallistaCacheNode>> {
+    let mut caches = vec![];
+    plan.apply(|node| {
+        if let Some(HiddenCache(cache)) = hidden_cache(node) {
+            caches.push(cache);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(caches)
+}
+
+/// Replaces each [`HiddenCache`] in `plan` with its cache, reading its hooked
+/// input.
+fn restore_caches(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let plan = plan.transform_up(|node| {
+        let Some(HiddenCache(cache)) = hidden_cache(&node) else {
+            return Ok(Transformed::no(node));
+        };
+        let cache = cache.with_hooked_input().ok_or_else(|| {
+            internal_datafusion_err!("cache {} was not hooked", cache.cache_id())
+        })?;
+        Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+            node: Arc::new(cache),
+        })))
+    })?;
+    Ok(plan.data)
+}
+
+/// `node` as a [`HiddenCache`], if it is one.
+fn hidden_cache(node: &LogicalPlan) -> Option<&HiddenCache> {
+    match node {
+        LogicalPlan::Extension(extension) => extension.node.as_any().downcast_ref(),
+        _ => None,
+    }
+}
+
+/// A cache with its input hidden, standing in for it while hooks run so that
+/// they never see inside it.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Hash)]
+struct HiddenCache(BallistaCacheNode);
+
+impl UserDefinedLogicalNodeCore for HiddenCache {
+    fn name(&self) -> &str {
+        "HiddenCache"
+    }
+
+    fn inputs(&self) -> Vec<&LogicalPlan> {
+        vec![]
+    }
+
+    fn schema(&self) -> &DFSchemaRef {
+        self.0.schema()
+    }
+
+    fn expressions(&self) -> Vec<Expr> {
+        vec![]
+    }
+
+    fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "HiddenCache: {}", self.0.cache_id())
+    }
+
+    fn with_exprs_and_inputs(
+        &self,
+        _exprs: Vec<Expr>,
+        _inputs: Vec<LogicalPlan>,
+    ) -> Result<Self> {
+        Ok(Self(self.0.clone()))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use datafusion::execution::SessionStateBuilder;
-    use datafusion::logical_expr::LogicalPlanBuilder;
+    use datafusion::common::exec_err;
+    use datafusion::execution::{SessionState, SessionStateBuilder};
+    use datafusion::logical_expr::{LogicalPlanBuilder, lit};
     use datafusion::prelude::SessionConfig;
 
     use super::*;
-    use crate::test_utils::logical_plan_hook::AlwaysFail;
+    use crate::test_utils::logical_plan_hook::{AlwaysFail, CountRuns};
 
     /// Limits the plan to `self.0` rows, so the plan shows which hooks ran and
     /// in what order.
@@ -121,18 +263,85 @@ mod tests {
         }
     }
 
-    /// Adds `hooks` to a session's config in order, then runs them on an empty
-    /// plan and returns the result.
-    async fn run_hooks(hooks: Vec<Arc<dyn LogicalPlanHook>>) -> Result<String> {
+    /// Records each plan it's given, unchanged.
+    #[derive(Debug, Default)]
+    struct Record(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl LogicalPlanHook for Record {
+        async fn before_submit(
+            &self,
+            plan: LogicalPlan,
+            _session: &dyn Session,
+        ) -> Result<LogicalPlan> {
+            let seen = plan.display_indent().to_string();
+            self.0.lock().unwrap().push(seen);
+            Ok(plan)
+        }
+    }
+
+    /// Fails the first plan it's given that holds a `VALUES` list, and passes
+    /// every other plan through unchanged.
+    #[derive(Debug, Default)]
+    struct FailFirstValues(AtomicBool);
+
+    #[async_trait]
+    impl LogicalPlanHook for FailFirstValues {
+        async fn before_submit(
+            &self,
+            plan: LogicalPlan,
+            _session: &dyn Session,
+        ) -> Result<LogicalPlan> {
+            let has_values =
+                plan.exists(|node| Ok(matches!(node, LogicalPlan::Values(_))))?;
+            if has_values && !self.0.swap(true, Ordering::SeqCst) {
+                return exec_err!("rejected by FailFirstValues");
+            }
+            Ok(plan)
+        }
+    }
+
+    /// A session whose config holds `hooks`, added in order.
+    fn session(hooks: Vec<Arc<dyn LogicalPlanHook>>) -> SessionState {
         let config = hooks
             .into_iter()
             .fold(SessionConfig::new(), |config, hook| {
                 config.with_ballista_logical_plan_hook(hook)
             });
-        let state = SessionStateBuilder::new().with_config(config).build();
-        let plan = LogicalPlanBuilder::empty(true).build()?;
-        let plan = run_logical_plan_hooks(plan, &state).await?;
+        SessionStateBuilder::new().with_config(config).build()
+    }
+
+    /// Runs the hooks of `session` on `plan` and returns the result.
+    async fn run(plan: &LogicalPlan, session: &SessionState) -> Result<String> {
+        let plan = run_logical_plan_hooks(plan.clone(), session).await?;
         Ok(plan.display_indent().to_string())
+    }
+
+    /// Adds `hooks` to a session's config in order, then runs them on an empty
+    /// plan and returns the result.
+    async fn run_hooks(hooks: Vec<Arc<dyn LogicalPlanHook>>) -> Result<String> {
+        let plan = LogicalPlanBuilder::empty(true).build()?;
+        run(&plan, &session(hooks)).await
+    }
+
+    /// `VALUES (0)`.
+    fn values() -> Result<LogicalPlan> {
+        LogicalPlanBuilder::values(vec![vec![lit(0i64)]])?.build()
+    }
+
+    /// `input`, cached as `cache_id`.
+    fn cache(cache_id: &str, input: LogicalPlan) -> LogicalPlan {
+        let node = BallistaCacheNode::new(cache_id.into(), "session".into(), input);
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(node),
+        })
+    }
+
+    /// `VALUES (0)` cached, unioned with `VALUES (0)` uncached.
+    fn cached_union_uncached() -> Result<LogicalPlan> {
+        LogicalPlanBuilder::from(cache("c1", values()?))
+            .union(values()?)?
+            .build()
     }
 
     #[tokio::test]
@@ -162,5 +371,93 @@ mod tests {
             run_hooks(hooks).await.unwrap_err().to_string(),
             "Execution error: rejected by AlwaysFail"
         );
+    }
+
+    /// The plan is hooked on every run, but the cache's subplan only on the
+    /// first: run 1 hooks the plan (1), then the cache (2), and run 2 hooks
+    /// only the plan (3), keeping the cache's subplan from run 1.
+    #[tokio::test]
+    async fn should_hook_a_caches_subplan_on_the_first_run_only() -> Result<()> {
+        let session = session(vec![Arc::new(CountRuns::default())]);
+        let plan = cached_union_uncached()?;
+
+        assert_eq!(
+            run(&plan, &session).await?,
+            "Union\
+             \n  BallistaCacheNode\
+             \n    Values: (Int64(2))\
+             \n  Values: (Int64(1))"
+        );
+        assert_eq!(
+            run(&plan, &session).await?,
+            "Union\
+             \n  BallistaCacheNode\
+             \n    Values: (Int64(2))\
+             \n  Values: (Int64(3))"
+        );
+        Ok(())
+    }
+
+    /// A hook sees a cache as a `HiddenCache`, and the cache's subplan on its
+    /// own, once.
+    #[tokio::test]
+    async fn should_hide_a_cache_from_the_plan_given_to_hooks() -> Result<()> {
+        let record = Arc::new(Record::default());
+        let session = session(vec![record.clone()]);
+        let plan = cached_union_uncached()?;
+
+        run(&plan, &session).await?;
+        run(&plan, &session).await?;
+
+        let plan_seen = "Union\n  HiddenCache: c1\n  Values: (Int64(0))";
+        assert_eq!(
+            *record.0.lock().unwrap(),
+            [plan_seen, "Values: (Int64(0))", plan_seen]
+        );
+        Ok(())
+    }
+
+    /// A cache in a cache's subplan is hooked on its own, after the subplan
+    /// that holds it: run 1 hooks the plan, which is only the outer cache (1),
+    /// then the outer cache's subplan (2), then the inner cache's (3). Run 2
+    /// hooks the plan only (4).
+    #[tokio::test]
+    async fn should_hook_a_nested_cache_on_its_own() -> Result<()> {
+        let session = session(vec![Arc::new(CountRuns::default())]);
+        let outer_input = LogicalPlanBuilder::from(cache("inner", values()?))
+            .union(values()?)?
+            .build()?;
+        let plan = cache("outer", outer_input);
+
+        let expected = "BallistaCacheNode\
+                        \n  Union\
+                        \n    BallistaCacheNode\
+                        \n      Values: (Int64(3))\
+                        \n    Values: (Int64(2))";
+        assert_eq!(run(&plan, &session).await?, expected);
+        assert_eq!(run(&plan, &session).await?, expected);
+        Ok(())
+    }
+
+    /// A run whose hooks fail on a cache's subplan fails, and keeps nothing,
+    /// so the next run hooks the subplan again: run 1 hooks the plan, which is
+    /// only the cache (1), then fails on the cache's subplan (2). Run 2 hooks
+    /// the plan (3) and the cache's subplan (4), which run 3 keeps.
+    #[tokio::test]
+    async fn should_hook_a_cache_again_after_its_hooks_fail() -> Result<()> {
+        let session = session(vec![
+            Arc::new(CountRuns::default()),
+            Arc::new(FailFirstValues::default()),
+        ]);
+        let plan = cache("c1", values()?);
+
+        assert_eq!(
+            run(&plan, &session).await.unwrap_err().to_string(),
+            "Execution error: rejected by FailFirstValues"
+        );
+        let expected = "BallistaCacheNode\n  Values: (Int64(4))";
+        assert_eq!(run(&plan, &session).await?, expected);
+        assert_eq!(run(&plan, &session).await?, expected);
+        Ok(())
     }
 }

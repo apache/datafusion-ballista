@@ -107,6 +107,14 @@ were added.
   or `with_override_session_builder`. It runs before the scheduler optimizes
   the plan. A plan sent by a client isn't hooked again on the scheduler.
 
+A `DataFrame::cache()` is computed once and then reused, so its subplan is
+hooked once, not on every run. The first run that reaches a cache passes the
+cache's subplan to the hooks on its own, and the cache keeps what they return.
+Every later run submits the kept subplan, so a cache that is rebuilt after its
+data is lost reads the same tables as the first build. Hooks never see inside a
+cache: in the plan a hook is given, each cache is a childless `HiddenCache` node
+with the cache's schema, which the hook should leave in place.
+
 A hook must return a plan with the same schema. A client's plan is already
 optimized, so a `TableScan` may hold pushed-down filters, a projection and a
 limit, and a filter its source accepted as `Exact` isn't applied anywhere else.

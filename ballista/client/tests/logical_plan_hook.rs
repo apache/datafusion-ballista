@@ -28,9 +28,10 @@ mod standalone {
     use ballista_core::test_utils::logical_plan_hook::{AlwaysFail, CountRuns};
     use datafusion::assert_batches_eq;
     use datafusion::error::Result;
+    use datafusion::logical_expr::JoinType;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
-    use crate::common::state_with_config;
+    use crate::common::{set_option, state_with_config};
 
     /// Standalone Ballista whose session runs `hook`.
     async fn context(hook: impl LogicalPlanHook + 'static) -> Result<SessionContext> {
@@ -42,12 +43,44 @@ mod standalone {
     #[tokio::test]
     async fn should_run_the_hook_once_on_each_run_of_a_dataframe() -> Result<()> {
         let ctx = context(CountRuns::default()).await?;
-        let df = ctx.sql("SELECT 0 AS run").await?;
+        let df = ctx.sql("SELECT column1 AS run FROM (VALUES (0))").await?;
 
         for run in ["| 1   |", "| 2   |"] {
             let result = df.clone().collect().await?;
             assert_batches_eq!(
                 ["+-----+", "| run |", "+-----+", run, "+-----+"],
+                &result
+            );
+        }
+
+        Ok(())
+    }
+
+    /// A cached frame's subplan is hooked once, by the first run, and the
+    /// rest of the query on every run. Run 1 hooks the query (1), then the
+    /// cache (2). Runs 2 and 3 hook only the query (3, 4).
+    #[tokio::test]
+    async fn should_hook_a_cached_dataframe_once() -> Result<()> {
+        let ctx = context(CountRuns::default()).await?;
+        set_option(&ctx, "ballista.cache.noop", "false").await;
+        let cached = ctx
+            .sql("SELECT column1 AS cached FROM (VALUES (0))")
+            .await?
+            .cache()
+            .await?;
+        let fresh = ctx.sql("SELECT column1 AS run FROM (VALUES (0))").await?;
+        let df = cached.join(fresh, JoinType::Inner, &[], &[], None)?;
+
+        for row in ["| 2      | 1   |", "| 2      | 3   |", "| 2      | 4   |"] {
+            let result = df.clone().collect().await?;
+            assert_batches_eq!(
+                [
+                    "+--------+-----+",
+                    "| cached | run |",
+                    "+--------+-----+",
+                    row,
+                    "+--------+-----+"
+                ],
                 &result
             );
         }

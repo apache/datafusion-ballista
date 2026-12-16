@@ -357,7 +357,9 @@ async fn flight_sql_runs_logical_plan_hooks_on_each_execution() -> Result {
     let url = start_cluster_with_config(config).await?;
     let mut client = connect(&url).await?;
 
-    let mut prepared = client.prepare("SELECT 0 AS run".to_string(), None).await?;
+    let mut prepared = client
+        .prepare("SELECT column1 AS run FROM (VALUES (0))".to_string(), None)
+        .await?;
     for run in ["| 1   |", "| 2   |"] {
         let info = prepared.execute().await?;
         let batches = collect(&mut client, info).await?;
