@@ -99,7 +99,7 @@ locked = true
 # commit that Cargo.toml links, because the two exchange objects over the FFI.
 # Remove this source once 56.0.0 is published.
 [tool.uv.sources]
-datafusion = { git = "https://github.com/apache/datafusion-python", rev = "f029726011bce9dd49ffb091d120f400f08217b1" }
+datafusion = { git = "https://github.com/apache/datafusion-python", rev = "4a42fb05aff3e9fe579cf841b4a5e4d59f8939f5" }
 
 [dependency-groups]
 dev = [

@@ -62,13 +62,13 @@ datafusion = { version = "=56.0.0", features = ["avro"] }
 datafusion-ffi = { version = "=56.0.0" }
 datafusion-proto = { version = "=56.0.0" }
 
-# datafusion-python 56.0.0 is not released yet, so build against a commit of its
-# main branch. The `datafusion` package in pyproject.toml is built from the same
+# datafusion-python 56.0.0 is not released yet, so build against the commit of
+# its 56.0.0-rc1 tag. The `datafusion` package in pyproject.toml is built from the same
 # commit, because the two exchange objects over the FFI. Once 56.0.0 is
 # published, switch to `version = "=56.0.0"` here, because the Python release
 # check only accepts crates.io dependencies, and undo the other pins described
 # under "Prepare the Python Client" in python/dev/release/README.md.
-datafusion-python = { git = "https://github.com/apache/datafusion-python.git", rev = "f029726011bce9dd49ffb091d120f400f08217b1", default-features = false }
+datafusion-python = { git = "https://github.com/apache/datafusion-python.git", rev = "4a42fb05aff3e9fe579cf841b4a5e4d59f8939f5", default-features = false }
 futures = { version = "0.3" }
 log = { version = "0.4" }
 prost = { version = "0.14" }

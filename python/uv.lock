@@ -65,7 +65,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "datafusion", git = "https://github.com/apache/datafusion-python?rev=f029726011bce9dd49ffb091d120f400f08217b1" },
+    { name = "datafusion", git = "https://github.com/apache/datafusion-python?rev=4a42fb05aff3e9fe579cf841b4a5e4d59f8939f5" },
     { name = "grpcio", marker = "extra == 'python-client'", specifier = ">=1.85.1" },
     { name = "ipython", marker = "extra == 'jupyter'", specifier = ">=8.0.0" },
     { name = "protobuf", marker = "extra == 'python-client'", specifier = ">=7.35.1,<8" },
@@ -353,7 +353,7 @@ wheels = [
 [[package]]
 name = "datafusion"
 version = "56.0.0"
-source = { git = "https://github.com/apache/datafusion-python?rev=f029726011bce9dd49ffb091d120f400f08217b1#f029726011bce9dd49ffb091d120f400f08217b1" }
+source = { git = "https://github.com/apache/datafusion-python?rev=4a42fb05aff3e9fe579cf841b4a5e4d59f8939f5#4a42fb05aff3e9fe579cf841b4a5e4d59f8939f5" }
 dependencies = [
     { name = "cloudpickle" },
     { name = "pyarrow" },
