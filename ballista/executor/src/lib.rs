@@ -397,6 +397,7 @@ pub use ballista_core::shutdown;
 pub mod terminate;
 
 mod cpu_bound_executor;
+mod live_spill_limit;
 mod standalone;
 #[cfg(test)]
 mod test_util;
