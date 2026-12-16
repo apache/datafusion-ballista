@@ -1134,15 +1134,13 @@ pub fn revive_graph_and_complete_next_stage_with_executor(
     let next_stage_id = lowest_ready_stage_id(graph.stages()).unwrap();
     let num_available_tasks = match &graph.stages()[&next_stage_id] {
         ExecutionStage::Running(stage) => stage.available_tasks(),
-        _ => 0,
+        _ => unreachable!("the lowest ready stage is a running stage"),
     };
 
-    if num_available_tasks > 0 {
-        for _ in 0..num_available_tasks {
-            if let Some(task) = graph.pop_next_task(&executor.id).unwrap() {
-                let task_status = mock_completed_task(task, &executor.id);
-                graph.update_task_status(executor, vec![task_status], 1, 1)?;
-            }
+    for _ in 0..num_available_tasks {
+        if let Some(task) = graph.pop_next_task(&executor.id).unwrap() {
+            let task_status = mock_completed_task(task, &executor.id);
+            graph.update_task_status(executor, vec![task_status], 1, 1)?;
         }
     }
 
