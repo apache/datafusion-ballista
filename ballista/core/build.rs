@@ -18,20 +18,7 @@
 use std::path::Path;
 
 fn main() -> Result<(), String> {
-    use std::io::Write;
-
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-
-    // for use in docker build where file changes can be wonky
-    println!("cargo:rerun-if-env-changed=FORCE_REBUILD");
-
-    let version = rustc_version::version().unwrap();
-    println!("cargo:rustc-env=RUSTC_VERSION={version}");
-
-    // TODO: undo when resolved: https://github.com/intellij-rust/intellij-rust/issues/9402
-    #[cfg(feature = "docsrs")]
-    let path = out.join("ballista.rs");
-    #[cfg(not(feature = "docsrs"))]
     let path = "src/serde/generated/ballista.rs";
 
     // We don't include the proto files in releases so that downstreams
@@ -46,15 +33,7 @@ fn main() -> Result<(), String> {
             .protoc_arg("--experimental_allow_proto3_optional")
             .compile_protos(&["proto/ballista.proto"], &["proto"])
             .map_err(|e| format!("protobuf compilation failed: {e}"))?;
-        let generated_source_path = out.join("ballista.protobuf.rs");
-        let code = std::fs::read_to_string(generated_source_path).unwrap();
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .create(true)
-            .open(path)
-            .unwrap();
-        file.write_all(code.as_str().as_ref()).unwrap();
+        std::fs::copy(out.join("ballista.protobuf.rs"), path).unwrap();
     }
 
     Ok(())
