@@ -91,8 +91,11 @@ pub(crate) struct DetachedState {
 
 impl DetachedState {
     /// `plan` with every exchange and adaptive root replaced by one holding
-    /// copies of its slots. Other nodes keep no state of their own and are
-    /// shared, or rebuilt over the copied children.
+    /// copies of its slots. A node above a replaced one is rebuilt over it
+    /// with `with_new_children`, and the rest are shared. `RangeFilterExec`
+    /// keeps its bounds in an `Arc<Mutex<..>>`. It sits above an exchange, so
+    /// it is rebuilt, and `with_new_children` gives the rebuilt node a copy of
+    /// the bounds.
     pub(crate) fn detach(
         &mut self,
         plan: &Arc<dyn ExecutionPlan>,

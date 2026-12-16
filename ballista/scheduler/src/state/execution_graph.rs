@@ -365,7 +365,12 @@ pub trait ExecutionGraph: Debug {
     /// Returns the total number of stages in this execution graph.
     fn stage_count(&self) -> usize;
 
-    /// Clones execution graph
+    /// A copy of this graph that can run apart from it.
+    ///
+    /// This can't return an error. An adaptive graph whose planner can't be
+    /// copied returns a copy that still shares that planner's state with this
+    /// graph, so running the copy changes this graph's plan. Only a warning in
+    /// the log says so.
     fn cloned(&self) -> ExecutionGraphBox;
 
     /// The graph as a pipelined job's, which places every task at once, or
