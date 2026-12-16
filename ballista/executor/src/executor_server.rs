@@ -280,8 +280,6 @@ struct ExecutorEnv {
     tx_stop: mpsc::Sender<bool>,
 }
 
-unsafe impl Sync for ExecutorEnv {}
-
 /// Global flag indicating whether the executor is terminating. This should be
 /// set to `true` when the executor receives a shutdown signal
 pub static TERMINATING: AtomicBool = AtomicBool::new(false);

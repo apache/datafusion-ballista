@@ -233,7 +233,7 @@ jobs:
           rustup default stable
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
       - name: Install taplo
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: taplo-cli@0.10.0
 
@@ -251,7 +251,7 @@ jobs:
         with:
           fetch-depth: 1
       - name: Install cargo-machete
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-machete@0.9.2
 
@@ -295,44 +295,3 @@ jobs:
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
       - name: Check generated config docs match the config registry
         run: ci/scripts/rust_config_docs_check.sh
-
-# Coverage job was failing. https://github.com/apache/arrow-datafusion/issues/590 tracks re-instating it
-
-# coverage:
-#   name: Coverage
-#   runs-on: ubuntu-latest
-#   strategy:
-#     matrix:
-#       arch: [amd64]
-#       rust: [stable]
-#   steps:
-#     - uses: actions/checkout@v7.0.1
-#       with:
-#         submodules: true
-#     - name: Cache Cargo
-#       uses: actions/cache@v4
-#       with:
-#         path: /home/runner/.cargo
-#         # this key is not equal because the user is different than on a container (runner vs github)
-#         key: cargo-coverage-cache-
-#     - name: Cache Rust dependencies
-#       uses: actions/cache@v4
-#       with:
-#         path: /home/runner/target
-#         # this key is not equal because coverage uses different compilation flags.
-#         key: ${{ runner.os }}-${{ matrix.arch }}-target-coverage-cache-${{ matrix.rust }}-
-#     - name: Run coverage
-#       run: |
-#         export ARROW_TEST_DATA=$(pwd)/testing/data
-#         export PARQUET_TEST_DATA=$(pwd)/parquet-testing/data
-
-#         # 2020-11-15: There is a cargo-tarpaulin regression in 0.17.0
-#         # see https://github.com/xd009642/tarpaulin/issues/618
-#         cargo install --version 0.16.0 cargo-tarpaulin
-#         cargo tarpaulin --out Xml
-#       env:
-#         CARGO_HOME: "/home/runner/.cargo"
-#         CARGO_TARGET_DIR: "/home/runner/target"
-#     - name: Report coverage
-#       continue-on-error: true
-#       run: bash <(curl -s https://codecov.io/bash)

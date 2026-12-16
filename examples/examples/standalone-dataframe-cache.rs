@@ -43,6 +43,11 @@ use futures::StreamExt;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    run().await
+}
+
+/// The example itself, which `cargo test` also runs (see the end of the file).
+async fn run() -> Result<()> {
     // 1. A standalone cluster, with caching turned on. Queries start staged.
     let ctx = standalone().await?;
 
@@ -150,4 +155,14 @@ async fn stream(name: &str, df: DataFrame) -> Result<Vec<RecordBatch>> {
         batches.push(batch);
     }
     Ok(batches)
+}
+
+// Run by `cargo test`, so CI notices if the example breaks: it checks its own
+// results.
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn the_example_runs() -> super::Result<()> {
+        super::run().await
+    }
 }

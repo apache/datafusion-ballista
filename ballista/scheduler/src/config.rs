@@ -36,7 +36,7 @@ use ballista_core::{
 };
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
-use log::{info, warn};
+use log::warn;
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -85,21 +85,9 @@ pub struct Config {
     #[arg(
         long,
         alias = "advertise-flight-sql-endpoint",
-        num_args = 0..=1,
-        default_missing_value = "",
-        help = "Address advertised to clients for fetching result partitions over Arrow Flight. Use 'HOST:PORT' to point clients at a result service (ballista-result-service), or a load balancer in front of one, instead of the executors. Passing the flag with no value starts the deprecated embedded proxy, and is itself deprecated. The old name --advertise-flight-sql-endpoint is a deprecated alias."
+        help = "Address advertised to clients for fetching result partitions over Arrow Flight. Use 'HOST:PORT' to point clients at a result service (ballista-result-service), or a load balancer in front of one, instead of the executors. The old name --advertise-flight-sql-endpoint is a deprecated alias."
     )]
     pub advertise_flight_endpoint: Option<String>,
-    /// Start an embedded Arrow Flight proxy on the scheduler host/port.
-    ///
-    /// Deprecated, and to be removed in 57.0.0: run a result service and point
-    /// `--advertise-flight-endpoint` at it instead.
-    #[arg(
-        long,
-        default_value_t = false,
-        help = "Deprecated, to be removed in 57.0.0: run a result service (ballista-result-service) and point --advertise-flight-endpoint at it instead. Starts an embedded Arrow Flight proxy on the scheduler, so clients fetch result partitions through the scheduler instead of connecting to executors directly. Independent of --advertise-flight-endpoint: if that is set to a non-empty address, clients are pointed at it rather than at this scheduler."
-    )]
-    pub enable_embedded_flight_proxy: bool,
     /// Namespace for the ballista cluster.
     #[arg(
         short = 'n',
@@ -265,13 +253,13 @@ pub struct Config {
     pub expire_dead_executor_interval_seconds: u64,
     /// Bound, in seconds, on how long the scheduler takes to shut down after a
     /// shutdown signal: first to let its active jobs finish while taking no new
-    /// ones, then to drain in-flight requests and embedded Flight-proxy result
-    /// streams. It exits with an error if the bound passes first (0 = wait as
-    /// long as it takes).
+    /// ones, then to drain in-flight requests and Flight SQL result streams. It
+    /// exits with an error if the bound passes first (0 = wait as long as it
+    /// takes).
     #[arg(
         long,
         default_value_t = 25,
-        help = "Time in seconds the scheduler takes to shut down after a shutdown signal (SIGTERM/Ctrl-C): first to let active jobs finish while taking no new ones, then to drain in-flight requests and embedded Flight-proxy result streams. It exits with an error if the time passes first; 0 waits as long as it takes. Keep this below your orchestrator's termination grace period (e.g. Kubernetes' default terminationGracePeriodSeconds=30) so this timeout can fire before a SIGKILL does, and long enough for your jobs."
+        help = "Time in seconds the scheduler takes to shut down after a shutdown signal (SIGTERM/Ctrl-C): first to let active jobs finish while taking no new ones, then to drain in-flight requests and Flight SQL result streams. It exits with an error if the time passes first; 0 waits as long as it takes. Keep this below your orchestrator's termination grace period (e.g. Kubernetes' default terminationGracePeriodSeconds=30) so this timeout can fire before a SIGKILL does, and long enough for your jobs."
     )]
     pub graceful_shutdown_timeout_seconds: u64,
     /// Grace period in seconds to wait for an executor to (re)appear after the
@@ -386,22 +374,6 @@ pub struct SchedulerConfig {
     /// An empty string is treated as unset. Setting this does not start
     /// anything on the scheduler.
     pub advertise_flight_endpoint: Option<String>,
-    /// Whether to start an embedded Arrow Flight proxy on the scheduler's own
-    /// host and port, so clients can fetch result partitions through the
-    /// scheduler instead of connecting to executors directly.
-    ///
-    /// This is independent of [`Self::advertise_flight_endpoint`]: it controls
-    /// whether the proxy *runs*, while the endpoint controls what clients are
-    /// *told*. When a non-empty endpoint is also set it takes precedence for
-    /// the advertisement, which is how you put a load balancer in front of an
-    /// embedded proxy.
-    ///
-    /// The scheduler logs a warning at startup while this is set.
-    #[deprecated(
-        since = "56.0.0",
-        note = "the embedded proxy puts result traffic on the scheduler and will be removed in 57.0.0; run `ballista-result-service` and set `advertise_flight_endpoint` instead"
-    )]
-    pub enable_embedded_flight_proxy: bool,
     /// If provided, submitted jobs which do not have tasks scheduled will be resubmitted after `job_resubmit_interval_ms`
     /// milliseconds
     pub job_resubmit_interval_ms: Option<u64>,
@@ -427,9 +399,9 @@ pub struct SchedulerConfig {
     pub expire_dead_executor_interval_seconds: u64,
     /// Bound, in seconds, on how long the scheduler takes to shut down after a
     /// shutdown signal: first to let its active jobs finish while taking no new
-    /// ones, then to drain in-flight requests and embedded Flight-proxy result
-    /// streams. It exits with an error if the bound passes first (0 = wait as
-    /// long as it takes).
+    /// ones, then to drain in-flight requests and Flight SQL result streams. It
+    /// exits with an error if the bound passes first (0 = wait as long as it
+    /// takes).
     pub graceful_shutdown_timeout_seconds: u64,
     /// Grace period in seconds to wait for an executor to (re)register after the
     /// cluster has lost its last executor before failing the running jobs. This
@@ -467,7 +439,8 @@ pub struct SchedulerConfig {
     /// planner (`ballista.planner.adaptive.enabled`) runs them. See
     /// [`AdaptiveRules`].
     pub adaptive_rules: Option<Arc<dyn AdaptiveRules>>,
-    /// Whether to use TLS when connecting to executors (for flight proxy)
+    /// Whether to use TLS when connecting to executors to fetch partitions for
+    /// the Flight SQL frontend
     pub use_tls: bool,
     /// Minimum number of registered executors before /readyz returns 200. It
     /// returns 503 while the scheduler is shutting down, whatever the count.
@@ -477,9 +450,6 @@ pub struct SchedulerConfig {
     /// Number of failures attempts before stage is considered failed
     pub stage_max_failures: usize,
     /// Whether to serve Arrow Flight SQL on the scheduler's gRPC port.
-    ///
-    /// The frontend subsumes the plain Flight result proxy when enabled, so
-    /// Ballista's own clients keep working on the same port.
     #[cfg(feature = "flight-sql")]
     pub flight_sql: bool,
     /// Authenticates Arrow Flight SQL handshakes.
@@ -519,7 +489,6 @@ pub struct SchedulerConfig {
 }
 
 impl Default for SchedulerConfig {
-    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             namespace: String::default(),
@@ -533,7 +502,6 @@ impl Default for SchedulerConfig {
             finished_job_data_clean_up_interval_seconds: 300,
             finished_job_state_clean_up_interval_seconds: 3600,
             advertise_flight_endpoint: None,
-            enable_embedded_flight_proxy: false,
             job_resubmit_interval_ms: None,
             executor_termination_grace_period: 0,
             scheduler_event_expected_processing_duration: 0,
@@ -583,7 +551,6 @@ impl SchedulerConfig {
     ///
     /// Suspicious combinations are logged as warnings rather than rejected,
     /// since small values are legitimate for fail-fast setups and tests.
-    #[allow(deprecated)]
     pub fn validate(&self) -> ballista_core::error::Result<()> {
         if self.scheduler_id.trim().is_empty() {
             return Err(ballista_core::error::BallistaError::Configuration(
@@ -617,31 +584,6 @@ impl SchedulerConfig {
                 "advertise_flight_endpoint is set to an empty string, which is treated \
                  as unset. To point clients at a result service, set it to that \
                  service's address."
-            );
-        }
-        if self.flight_sql_enabled() && self.enable_embedded_flight_proxy {
-            info!(
-                "Both flight_sql and enable_embedded_flight_proxy are set; the Flight \
-                 SQL frontend serves partition fetches on the scheduler port, so no \
-                 separate proxy is started."
-            );
-        }
-        // Not a misconfiguration: running the embedded proxy while advertising a load
-        // balancer in front of it is a supported deployment. Spell out which one wins so
-        // that operators setting both do not have to guess.
-        if self.enable_embedded_flight_proxy
-            && self
-                .advertise_flight_endpoint
-                .as_deref()
-                .is_some_and(|e| !e.is_empty())
-        {
-            info!(
-                "Both enable_embedded_flight_proxy and advertise_flight_endpoint ({}) \
-                 are set; the embedded proxy will run, but clients will be pointed at \
-                 the advertised endpoint.",
-                self.advertise_flight_endpoint
-                    .as_deref()
-                    .unwrap_or_default(),
             );
         }
         Ok(())
@@ -712,8 +654,8 @@ impl SchedulerConfig {
     }
 
     /// Sets the bound on how long the scheduler takes to shut down: to let its
-    /// active jobs finish, then to drain in-flight requests and embedded
-    /// Flight-proxy result streams.
+    /// active jobs finish, then to drain in-flight requests and Flight SQL
+    /// result streams.
     pub fn with_graceful_shutdown_timeout_seconds(
         mut self,
         graceful_shutdown_timeout_seconds: u64,
@@ -726,8 +668,7 @@ impl SchedulerConfig {
     /// partitions, typically a result service or a load balancer in front of
     /// one.
     ///
-    /// An empty string is treated as unset. (Previously an empty value enabled
-    /// the embedded flight proxy, which is now deprecated.)
+    /// An empty string is treated as unset.
     pub fn with_advertise_flight_endpoint(mut self, endpoint: Option<String>) -> Self {
         self.advertise_flight_endpoint = endpoint.filter(|e| !e.is_empty());
         self
@@ -741,20 +682,6 @@ impl SchedulerConfig {
     )]
     pub fn with_advertise_flight_sql_endpoint(self, endpoint: Option<String>) -> Self {
         self.with_advertise_flight_endpoint(endpoint)
-    }
-
-    /// Sets whether to start an embedded Arrow Flight proxy on the scheduler.
-    ///
-    /// This is independent of [`Self::with_advertise_flight_endpoint`]: it
-    /// controls whether the proxy runs, not what clients are told to connect to.
-    #[deprecated(
-        since = "56.0.0",
-        note = "the embedded proxy puts result traffic on the scheduler and will be removed in 57.0.0; run `ballista-result-service` and use `with_advertise_flight_endpoint` instead"
-    )]
-    #[allow(deprecated)]
-    pub fn with_enable_embedded_flight_proxy(mut self, enable: bool) -> Self {
-        self.enable_embedded_flight_proxy = enable;
-        self
     }
 
     /// Sets whether to serve Arrow Flight SQL on the scheduler's gRPC port.
@@ -894,7 +821,8 @@ impl SchedulerConfig {
         self
     }
 
-    /// Sets whether TLS should be used when connecting to executors (for flight proxy).
+    /// Sets whether TLS should be used when connecting to executors to fetch
+    /// partitions for the Flight SQL frontend.
     pub fn with_use_tls(mut self, use_tls: bool) -> Self {
         self.use_tls = use_tls;
         self
@@ -969,28 +897,11 @@ pub enum TaskDistributionPolicy {
 impl TryFrom<Config> for SchedulerConfig {
     type Error = ballista_core::error::BallistaError;
 
-    #[allow(deprecated)]
     fn try_from(opt: Config) -> Result<Self, Self::Error> {
         let task_distribution = match opt.task_distribution {
             TaskDistribution::Bias => TaskDistributionPolicy::Bias,
             TaskDistribution::RoundRobin => TaskDistributionPolicy::RoundRobin,
         };
-
-        // Backward compatibility: a bare `--advertise-flight-endpoint` (empty value) used
-        // to enable the embedded flight proxy. Map it to the explicit flag
-        let (advertise_flight_endpoint, legacy_embedded) =
-            match opt.advertise_flight_endpoint {
-                Some(ref s) if s.is_empty() => {
-                    warn!(
-                        "Passing --advertise-flight-endpoint with an empty value \
-                        starts the embedded flight proxy, which is deprecated and will \
-                        be removed in 57.0.0; run ballista-result-service and pass its \
-                        address to --advertise-flight-endpoint instead"
-                    );
-                    (None, true)
-                }
-                other => (other, false),
-            };
 
         let config = SchedulerConfig {
             namespace: opt.namespace,
@@ -1005,9 +916,7 @@ impl TryFrom<Config> for SchedulerConfig {
                 .finished_job_data_clean_up_interval_seconds,
             finished_job_state_clean_up_interval_seconds: opt
                 .finished_job_state_clean_up_interval_seconds,
-            advertise_flight_endpoint,
-            enable_embedded_flight_proxy: opt.enable_embedded_flight_proxy
-                || legacy_embedded,
+            advertise_flight_endpoint: opt.advertise_flight_endpoint,
             job_resubmit_interval_ms: (opt.job_resubmit_interval_ms > 0)
                 .then_some(opt.job_resubmit_interval_ms),
             executor_termination_grace_period: opt.executor_termination_grace_period,
@@ -1162,33 +1071,8 @@ mod tests {
 
     #[cfg(feature = "build-binary")]
     #[test]
-    #[allow(deprecated)]
-    fn cli_bare_advertise_endpoint_enables_embedded_proxy() {
-        use clap::Parser;
-        let opt = Config::parse_from(["scheduler", "--advertise-flight-endpoint"]);
-        assert_eq!(opt.advertise_flight_endpoint.as_deref(), Some(""));
-        let cfg = SchedulerConfig::try_from(opt).unwrap();
-        assert!(cfg.enable_embedded_flight_proxy);
-        assert_eq!(cfg.advertise_flight_endpoint, None);
-    }
-
-    #[cfg(feature = "build-binary")]
-    #[test]
-    #[allow(deprecated)]
-    fn cli_explicit_embedded_proxy_flag() {
-        use clap::Parser;
-        let opt = Config::parse_from(["scheduler", "--enable-embedded-flight-proxy"]);
-        let cfg = SchedulerConfig::try_from(opt).unwrap();
-        assert!(cfg.enable_embedded_flight_proxy);
-        assert_eq!(cfg.advertise_flight_endpoint, None);
-    }
-
-    #[cfg(feature = "build-binary")]
-    #[test]
-    #[allow(deprecated)]
     fn cli_deprecated_flight_sql_alias_still_parses() {
         use clap::Parser;
-        // The pre-rename flag name keeps working, both with and without a value.
         let opt = Config::parse_from([
             "scheduler",
             "--advertise-flight-sql-endpoint",
@@ -1199,44 +1083,15 @@ mod tests {
             cfg.advertise_flight_endpoint.as_deref(),
             Some("lb.example.com:50055")
         );
-        assert!(!cfg.enable_embedded_flight_proxy);
-
-        let opt = Config::parse_from(["scheduler", "--advertise-flight-sql-endpoint"]);
-        let cfg = SchedulerConfig::try_from(opt).unwrap();
-        assert_eq!(cfg.advertise_flight_endpoint, None);
-        assert!(cfg.enable_embedded_flight_proxy);
-    }
-
-    #[cfg(feature = "build-binary")]
-    #[test]
-    #[allow(deprecated)]
-    fn cli_endpoint_and_embedded_proxy_are_independent() {
-        use clap::Parser;
-        let opt = Config::parse_from([
-            "scheduler",
-            "--advertise-flight-endpoint",
-            "lb.example.com:50055",
-            "--enable-embedded-flight-proxy",
-        ]);
-        let cfg = SchedulerConfig::try_from(opt).unwrap();
-        assert!(cfg.enable_embedded_flight_proxy);
-        assert_eq!(
-            cfg.advertise_flight_endpoint.as_deref(),
-            Some("lb.example.com:50055")
-        );
-        // A supported combination, so it must stay a warning-free config.
-        cfg.validate().unwrap();
     }
 
     #[test]
-    #[allow(deprecated)]
     fn empty_advertise_endpoint_is_treated_as_unset() {
         let cfg = SchedulerConfig::default()
             .with_advertise_flight_endpoint(Some(String::new()));
         assert_eq!(cfg.advertise_flight_endpoint, None);
-        assert!(!cfg.enable_embedded_flight_proxy);
 
-        // The struct-literal path can still carry the old sentinel; validate() only
+        // The struct-literal path can still carry an empty string; validate() only
         // warns about it, it must not reject the config.
         let cfg = SchedulerConfig {
             advertise_flight_endpoint: Some(String::new()),

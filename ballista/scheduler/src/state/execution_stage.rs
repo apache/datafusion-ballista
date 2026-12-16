@@ -35,6 +35,7 @@ use log::{debug, warn};
 use std::fmt::Display;
 
 use crate::cache::is_external_stage_id;
+use ballista_core::JobId;
 use ballista_core::error::{BallistaError, Result};
 use ballista_core::execution_plans::{
     PipelinedShuffleWriterExec, RangeShuffleWriterExec, ShuffleReaderExec,
@@ -48,10 +49,11 @@ use ballista_core::serde::protobuf::{
     SuccessfulTask, TaskKilled, TaskStatus, WindowStateReport,
 };
 use ballista_core::serde::protobuf::{RunningTask, task_status};
-use ballista_core::serde::scheduler::PartitionLocation;
+use ballista_core::serde::scheduler::{PartitionLocation, TaskKey};
 use ballista_core::utils::collect_plan_metrics;
 
 use crate::display::DisplayableBallistaExecutionPlan;
+use crate::state::execution_graph::{TaskDescription, create_task_info};
 
 /// A stage in the ExecutionGraph representing a set of tasks that can be executed concurrently.
 ///
@@ -716,6 +718,50 @@ impl RunningStage {
             session_config,
             runtime_stats_reports: Vec::new(),
             window_state_reports: Vec::new(),
+        }
+    }
+
+    /// Append a task over `input_partition_ids` to this stage, running on
+    /// `executor_id`, and return its description for dispatch.
+    ///
+    /// The task's id is its append slot in `task_infos`, which makes
+    /// `(job_id, stage_id, task_id)` globally unique. The caller draws the
+    /// partitions (usually from `pending`) and accounts for the vcores.
+    ///
+    /// `vcores_consumed` is recorded on both the `TaskInfo` and the description.
+    /// A caller whose tasks hold no vcores of their own passes 0 and sets the
+    /// description's value itself.
+    pub(crate) fn append_task(
+        &mut self,
+        session_id: &str,
+        job_id: &JobId,
+        executor_id: &str,
+        input_partition_ids: Vec<usize>,
+        vcores_consumed: u32,
+    ) -> TaskDescription {
+        let task_id = self.task_infos.len();
+        let task_attempt = input_partition_ids
+            .iter()
+            .map(|pid| self.task_failure_numbers[*pid])
+            .max()
+            .unwrap_or(0);
+        let mut task_info = create_task_info(executor_id.to_string(), task_id);
+        task_info.global_input_partition_ids = input_partition_ids.clone();
+        task_info.vcores_consumed = vcores_consumed;
+        self.task_infos.push(task_info);
+        TaskDescription {
+            session_id: session_id.to_string(),
+            key: TaskKey {
+                job_id: job_id.clone(),
+                stage_id: self.stage_id,
+                task_id,
+            },
+            stage_attempt_num: self.stage_attempt_num,
+            task_attempt,
+            global_input_partition_ids: input_partition_ids,
+            vcores_consumed,
+            plan: self.plan.clone(),
+            session_config: self.session_config.clone(),
         }
     }
 

@@ -23,8 +23,7 @@
 //!
 //! The `ballista-result-service` binary runs [`serve`] with a configuration
 //! from its command line. Call [`serve`] directly to customize the connections
-//! to executors, as `SchedulerConfig::override_create_grpc_client_endpoint`
-//! does for the scheduler's embedded proxy.
+//! to executors, for example for mTLS.
 
 mod http;
 mod metered;
@@ -72,9 +71,7 @@ pub struct ResultServiceConfig {
     /// [`Self::override_create_grpc_client_endpoint`] setting the TLS
     /// configuration.
     pub use_tls: bool,
-    /// Customizes the endpoint of each connection to an executor, as
-    /// `SchedulerConfig::override_create_grpc_client_endpoint` does for the
-    /// embedded proxy.
+    /// Customizes the endpoint of each connection to an executor.
     pub override_create_grpc_client_endpoint: Option<EndpointOverrideFn>,
 }
 

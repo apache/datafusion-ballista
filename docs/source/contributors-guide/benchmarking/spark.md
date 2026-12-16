@@ -64,6 +64,7 @@ python3 run.py --engine spark
 ```
 
 The settings above are in `benchmarks/cluster/conf/spark.conf`. The driver runs
-`spark/tpcbench.py` in client mode in a Kubernetes Job, and Spark starts the
+[`benchmarks/cluster/spark/tpcbench.py`](https://github.com/apache/datafusion-ballista/blob/main/benchmarks/cluster/spark/tpcbench.py)
+in client mode in a Kubernetes Job, and Spark starts the
 executors with a volume each for shuffle files, from the storage class in
 `cluster.toml`.
