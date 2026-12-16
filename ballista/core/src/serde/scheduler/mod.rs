@@ -16,21 +16,16 @@
 // under the License.
 
 use crate::JobId;
-use crate::error::BallistaError;
 use crate::execution_plans::create_shuffle_path;
 use crate::registry::BallistaFunctionRegistry;
 use crate::serde::protobuf;
-use datafusion::arrow::array::{
-    ArrayBuilder, StructArray, StructBuilder, UInt64Array, UInt64Builder,
-};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::Partitioning;
 use datafusion::prelude::SessionConfig;
 use serde::Serialize;
 use std::fmt::Debug;
 use std::path::PathBuf;
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{fmt, sync::Arc};
 
 /// Conversions from protobuf types to Ballista types.
 pub mod from_proto;
@@ -515,138 +510,6 @@ impl PartitionStats {
             Field::new("num_batches", DataType::UInt64, false),
             Field::new("num_bytes", DataType::UInt64, false),
         ]
-    }
-
-    /// Converts these statistics to an Arrow struct array.
-    pub fn to_arrow_arrayref(self) -> Result<Arc<StructArray>, BallistaError> {
-        let mut field_builders = Vec::new();
-
-        let mut num_rows_builder = UInt64Builder::with_capacity(1);
-        match self.num_rows {
-            Some(n) => num_rows_builder.append_value(n),
-            None => num_rows_builder.append_null(),
-        }
-        field_builders.push(Box::new(num_rows_builder) as Box<dyn ArrayBuilder>);
-
-        let mut num_batches_builder = UInt64Builder::with_capacity(1);
-        match self.num_batches {
-            Some(n) => num_batches_builder.append_value(n),
-            None => num_batches_builder.append_null(),
-        }
-        field_builders.push(Box::new(num_batches_builder) as Box<dyn ArrayBuilder>);
-
-        let mut num_bytes_builder = UInt64Builder::with_capacity(1);
-        match self.num_bytes {
-            Some(n) => num_bytes_builder.append_value(n),
-            None => num_bytes_builder.append_null(),
-        }
-        field_builders.push(Box::new(num_bytes_builder) as Box<dyn ArrayBuilder>);
-
-        let mut struct_builder =
-            StructBuilder::new(self.arrow_struct_fields(), field_builders);
-        struct_builder.append(true);
-        Ok(Arc::new(struct_builder.finish()))
-    }
-
-    /// Creates partition statistics from an Arrow struct array.
-    pub fn from_arrow_struct_array(struct_array: &StructArray) -> PartitionStats {
-        let num_rows = struct_array
-            .column_by_name("num_rows")
-            .expect("from_arrow_struct_array expected a field num_rows")
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .expect("from_arrow_struct_array expected num_rows to be a UInt64Array");
-        let num_batches = struct_array
-            .column_by_name("num_batches")
-            .expect("from_arrow_struct_array expected a field num_batches")
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .expect("from_arrow_struct_array expected num_batches to be a UInt64Array");
-        let num_bytes = struct_array
-            .column_by_name("num_bytes")
-            .expect("from_arrow_struct_array expected a field num_bytes")
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .expect("from_arrow_struct_array expected num_bytes to be a UInt64Array");
-        PartitionStats {
-            num_rows: Some(num_rows.value(0).to_owned()),
-            num_batches: Some(num_batches.value(0).to_owned()),
-            num_bytes: Some(num_bytes.value(0).to_owned()),
-        }
-    }
-}
-
-/// Task that can be sent to an executor to execute one stage of a query and write
-/// results out to disk
-#[derive(Debug, Clone)]
-pub struct ExecutePartition {
-    /// Unique ID representing this query execution
-    pub job_id: JobId,
-    /// Unique ID representing this query stage within the overall query
-    pub stage_id: usize,
-    /// The partitions to execute. The same plan could be sent to multiple executors and each
-    /// executor will execute a range of partitions per QueryStageTask
-    pub partition_id: Vec<usize>,
-    /// The physical plan for this query stage
-    pub plan: Arc<dyn ExecutionPlan>,
-    /// Location of shuffle partitions that this query stage may depend on
-    pub shuffle_locations: HashMap<PartitionId, ExecutorMetadata>,
-    /// Output partitioning for shuffle writes
-    pub output_partitioning: Option<Partitioning>,
-}
-
-impl ExecutePartition {
-    /// Creates a new execute partition task.
-    pub fn new(
-        job_id: JobId,
-        stage_id: usize,
-        partition_id: Vec<usize>,
-        plan: Arc<dyn ExecutionPlan>,
-        shuffle_locations: HashMap<PartitionId, ExecutorMetadata>,
-        output_partitioning: Option<Partitioning>,
-    ) -> Self {
-        Self {
-            job_id,
-            stage_id,
-            partition_id,
-            plan,
-            shuffle_locations,
-            output_partitioning,
-        }
-    }
-
-    /// Returns a unique key string for this partition task.
-    pub fn key(&self) -> String {
-        format!("{}.{}.{:?}", self.job_id, self.stage_id, self.partition_id)
-    }
-}
-
-/// Result of executing a partition, containing the output path and statistics.
-#[derive(Debug)]
-pub struct ExecutePartitionResult {
-    /// Path containing results for this partition.
-    path: String,
-    /// Statistics about the executed partition.
-    stats: PartitionStats,
-}
-
-impl ExecutePartitionResult {
-    /// Creates a new execution result with the given path and statistics.
-    pub fn new(path: &str, stats: PartitionStats) -> Self {
-        Self {
-            path: path.to_owned(),
-            stats,
-        }
-    }
-
-    /// Returns the output file path.
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    /// Returns the partition statistics.
-    pub fn statistics(&self) -> &PartitionStats {
-        &self.stats
     }
 }
 

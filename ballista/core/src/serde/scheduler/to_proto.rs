@@ -16,7 +16,6 @@
 // under the License.
 
 use datafusion::common::hash_utils::RandomState;
-use datafusion::error::DataFusionError;
 use datafusion::physical_plan::metrics::{MetricValue, MetricsSet};
 use std::collections::HashMap;
 use std::convert::TryInto;
@@ -24,14 +23,12 @@ use std::convert::TryInto;
 use crate::error::BallistaError;
 
 use crate::serde::protobuf::{self, NamedPruningMetrics, NamedRatio};
-use datafusion_proto::protobuf as datafusion_protobuf;
 
 use crate::serde::scheduler::{
     Action, ExecutorData, ExecutorEndpoint, ExecutorOperatingSystemSpecification,
     ExecutorSpecification, PartitionId, PartitionLocation, PartitionStats,
     PipelinedPartitionLocation,
 };
-use datafusion::physical_plan::Partitioning;
 use protobuf::{NamedCount, NamedGauge, NamedTime, action::ActionType, operator_metric};
 
 impl TryInto<protobuf::Action> for Action {
@@ -228,31 +225,6 @@ impl Into<protobuf::PartitionStats> for PartitionStats {
             num_batches: self.num_batches.map(|n| n as i64).unwrap_or(none_value),
             num_bytes: self.num_bytes.map(|n| n as i64).unwrap_or(none_value),
         }
-    }
-}
-
-/// Converts a hash partitioning scheme to its protobuf representation.
-///
-/// Returns `None` if the partitioning is not hash-based or if no partitioning is specified.
-pub fn hash_partitioning_to_proto(
-    output_partitioning: Option<&Partitioning>,
-) -> Result<Option<datafusion_protobuf::PhysicalHashRepartition>, BallistaError> {
-    match output_partitioning {
-        Some(Partitioning::Hash(exprs, partition_count)) => {
-            let default_codec =
-                datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec {};
-            Ok(Some(datafusion_protobuf::PhysicalHashRepartition {
-                hash_expr: exprs
-                    .iter()
-                    .map(|expr|datafusion_proto::physical_plan::to_proto::serialize_physical_expr(&expr.clone(), &default_codec))
-                    .collect::<Result<Vec<_>, DataFusionError>>()?,
-                partition_count: *partition_count as u64,
-            }))
-        }
-        None => Ok(None),
-        other => Err(BallistaError::General(format!(
-            "scheduler::to_proto() invalid partitioning for ExecutePartition: {other:?}"
-        ))),
     }
 }
 

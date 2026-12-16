@@ -728,197 +728,6 @@ pub struct PartitionGroup {
 /// Ballista Scheduling
 /// /////////////////////////////////////////////////////////////////////////////////////////////////
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ExecutionGraph {
-    #[prost(string, tag = "1")]
-    pub job_id: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub session_id: ::prost::alloc::string::String,
-    #[prost(message, optional, tag = "3")]
-    pub status: ::core::option::Option<JobStatus>,
-    #[prost(message, repeated, tag = "4")]
-    pub stages: ::prost::alloc::vec::Vec<ExecutionGraphStage>,
-    #[prost(uint64, tag = "5")]
-    pub output_partitions: u64,
-    #[prost(message, repeated, tag = "6")]
-    pub output_locations: ::prost::alloc::vec::Vec<PartitionLocation>,
-    #[prost(string, tag = "7")]
-    pub scheduler_id: ::prost::alloc::string::String,
-    #[prost(message, repeated, tag = "9")]
-    pub failed_attempts: ::prost::alloc::vec::Vec<StageAttempts>,
-    #[prost(string, tag = "10")]
-    pub job_name: ::prost::alloc::string::String,
-    #[prost(uint64, tag = "11")]
-    pub start_time: u64,
-    #[prost(uint64, tag = "12")]
-    pub end_time: u64,
-    #[prost(uint64, tag = "13")]
-    pub queued_at: u64,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct StageAttempts {
-    #[prost(uint32, tag = "1")]
-    pub stage_id: u32,
-    #[prost(uint32, repeated, tag = "2")]
-    pub stage_attempt_num: ::prost::alloc::vec::Vec<u32>,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ExecutionGraphStage {
-    #[prost(oneof = "execution_graph_stage::StageType", tags = "1, 2, 3, 4")]
-    pub stage_type: ::core::option::Option<execution_graph_stage::StageType>,
-}
-/// Nested message and enum types in `ExecutionGraphStage`.
-pub mod execution_graph_stage {
-    #[allow(clippy::all)]
-    #[derive(Clone, PartialEq, ::prost::Oneof)]
-    pub enum StageType {
-        #[prost(message, tag = "1")]
-        UnresolvedStage(super::UnResolvedStage),
-        #[prost(message, tag = "2")]
-        ResolvedStage(super::ResolvedStage),
-        #[prost(message, tag = "3")]
-        SuccessfulStage(super::SuccessfulStage),
-        #[prost(message, tag = "4")]
-        FailedStage(super::FailedStage),
-    }
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct UnResolvedStage {
-    #[prost(uint32, tag = "1")]
-    pub stage_id: u32,
-    #[prost(uint32, repeated, tag = "3")]
-    pub output_links: ::prost::alloc::vec::Vec<u32>,
-    #[prost(message, repeated, tag = "4")]
-    pub inputs: ::prost::alloc::vec::Vec<GraphStageInput>,
-    #[prost(bytes = "vec", tag = "5")]
-    pub plan: ::prost::alloc::vec::Vec<u8>,
-    #[prost(uint32, tag = "6")]
-    pub stage_attempt_num: u32,
-    #[prost(string, repeated, tag = "7")]
-    pub last_attempt_failure_reasons: ::prost::alloc::vec::Vec<
-        ::prost::alloc::string::String,
-    >,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ResolvedStage {
-    #[prost(uint32, tag = "1")]
-    pub stage_id: u32,
-    #[prost(uint32, tag = "2")]
-    pub partitions: u32,
-    #[prost(uint32, repeated, tag = "4")]
-    pub output_links: ::prost::alloc::vec::Vec<u32>,
-    #[prost(message, repeated, tag = "5")]
-    pub inputs: ::prost::alloc::vec::Vec<GraphStageInput>,
-    #[prost(bytes = "vec", tag = "6")]
-    pub plan: ::prost::alloc::vec::Vec<u8>,
-    #[prost(uint32, tag = "7")]
-    pub stage_attempt_num: u32,
-    #[prost(string, repeated, tag = "8")]
-    pub last_attempt_failure_reasons: ::prost::alloc::vec::Vec<
-        ::prost::alloc::string::String,
-    >,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SuccessfulStage {
-    #[prost(uint32, tag = "1")]
-    pub stage_id: u32,
-    #[prost(uint32, tag = "2")]
-    pub partitions: u32,
-    #[prost(uint32, repeated, tag = "4")]
-    pub output_links: ::prost::alloc::vec::Vec<u32>,
-    #[prost(message, repeated, tag = "5")]
-    pub inputs: ::prost::alloc::vec::Vec<GraphStageInput>,
-    #[prost(bytes = "vec", tag = "6")]
-    pub plan: ::prost::alloc::vec::Vec<u8>,
-    #[prost(message, repeated, tag = "7")]
-    pub task_infos: ::prost::alloc::vec::Vec<TaskInfo>,
-    #[prost(message, repeated, tag = "8")]
-    pub stage_metrics: ::prost::alloc::vec::Vec<OperatorMetricsSet>,
-    #[prost(uint32, tag = "9")]
-    pub stage_attempt_num: u32,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct FailedStage {
-    #[prost(uint32, tag = "1")]
-    pub stage_id: u32,
-    #[prost(uint32, tag = "2")]
-    pub partitions: u32,
-    #[prost(uint32, repeated, tag = "4")]
-    pub output_links: ::prost::alloc::vec::Vec<u32>,
-    #[prost(bytes = "vec", tag = "5")]
-    pub plan: ::prost::alloc::vec::Vec<u8>,
-    #[prost(message, repeated, tag = "6")]
-    pub task_infos: ::prost::alloc::vec::Vec<TaskInfo>,
-    #[prost(message, repeated, tag = "7")]
-    pub stage_metrics: ::prost::alloc::vec::Vec<OperatorMetricsSet>,
-    #[prost(string, tag = "8")]
-    pub error_message: ::prost::alloc::string::String,
-    #[prost(uint32, tag = "9")]
-    pub stage_attempt_num: u32,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct TaskInfo {
-    #[prost(uint32, tag = "1")]
-    pub task_id: u32,
-    #[prost(uint32, tag = "2")]
-    pub partition_id: u32,
-    /// Scheduler schedule time
-    #[prost(uint64, tag = "3")]
-    pub scheduled_time: u64,
-    /// Scheduler launch time
-    #[prost(uint64, tag = "4")]
-    pub launch_time: u64,
-    /// The time the Executor start to run the task
-    #[prost(uint64, tag = "5")]
-    pub start_exec_time: u64,
-    /// The time the Executor finish the task
-    #[prost(uint64, tag = "6")]
-    pub end_exec_time: u64,
-    /// Scheduler side finish time
-    #[prost(uint64, tag = "7")]
-    pub finish_time: u64,
-    #[prost(oneof = "task_info::Status", tags = "8, 9, 10")]
-    pub status: ::core::option::Option<task_info::Status>,
-}
-/// Nested message and enum types in `TaskInfo`.
-pub mod task_info {
-    #[allow(clippy::all)]
-    #[derive(Clone, PartialEq, ::prost::Oneof)]
-    pub enum Status {
-        #[prost(message, tag = "8")]
-        Running(super::RunningTask),
-        #[prost(message, tag = "9")]
-        Failed(super::FailedTask),
-        #[prost(message, tag = "10")]
-        Successful(super::SuccessfulTask),
-    }
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GraphStageInput {
-    #[prost(uint32, tag = "1")]
-    pub stage_id: u32,
-    #[prost(message, repeated, tag = "2")]
-    pub partition_locations: ::prost::alloc::vec::Vec<TaskInputPartitions>,
-    #[prost(bool, tag = "3")]
-    pub complete: bool,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct TaskInputPartitions {
-    #[prost(uint32, tag = "1")]
-    pub partition: u32,
-    #[prost(message, repeated, tag = "2")]
-    pub partition_location: ::prost::alloc::vec::Vec<PartitionLocation>,
-}
-#[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct KeyValuePair {
     #[prost(string, tag = "1")]
@@ -947,26 +756,6 @@ pub mod action {
         #[prost(message, tag = "4")]
         FetchPipelinedPartition(super::FetchPipelinedPartition),
     }
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ExecutePartition {
-    #[prost(string, tag = "1")]
-    pub job_id: ::prost::alloc::string::String,
-    #[prost(uint32, tag = "2")]
-    pub stage_id: u32,
-    #[prost(uint32, repeated, tag = "3")]
-    pub partition_id: ::prost::alloc::vec::Vec<u32>,
-    #[prost(message, optional, tag = "4")]
-    pub plan: ::core::option::Option<::datafusion_proto::protobuf::PhysicalPlanNode>,
-    /// The task could need to read partitions from other executors
-    #[prost(message, repeated, tag = "5")]
-    pub partition_location: ::prost::alloc::vec::Vec<PartitionLocation>,
-    /// Output partition for shuffle writer
-    #[prost(message, optional, tag = "6")]
-    pub output_partitioning: ::core::option::Option<
-        ::datafusion_proto::protobuf::PhysicalHashRepartition,
-    >,
 }
 /// A half-open byte range of a file: `[offset, offset + length)`.
 #[allow(clippy::all)]
@@ -1389,12 +1178,6 @@ pub struct AvailableVcores {
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ExecutorVcores {
-    #[prost(message, repeated, tag = "1")]
-    pub vcores: ::prost::alloc::vec::Vec<AvailableVcores>,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExecutorData {
     #[prost(string, tag = "1")]
     pub executor_id: ::prost::alloc::string::String,
@@ -1736,14 +1519,6 @@ pub struct MultiTaskDefinition {
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct JobSessionConfig {
-    #[prost(string, tag = "1")]
-    pub session_id: ::prost::alloc::string::String,
-    #[prost(message, repeated, tag = "2")]
-    pub configs: ::prost::alloc::vec::Vec<KeyValuePair>,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PollWorkResult {
     #[prost(message, repeated, tag = "1")]
     pub tasks: ::prost::alloc::vec::Vec<TaskDefinition>,
@@ -1870,20 +1645,6 @@ pub struct CreateUpdateSessionResult {
     pub session_id: ::prost::alloc::string::String,
 }
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct UpdateSessionParams {
-    #[prost(string, tag = "1")]
-    pub session_id: ::prost::alloc::string::String,
-    #[prost(message, repeated, tag = "2")]
-    pub settings: ::prost::alloc::vec::Vec<KeyValuePair>,
-}
-#[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct UpdateSessionResult {
-    #[prost(bool, tag = "1")]
-    pub success: bool,
-}
-#[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RemoveSessionParams {
     #[prost(string, tag = "1")]
@@ -1894,12 +1655,6 @@ pub struct RemoveSessionParams {
 pub struct RemoveSessionResult {
     #[prost(bool, tag = "1")]
     pub success: bool,
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct ExecuteSqlParams {
-    #[prost(string, tag = "1")]
-    pub sql: ::prost::alloc::string::String,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -2081,12 +1836,6 @@ pub mod get_job_status_result {
         #[prost(string, tag = "3")]
         External(::prost::alloc::string::String),
     }
-}
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct FilePartitionMetadata {
-    #[prost(string, repeated, tag = "1")]
-    pub filename: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
