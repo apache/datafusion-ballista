@@ -58,6 +58,10 @@ pub trait AdaptiveRules: Debug + Send + Sync {
     /// branch without an exchange above it. When the union's stage is split
     /// between tasks, the scheduler can't restrict that branch and fails the
     /// task.
+    ///
+    /// Called again for every copy the scheduler makes of a running job, with
+    /// the copy's own `plan_ids`. A rule that keeps state between replans
+    /// starts the copy without the job's.
     fn replan_rules(&self, _plan_ids: Arc<AtomicUsize>) -> Vec<AdaptiveRule> {
         vec![]
     }
