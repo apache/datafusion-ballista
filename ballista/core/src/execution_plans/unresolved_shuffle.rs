@@ -21,7 +21,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::TaskContext;
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream,
@@ -144,6 +144,33 @@ impl UnresolvedShuffleExec {
             properties,
         }
     }
+
+    /// Advertise the ordering this node's data will have once it is replaced by
+    /// a `ShuffleReaderExec`.
+    ///
+    /// Only a one-to-one read preserves the upstream partitioning, so a
+    /// broadcast or coalesced node concatenates several sources per output
+    /// partition and cannot claim any ordering; the request is ignored for
+    /// them. Callers pass `None` when the producing stage did not guarantee an
+    /// ordering (for example a repartitioning writer).
+    pub fn with_output_ordering(mut self, ordering: Option<LexOrdering>) -> Self {
+        let Some(ordering) = ordering else {
+            return self;
+        };
+        if self.broadcast || self.coalesce.is_some() {
+            return self;
+        }
+        self.properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new_with_orderings(
+                self.schema.clone(),
+                vec![ordering],
+            ),
+            self.properties.partitioning.clone(),
+            datafusion::physical_plan::execution_plan::EmissionType::Incremental,
+            datafusion::physical_plan::execution_plan::Boundedness::Bounded,
+        ));
+        self
+    }
 }
 
 impl DisplayAs for UnresolvedShuffleExec {
@@ -245,6 +272,55 @@ mod tests {
     use super::*;
     use crate::execution_plans::PartitionGroup;
     use crate::execution_plans::test_util::int32_schema;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+
+    fn int32_ordering() -> LexOrdering {
+        LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(Column::new(
+            "a", 0,
+        )))])
+        .unwrap()
+    }
+
+    #[test]
+    fn with_output_ordering_sets_ordering_on_one_to_one_node() {
+        let ordering = int32_ordering();
+        let exec = UnresolvedShuffleExec::new(
+            1,
+            int32_schema(),
+            Partitioning::UnknownPartitioning(2),
+        )
+        .with_output_ordering(Some(ordering.clone()));
+        assert_eq!(exec.properties().output_ordering(), Some(&ordering));
+    }
+
+    #[test]
+    fn broadcast_and_coalesced_nodes_ignore_output_ordering() {
+        let ordering = int32_ordering();
+        let broadcast = UnresolvedShuffleExec::new_broadcast(1, int32_schema(), 2)
+            .with_output_ordering(Some(ordering.clone()));
+        assert_eq!(broadcast.properties().output_ordering(), None);
+
+        let coalesce = CoalescePlan {
+            upstream_partition_count: 2,
+            groups: vec![
+                PartitionGroup {
+                    upstream_indices: vec![0],
+                },
+                PartitionGroup {
+                    upstream_indices: vec![1],
+                },
+            ],
+        };
+        let coalesced = UnresolvedShuffleExec::new_coalesced(
+            1,
+            int32_schema(),
+            Partitioning::UnknownPartitioning(2),
+            coalesce,
+        )
+        .with_output_ordering(Some(ordering));
+        assert_eq!(coalesced.properties().output_ordering(), None);
+    }
 
     #[tokio::test]
     async fn test_unresolved_shuffle_exec_display_with_coalesce_renders_k_of_m() {
