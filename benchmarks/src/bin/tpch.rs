@@ -380,7 +380,6 @@ fn select_queries(query: Option<usize>, skip: &[usize]) -> Result<Vec<usize>> {
     Ok(selected)
 }
 
-#[allow(clippy::await_holding_lock)]
 async fn benchmark_datafusion(opt: DataFusionBenchmarkOpt) -> Result<Vec<RecordBatch>> {
     println!("Running benchmarks with the following options: {opt:?}");
     let config = SessionConfig::new()

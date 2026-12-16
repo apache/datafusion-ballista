@@ -78,7 +78,6 @@ pub struct ExecutorResponse {
 
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
-#[allow(clippy::enum_variant_names)]
 pub enum ExecutorMetricResponse {
     AvailableMemory(u64),
     TotalMemory(u64),

@@ -292,7 +292,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
     /// Then we will also save it to the active execution graph
     ///
     /// Shared entry point for logical and physical submissions.
-    #[allow(clippy::too_many_arguments)]
     pub async fn submit_plan(
         &self,
         job_id: &JobId,
@@ -465,7 +464,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
     }
 
     /// Submit a logical plan for distributed execution.
-    #[allow(clippy::too_many_arguments)]
     pub async fn submit_job(
         &self,
         job_id: &JobId,
@@ -490,7 +488,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
     /// goes through adaptive query planning (AQE) when
     /// `ballista.planner.adaptive.enabled` is set, and through the static
     /// distributed planner otherwise, like a logical submission.
-    #[allow(clippy::too_many_arguments)]
     pub async fn submit_physical_plan(
         &self,
         job_id: &JobId,
@@ -1097,7 +1094,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
     /// each task's plan is different.
     ///
     /// Fails if the plan holds a leaf that cannot be restricted to the slice.
-    #[allow(dead_code)]
     pub fn prepare_task_definition(
         &self,
         task: TaskDescription,
@@ -1188,7 +1184,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         Ok((unprepared_jobs, rejected_jobs))
     }
 
-    #[allow(dead_code)]
     /// Emit one `MultiTaskDefinition` per task. Previously grouped multiple
     /// tasks under one shared plan; now each task's plan is uniquely restricted
     /// to its assigned partition slice so we can't share encoding.

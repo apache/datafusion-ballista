@@ -20,12 +20,6 @@
 //! This module provides the `Config` struct which captures all command-line
 //! arguments for configuring an executor instance.
 
-//
-// configure me does not follow clippy spec
-// we need to replace it with some other library
-// as mentioned in https://github.com/apache/datafusion-ballista/issues/1271
-//
-#![allow(clippy::uninlined_format_args, clippy::unused_unit)]
 use ballista_core::{error::BallistaError, ids::new_instance_id};
 
 use crate::executor_process::ExecutorProcessConfig;
