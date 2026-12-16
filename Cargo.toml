@@ -85,7 +85,7 @@ tonic-prost = { version = "0.14" }
 tonic-prost-build = { version = "0.14" }
 tracing = "0.1"
 tracing-appender = "0.2.2"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
 
 async-trait = { version = "0.1" }
 axum = "0.8.9"

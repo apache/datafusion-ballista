@@ -52,6 +52,8 @@ async fn inner() -> ballista_core::error::Result<()> {
         .with_ansi(false)
         .with_thread_names(opt.print_thread_info)
         .with_thread_ids(opt.print_thread_info)
+        // A failed log write (for example to a full disk) must not panic.
+        .log_internal_errors(false)
         .with_writer(io::stdout)
         .with_env_filter(log_filter);
 
