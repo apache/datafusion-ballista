@@ -118,7 +118,7 @@ pub struct AdaptivePlanner {
     /// The plan id generator of the default rules and the embedder's, or
     /// `None` for a planner given its rules by
     /// [`Self::try_new_with_optimizers`].
-    plan_id_generator: Option<Arc<AtomicUsize>>,
+    pub(super) plan_id_generator: Option<Arc<AtomicUsize>>,
 }
 
 impl Debug for AdaptivePlanner {
