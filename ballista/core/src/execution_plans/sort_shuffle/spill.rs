@@ -30,6 +30,7 @@
 //! (about 0.3-0.7 MB each for zstd, outside the memory pool) for every output
 //! partition until the task finishes.
 
+use super::buffer::batch_used_bytes;
 use crate::JobId;
 use crate::error::{BallistaError, Result};
 use crate::utils::create_write_options;
@@ -45,8 +46,8 @@ use std::path::PathBuf;
 
 /// Batch, row and byte counts for rows written as IPC.
 ///
-/// `num_bytes` is the Arrow in-memory size of each batch
-/// (`RecordBatch::get_array_memory_size`), not the encoded size.
+/// `num_bytes` is what each batch's values take in memory
+/// (`batch_used_bytes`), not counting unused capacity, nor the encoded size.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct EncodedStats {
     pub(super) num_batches: u64,
@@ -79,7 +80,7 @@ pub(super) fn write_ipc_stream<W: Write>(
         let batch = batch?;
         stats.num_batches += 1;
         stats.num_rows += batch.num_rows() as u64;
-        stats.num_bytes += batch.get_array_memory_size() as u64;
+        stats.num_bytes += batch_used_bytes(&batch) as u64;
         writer.write(&batch)?;
     }
     Ok((writer.into_inner()?, stats))
@@ -156,8 +157,8 @@ impl SpillManager {
     /// for a given `partition_id` creates. The writer is finished and dropped
     /// before returning.
     ///
-    /// Returns `(batches, bytes)` written, with bytes estimated from each
-    /// batch's array memory size.
+    /// Returns `(batches, bytes)` written, with bytes counting what each
+    /// batch's values take in memory (`batch_used_bytes`).
     pub fn spill_batches(
         &mut self,
         partition_id: usize,
@@ -243,9 +244,9 @@ impl SpillManager {
     /// Returns `(batches, rows, bytes)` spilled for the given partition, or
     /// `(0, 0, 0)` if the partition never spilled.
     ///
-    /// The `bytes` value is the Arrow in-memory buffer size of each batch
-    /// at the time of the spill call (`RecordBatch::get_array_memory_size`).
-    /// It is **not** the compressed on-disk size.
+    /// The `bytes` value is what each batch's values take in memory
+    /// (`batch_used_bytes`), not counting unused capacity. It is **not** the
+    /// compressed on-disk size.
     pub fn partition_stats(&self, partition_id: usize) -> (u64, u64, u64) {
         let stats = self
             .partition_counters
