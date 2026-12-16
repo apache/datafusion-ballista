@@ -26,17 +26,17 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=3f0bb95a" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
@@ -300,6 +300,7 @@
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Upgrade Guides</span></p>
 <ul class="nav bd-sidenav">
 <li class="toctree-l1 has-children"><a class="reference internal" href="../upgrading/index.html">Upgrade Guides</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../upgrading/57.0.0.html">Ballista 57.0.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../upgrading/56.0.0.html">Ballista 56.0.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../upgrading/55.0.0.html">Ballista 55.0.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../upgrading/54.0.0.html">Ballista 54.0.0</a></li>
@@ -448,9 +449,7 @@ catalog). The scheduler logs a warning at startup when this is the case.</p>
 executor address the scheduler should fetch a partition from, and the scheduler
 does not verify that the address belongs to the cluster. A client that forges a
 ticket can make the scheduler open a gRPC connection to an arbitrary host and
-relay the response. This is a property of the existing Flight result proxy
-rather than of Flight SQL, but enabling Flight SQL is what makes the port
-something you would otherwise consider exposing.</p>
+relay the response.</p>
 <p>Do not expose the port outside a trusted network. See
 <a class="reference internal" href="#authentication"><span class="xref myst">Authentication</span></a> below.</p>
 </div>
@@ -584,10 +583,9 @@ send the returned bearer token on every Flight SQL request; each handshake gets
 its own Ballista session, so catalogs, prepared statements, and result tickets
 are no longer shared.</p>
 <p>An authenticator gives each client a session of its own. It is not a security
-boundary for the cluster: the same port also serves the scheduler’s gRPC API,
-the REST API (with the <code class="docutils literal notranslate"><span class="pre">rest-api</span></code> feature), and Ballista’s own partition-fetch
-tickets, none of which check a token. Keep the port on a trusted network even
-with an authenticator installed.</p>
+boundary for the cluster: the same port also serves the scheduler’s gRPC API
+and the REST API (with the <code class="docutils literal notranslate"><span class="pre">rest-api</span></code> feature), neither of which checks a token.
+Keep the port on a trusted network even with an authenticator installed.</p>
 <p>Alternatively, terminate authentication in a Tonic interceptor or a proxy in
 front of the scheduler and leave the frontend as-is.</p>
 </section>
@@ -732,8 +730,8 @@ relationships will show none.</p></li>
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
 <!-- Based on pydata_sphinx_theme/footer.html -->
 <footer class="footer mt-5 mt-md-0">
