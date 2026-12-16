@@ -29,7 +29,7 @@
 //! ```
 //!
 //! These are the scenarios that genuinely need a cluster — real pod lifecycle,
-//! rescheduling, and the port-forward/flight-proxy path — rather than the
+//! rescheduling, and the port-forward/result-service path — rather than the
 //! fault-injection scenarios in `ha.rs`, which are backend-agnostic and stay on
 //! the fast process harness. Which planner each scenario runs under mirrors
 //! `ha.rs`: both AQE settings only where the planner changes the code path.
@@ -37,7 +37,6 @@
 
 use std::time::{Duration, Instant};
 
-use chaos_testing::fetch::ResultFetch;
 use chaos_testing::fixture::{Fixture, query};
 use chaos_testing::k8s::{K8sCluster, KillMode};
 use datafusion::arrow::util::pretty::pretty_format_batches;
@@ -69,16 +68,14 @@ struct K8sRun {
 }
 
 impl K8sRun {
-    /// Deploy a cluster of `executors` that fetches results via `result_fetch`,
-    /// write the fixture into the shared mount, and connect a client with AQE
-    /// set to `aqe`. Executor pods use the default (realistic)
-    /// graceful-shutdown window.
-    async fn start(aqe: bool, executors: usize, result_fetch: ResultFetch) -> Self {
+    /// Deploy a cluster of `executors`, write the fixture into the shared
+    /// mount, and connect a client with AQE set to `aqe`. Executor pods use the
+    /// default (realistic) graceful-shutdown window.
+    async fn start(aqe: bool, executors: usize) -> Self {
         Self::start_with_executor_grace(
             aqe,
             executors,
             chaos_testing::k8s::DEFAULT_EXECUTOR_GRACE_SECONDS,
-            result_fetch,
         )
         .await
     }
@@ -90,15 +87,11 @@ impl K8sRun {
         aqe: bool,
         executors: usize,
         executor_grace_seconds: u64,
-        result_fetch: ResultFetch,
     ) -> Self {
-        let cluster = K8sCluster::start_with_executor_grace(
-            executors,
-            executor_grace_seconds,
-            result_fetch,
-        )
-        .await
-        .expect("kind cluster must start");
+        let cluster =
+            K8sCluster::start_with_executor_grace(executors, executor_grace_seconds)
+                .await
+                .expect("kind cluster must start");
 
         // Written into the shared mount, so the scheduler and executor pods see it.
         let fixture = Fixture::write(cluster.shared_dir())
@@ -136,8 +129,8 @@ impl K8sRun {
 /// plain local DataFusion. Exercises the whole path — client → scheduler → pods
 /// → shuffle → result — with the fixture shared through the `hostPath` mount.
 ///
-/// Single planner: the wiring this smoke-tests (mount, port-forward, flight
-/// proxy, shuffle) does not vary by planner, so there is nothing to gain from
+/// Single planner: the wiring this smoke-tests (mount, port-forwards, result
+/// service, shuffle) does not vary by planner, so there is nothing to gain from
 /// running it under both.
 #[tokio::test]
 async fn baseline_matches_local_datafusion_on_k8s() {
@@ -145,7 +138,7 @@ async fn baseline_matches_local_datafusion_on_k8s() {
         return;
     }
 
-    let run = K8sRun::start(false, 2, ResultFetch::ResultService).await;
+    let run = K8sRun::start(false, 2).await;
     let expected = run.local_baseline().await;
     let actual = run
         .sql(Fixture::baseline_query())
@@ -177,13 +170,10 @@ async fn baseline_matches_local_datafusion_on_k8s() {
 /// failure that removed the last executor without arming the grace timer), so
 /// the planner genuinely changes the code path here.
 #[rstest]
-#[case::aqe_off(false, ResultFetch::ResultService)]
-#[case::aqe_on(true, ResultFetch::SchedulerProxy)]
+#[case::aqe_off(false)]
+#[case::aqe_on(true)]
 #[tokio::test]
-async fn killing_every_executor_terminates_the_job_on_k8s(
-    #[case] aqe: bool,
-    #[case] result_fetch: ResultFetch,
-) {
+async fn killing_every_executor_terminates_the_job_on_k8s(#[case] aqe: bool) {
     if !kind_backend_selected() {
         return;
     }
@@ -194,7 +184,6 @@ async fn killing_every_executor_terminates_the_job_on_k8s(
         aqe,
         2,
         chaos_testing::k8s::ABRUPT_EXECUTOR_GRACE_SECONDS,
-        result_fetch,
     )
     .await;
     // Per-batch delay long enough that a task is still running when the SIGKILL
@@ -290,7 +279,6 @@ async fn restarted_executor_rejoins_and_serves_queries_on_k8s() {
         false,
         2,
         chaos_testing::k8s::ABRUPT_EXECUTOR_GRACE_SECONDS,
-        ResultFetch::SchedulerProxy,
     )
     .await;
     let expected = run.local_baseline().await;
@@ -374,7 +362,6 @@ async fn cache_holder_killed_mid_read_is_recovered_on_k8s() {
         false,
         2,
         chaos_testing::k8s::ABRUPT_EXECUTOR_GRACE_SECONDS,
-        ResultFetch::SchedulerProxy,
     )
     .await;
     let expected = run.fixture.local_sql(Fixture::partial_reduce_query()).await;

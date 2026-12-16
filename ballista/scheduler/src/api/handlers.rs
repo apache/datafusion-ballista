@@ -56,7 +56,6 @@ pub struct SchedulerStateResponse {
     pub scheduling_policy: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub advertise_flight_endpoint: Option<String>,
-    pub enable_embedded_flight_proxy: bool,
 }
 
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
@@ -205,10 +204,6 @@ pub async fn get_scheduler_state<
             .config
             .advertise_flight_endpoint
             .clone(),
-        enable_embedded_flight_proxy: data_server
-            .state
-            .config
-            .enable_embedded_flight_proxy,
     };
     Json(response)
 }
@@ -720,8 +715,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // Still covers the deprecated embedded-proxy flag until it is removed.
-    #[allow(deprecated)]
     async fn scheduler_state_reflects_server_configuration() {
         use crate::config::SchedulerConfig;
         use crate::test_utils::{test_cluster_context, test_scheduler_server_uninit};
@@ -731,8 +724,7 @@ mod tests {
 
         let config = SchedulerConfig::default()
             .with_scheduler_id("scheduler-a")
-            .with_advertise_flight_endpoint(Some("flight.example.com:50055".into()))
-            .with_enable_embedded_flight_proxy(true);
+            .with_advertise_flight_endpoint(Some("flight.example.com:50055".into()));
         let expected_scheduling_policy = config.scheduling_policy.to_string();
         let server: Arc<SchedulerServer<LogicalPlanNode, PhysicalPlanNode>> =
             Arc::new(test_scheduler_server_uninit(test_cluster_context(), config));
@@ -754,7 +746,6 @@ mod tests {
             body["advertise_flight_endpoint"],
             "flight.example.com:50055"
         );
-        assert_eq!(body["enable_embedded_flight_proxy"], true);
     }
 
     mod get_webtui {

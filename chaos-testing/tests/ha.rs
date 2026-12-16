@@ -478,15 +478,15 @@ async fn final_results_survive_sigterm() {
 }
 
 /// Scenario I: SIGTERM the scheduler while a client is fetching final results
-/// through its embedded Flight proxy.
+/// through the result service.
 ///
-/// Receiving the first batch means the client is mid-fetch through the
-/// scheduler's proxy. Graceful scheduler shutdown must let that fetch finish
-/// before the scheduler exits, instead of severing it immediately.
+/// Receiving the first batch means the client is mid-fetch. The fetch doesn't
+/// go through the scheduler, so the scheduler's shutdown must not cut it
+/// short.
 #[tokio::test]
 async fn scheduler_final_results_survive_sigterm() {
     let mut run =
-        ChaosRun::start_with_result_fetch(false, 1, ResultFetch::SchedulerProxy).await;
+        ChaosRun::start_with_result_fetch(false, 1, ResultFetch::ResultService).await;
     let ctx = run.clone_ctx();
     let config = ctx
         .copied_config()

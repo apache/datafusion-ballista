@@ -16,7 +16,6 @@
 // under the License.
 
 use crate::api::SchedulerErrorResponse;
-use ballista_core::flight_proxy_service::BallistaFlightProxyService;
 
 #[cfg(feature = "rest-api")]
 use crate::api::get_routes;
@@ -28,10 +27,12 @@ use crate::metrics::default_metrics_collector;
 use crate::scheduler_server::SchedulerServer;
 #[cfg(feature = "keda-scaler")]
 use crate::scheduler_server::externalscaler::external_scaler_server::ExternalScalerServer;
+#[cfg(feature = "flight-sql")]
 use arrow_flight::flight_service_server::FlightServiceServer;
 use axum::serve::ListenerExt;
 use ballista_core::BALLISTA_VERSION;
 use ballista_core::error::BallistaError;
+#[cfg(feature = "flight-sql")]
 use ballista_core::extension::BallistaConfigGrpcEndpoint;
 use ballista_core::serde::protobuf::scheduler_grpc_server::SchedulerGrpcServer;
 use ballista_core::serde::{
@@ -148,36 +149,29 @@ pub async fn start_grpc_service_with_listener<
     let mut tonic_builder = RoutesBuilder::default();
     tonic_builder.add_service(scheduler_grpc_server);
 
-    let max_decoding = config.grpc_server_max_decoding_message_size as usize;
-    let max_encoding = config.grpc_server_max_encoding_message_size as usize;
-
-    // Wrap the endpoint override function in BallistaConfigGrpcEndpoint
-    let customize_endpoint = config
-        .override_create_grpc_client_endpoint
-        .clone()
-        .map(|f| Arc::new(BallistaConfigGrpcEndpoint::new(f)));
-
-    // These sizes configure the proxy's own client to the executors.
-    let flight_proxy = BallistaFlightProxyService::new(
-        max_decoding,
-        max_encoding,
-        config.use_tls,
-        customize_endpoint,
-    );
-
     let scheduler = Arc::new(scheduler);
 
-    // The Flight SQL frontend and the standalone proxy both serve
-    // `arrow.flight.protocol.FlightService`, so at most one can be mounted.
-    // The frontend subsumes the proxy: its `do_get_fallback` forwards Ballista's
-    // own partition-fetch tickets, so Ballista clients keep working either way.
-    let flight_sql_enabled = config.flight_sql_enabled();
-
     #[cfg(feature = "flight-sql")]
-    if flight_sql_enabled {
+    if config.flight_sql_enabled() {
+        let max_decoding = config.grpc_server_max_decoding_message_size as usize;
+        let max_encoding = config.grpc_server_max_encoding_message_size as usize;
+
+        let customize_endpoint = config
+            .override_create_grpc_client_endpoint
+            .clone()
+            .map(|f| Arc::new(BallistaConfigGrpcEndpoint::new(f)));
+
+        // These sizes configure the frontend's own client to the executors.
+        let partitions = ballista_core::serving::ForwardingBackend::new(
+            max_decoding,
+            max_encoding,
+            config.use_tls,
+            customize_endpoint,
+        );
+
         let mut flight_sql = ballista_flight_sql::BallistaFlightSqlService::new(
             scheduler.clone(),
-            flight_proxy.clone(),
+            partitions,
         );
 
         if let Some(authenticator) = config.override_flight_sql_authenticator.clone() {
@@ -197,29 +191,6 @@ pub async fn start_grpc_service_with_listener<
         info!("Adding Arrow Flight SQL service on scheduler");
         tonic_builder.add_service(
             FlightServiceServer::new(flight_sql)
-                .max_decoding_message_size(max_decoding)
-                .max_encoding_message_size(max_encoding),
-        );
-    }
-
-    #[allow(deprecated)]
-    let enable_embedded_flight_proxy = config.enable_embedded_flight_proxy;
-
-    // Warn even when the Flight SQL frontend is mounted in its place: the flag
-    // still makes the scheduler advertise itself to clients as the proxy.
-    if enable_embedded_flight_proxy {
-        log::warn!(
-            "enable_embedded_flight_proxy is deprecated and will be removed in \
-             57.0.0: it puts result traffic on the scheduler. Run \
-             ballista-result-service and point advertise_flight_endpoint at it \
-             instead."
-        );
-    }
-
-    if !flight_sql_enabled && enable_embedded_flight_proxy {
-        info!("Adding embedded flight proxy service on scheduler");
-        tonic_builder.add_service(
-            FlightServiceServer::new(flight_proxy)
                 .max_decoding_message_size(max_decoding)
                 .max_encoding_message_size(max_encoding),
         );
@@ -307,7 +278,7 @@ pub async fn start_server(
 /// The scheduler stops taking new jobs and fails `/readyz`, while it keeps
 /// serving executors and clients so the jobs it has can finish. Then it stops
 /// accepting connections and waits for in-flight requests and streams
-/// (including the embedded Flight proxy, when enabled) to drain. The whole
+/// (including Flight SQL result streams, when enabled) to drain. The whole
 /// shutdown is bounded by [`SchedulerConfig::graceful_shutdown_timeout_seconds`],
 /// so a stalled job or client can't hang it forever, and a second `shutdown`
 /// ends it at once with an error.
@@ -315,11 +286,10 @@ pub async fn start_server(
 /// # Results
 ///
 /// Once the scheduler has no jobs left it closes its connections, including
-/// those of result fetches through the deprecated embedded Flight proxy or
-/// Flight SQL. Other schedulers behind the same Service serve such fetches,
-/// because the tickets carry everything needed to fetch the partition, and the
-/// result service doesn't involve the scheduler at all. A job's status is kept
-/// only by the scheduler that ran it.
+/// those of result fetches through Flight SQL. Other schedulers behind the same
+/// Service serve such fetches, because the tickets carry everything needed to
+/// fetch the partition, and the result service doesn't involve the scheduler at
+/// all. A job's status is kept only by the scheduler that ran it.
 pub async fn start_server_with_shutdown<Signal: Future>(
     cluster: BallistaCluster,
     address: SocketAddr,
