@@ -129,6 +129,7 @@ use ballista_core::execution_plans::{
 };
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
 #[allow(deprecated)]
 use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
@@ -144,7 +145,6 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use log::debug;
 
 use crate::state::aqe::adaptive_rules::AdaptiveRules;
@@ -285,7 +285,7 @@ impl PhysicalOptimizerRule for CoalescePartitionsRule {
         // coalesced reader can't merge (see module docs).
         if leaves
             .iter()
-            .any(|arc| as_exchange(arc).input().output_ordering().is_some())
+            .any(|arc| as_exchange(arc).input_ordering().is_some())
         {
             debug!("[coalesce-rule] sorted leaf present; bail entire group");
             return Ok(plan);
