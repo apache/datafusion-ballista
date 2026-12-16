@@ -1519,14 +1519,12 @@ class JobStatus(_message.Message):
     def __init__(self, job_id: _Optional[str] = ..., job_name: _Optional[str] = ..., queued: _Optional[_Union[QueuedJob, _Mapping]] = ..., running: _Optional[_Union[RunningJob, _Mapping]] = ..., failed: _Optional[_Union[FailedJob, _Mapping]] = ..., successful: _Optional[_Union[SuccessfulJob, _Mapping]] = ...) -> None: ...
 
 class GetJobStatusResult(_message.Message):
-    __slots__ = ("status", "local", "external")
+    __slots__ = ("status", "flight_endpoint")
     STATUS_FIELD_NUMBER: _ClassVar[int]
-    LOCAL_FIELD_NUMBER: _ClassVar[int]
-    EXTERNAL_FIELD_NUMBER: _ClassVar[int]
+    FLIGHT_ENDPOINT_FIELD_NUMBER: _ClassVar[int]
     status: JobStatus
-    local: bool
-    external: str
-    def __init__(self, status: _Optional[_Union[JobStatus, _Mapping]] = ..., local: _Optional[bool] = ..., external: _Optional[str] = ...) -> None: ...
+    flight_endpoint: str
+    def __init__(self, status: _Optional[_Union[JobStatus, _Mapping]] = ..., flight_endpoint: _Optional[str] = ...) -> None: ...
 
 class FilePartitionMetadata(_message.Message):
     __slots__ = ("filename",)

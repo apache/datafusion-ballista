@@ -34,11 +34,10 @@
 //! re-mounts the same directory, so the fixture survives executor kills.
 //!
 //! The harness process runs outside the cluster, so it reaches the scheduler's
-//! gRPC + REST (both on one port) through a `kubectl port-forward`. Each
-//! cluster fetches results either through a result service pod, reached through
-//! a second port-forward that the scheduler advertises, or through the
-//! scheduler's embedded proxy, as the scenario chooses (see [`crate::fetch`]).
-//! Either way the client never contacts executor pod IPs directly.
+//! gRPC + REST (both on one port) through a `kubectl port-forward`. Clients
+//! fetch results through a result service pod, reached through a second
+//! port-forward that the scheduler advertises, so they never contact executor
+//! pod IPs directly.
 //!
 //! This backend shells out to `kubectl`; it assumes a `kind` cluster already
 //! exists, `kubectl` is on `PATH` pointed at it, and the chaos image has been
@@ -130,8 +129,7 @@ pub struct K8sCluster {
     namespace: String,
     scheduler_local_port: u16,
     port_forward: PortForward,
-    result_service_forward: Option<PortForward>,
-    result_fetch: ResultFetch,
+    result_service_forward: PortForward,
     shared_dir: PathBuf,
     /// REST-polling client, owned per cluster so its connection pool lives on
     /// this test's runtime (see [`crate::rest`]).
@@ -139,25 +137,16 @@ pub struct K8sCluster {
 }
 
 impl K8sCluster {
-    /// Deploy a scheduler + `executors` executor pods, plus a result service
-    /// when that is the chosen fetch mode, wait until all executors have
-    /// registered, and open port-forwards to the scheduler and any result
-    /// service.
+    /// Deploy a scheduler, a result service and `executors` executor pods, wait
+    /// until all executors have registered, and open port-forwards to the
+    /// scheduler and the result service.
     ///
     /// The executor pods use a realistic graceful-shutdown window
     /// ([`DEFAULT_EXECUTOR_GRACE_SECONDS`]). A scenario that needs an *abrupt*
     /// kill — the kubelet SIGKILLing an executor before it can drain in-flight
     /// tasks — should use [`Self::start_with_executor_grace`] with a short grace.
-    pub async fn start(
-        executors: usize,
-        result_fetch: ResultFetch,
-    ) -> Result<Self, String> {
-        Self::start_with_executor_grace(
-            executors,
-            DEFAULT_EXECUTOR_GRACE_SECONDS,
-            result_fetch,
-        )
-        .await
+    pub async fn start(executors: usize) -> Result<Self, String> {
+        Self::start_with_executor_grace(executors, DEFAULT_EXECUTOR_GRACE_SECONDS).await
     }
 
     /// Like [`Self::start`], but with an explicit executor pod
@@ -168,7 +157,6 @@ impl K8sCluster {
     pub async fn start_with_executor_grace(
         executors: usize,
         executor_grace_seconds: u64,
-        result_fetch: ResultFetch,
     ) -> Result<Self, String> {
         require_kubectl()?;
 
@@ -200,19 +188,17 @@ impl K8sCluster {
 
         // Executor pod IPs aren't reachable from outside the cluster, so direct
         // fetches aren't an option here.
-        let result_fetch = ResultFetch::forced_or(
-            result_fetch,
-            &[ResultFetch::ResultService, ResultFetch::SchedulerProxy],
+        ResultFetch::forced_or(
+            ResultFetch::ResultService,
+            &[ResultFetch::ResultService],
         )?;
-        eprintln!("chaos k8s cluster fetches results via {result_fetch}");
-        let result_service = result_fetch == ResultFetch::ResultService;
 
         // Reserved before rendering, because the scheduler advertises the
         // result service forward, and held through the rollout so nothing else
         // takes them before the forwards bind.
-        let reserved = ReservedPorts::new(if result_service { 2 } else { 1 })?;
+        let reserved = ReservedPorts::new(2)?;
         let scheduler_local_port = reserved.ports[0];
-        let result_service_local_port = reserved.ports.get(1).copied();
+        let result_service_local_port = reserved.ports[1];
         let manifests = render_manifests(
             &namespace,
             executors,
@@ -227,11 +213,10 @@ impl K8sCluster {
             namespace: namespace.clone(),
         };
 
-        let mut deployments = vec!["deploy/ballista-scheduler"];
-        if result_service {
-            deployments.push("deploy/ballista-result-service");
-        }
-        for deployment in deployments {
+        for deployment in [
+            "deploy/ballista-scheduler",
+            "deploy/ballista-result-service",
+        ] {
             kubectl(&[
                 "-n",
                 &namespace,
@@ -250,28 +235,25 @@ impl K8sCluster {
             scheduler_local_port,
             SCHEDULER_PORT,
         );
-        let result_service_forward = result_service_local_port.map(|port| {
-            PortForward::spawn(
-                &namespace,
-                "ballista-result-service",
-                port,
-                RESULT_SERVICE_PORT,
-            )
-        });
+        let result_service_forward = PortForward::spawn(
+            &namespace,
+            "ballista-result-service",
+            result_service_local_port,
+            RESULT_SERVICE_PORT,
+        );
 
         let cluster = Self {
             namespace,
             scheduler_local_port,
             port_forward,
             result_service_forward,
-            result_fetch,
             shared_dir,
             client: crate::rest::build_client(),
         };
 
-        if let Some(port) = result_service_local_port {
-            cluster.await_result_service_forward(port).await?;
-        }
+        cluster
+            .await_result_service_forward(result_service_local_port)
+            .await?;
         cluster.await_executors(executors).await?;
 
         // Everything is up; keep the namespace (transfer ownership to `cluster`).
@@ -298,11 +280,6 @@ impl K8sCluster {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-    }
-
-    /// How clients fetch results from this cluster.
-    pub fn result_fetch(&self) -> ResultFetch {
-        self.result_fetch
     }
 
     /// `df://…` endpoint for the `ballista` client, via the port-forward.
@@ -383,12 +360,9 @@ impl K8sCluster {
         // poll, results), so their stderr is often the first sign of why a wait
         // failed — a dropped or pod-restart-killed forward, for example.
         for (name, forward) in [
-            ("scheduler", Some(&self.port_forward)),
-            ("result service", self.result_service_forward.as_ref()),
-        ]
-        .into_iter()
-        .filter_map(|(name, forward)| Some((name, forward?)))
-        {
+            ("scheduler", &self.port_forward),
+            ("result service", &self.result_service_forward),
+        ] {
             let forward_stderr = forward.recent_stderr();
             if !forward_stderr.is_empty() {
                 eprintln!(
@@ -934,33 +908,18 @@ async fn kubectl_apply(manifests: &str) -> Result<(), String> {
 /// Render the namespace + scheduler (Deployment + Service) + executor
 /// Deployment. `mount` is the fixture directory, bind-mounted into the
 /// scheduler and executor pods (see [`fixture_dir`]); it must match the kind
-/// `extraMounts` path. With `result_service_local_port`, the harness's
-/// port-forward to it, a result service (Deployment + Service) is rendered too
-/// and the scheduler advertises that forward; otherwise the scheduler proxies
-/// results itself.
+/// `extraMounts` path. The result service (Deployment + Service) is rendered
+/// too, and the scheduler advertises `result_service_local_port`, the
+/// harness's port-forward to it.
 fn render_manifests(
     namespace: &str,
     executors: usize,
     executor_grace_seconds: u64,
     mount: &std::path::Path,
-    result_service_local_port: Option<u16>,
+    result_service_local_port: u16,
 ) -> String {
     let mount = mount.display();
-    // With a result service, the scheduler advertises the harness's forward to
-    // it; without one, the scheduler proxies results itself.
-    let (fetch_env_name, fetch_env_value, result_service_manifests) =
-        match result_service_local_port {
-            Some(port) => (
-                "CHAOS_ADVERTISE_FLIGHT_ENDPOINT",
-                format!("127.0.0.1:{port}"),
-                render_result_service(namespace),
-            ),
-            None => (
-                "CHAOS_EMBEDDED_FLIGHT_PROXY",
-                "true".to_string(),
-                String::new(),
-            ),
-        };
+    let result_service_manifests = render_result_service(namespace);
     format!(
         r#"
 apiVersion: v1
@@ -995,8 +954,8 @@ spec:
               value: "0.0.0.0"
             - name: CHAOS_EXTERNAL_HOST
               value: "ballista-scheduler"
-            - name: {fetch_env_name}
-              value: "{fetch_env_value}"
+            - name: CHAOS_ADVERTISE_FLIGHT_ENDPOINT
+              value: "127.0.0.1:{result_service_local_port}"
             - name: CHAOS_EXECUTOR_TIMEOUT_SECONDS
               value: "5"
             - name: CHAOS_EXPIRE_INTERVAL_SECONDS

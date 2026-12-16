@@ -20,9 +20,8 @@
 //!
 //! Flight treats tickets as opaque bytes, so the framing is ours to choose: a
 //! one-byte tag followed by a payload. The distributed case carries an encoded
-//! `ballista.protobuf.Action`, which is what
-//! [`BallistaFlightProxyService`](ballista_core::flight_proxy_service::BallistaFlightProxyService)
-//! already decodes, so redeeming a ticket needs no server-side lookup.
+//! `ballista.protobuf.Action`, the ticket executors already redeem, so
+//! redeeming a ticket needs no server-side lookup.
 
 use ballista_core::error::{BallistaError, Result};
 

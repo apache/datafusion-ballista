@@ -455,14 +455,16 @@ class BallistaJob:
             if state != previous:
                 logger.info("Job %s is %s", self.job_id, state or "initializing")
                 previous = state
-            proxy = self._flight_proxy(update)
+            endpoint = self._flight_endpoint(update)
             if state in ("running", "successful"):
                 job = getattr(update.status, state)
                 if job.pipelined_output_locations:
                     if state == "successful":
                         self._finished = True
                     yield from self._pipelined(
-                        job.pipelined_output_locations, proxy, watch=state == "running"
+                        job.pipelined_output_locations,
+                        endpoint,
+                        watch=state == "running",
                     )
                     return
             if state == "failed":
@@ -473,7 +475,7 @@ class BallistaJob:
             if state == "successful":
                 self._finished = True
                 for location in update.status.successful.partition_location:
-                    yield from self._fetch_partition(location, proxy)
+                    yield from self._fetch_partition(location, endpoint)
                 return
 
     def _watch_failure(self) -> Optional[str]:
@@ -504,18 +506,17 @@ class BallistaJob:
 
     # result fetching
 
-    def _flight_proxy(self, update: ballista_pb2.GetJobStatusResult):
-        kind = update.WhichOneof("flight_proxy")
-        if kind == "external":
-            return _parse_address(f"http://{update.external}")
-        if kind == "local" and update.local:
-            return self.client.scheduler_address
+    def _flight_endpoint(self, update: ballista_pb2.GetJobStatusResult):
+        if update.HasField("flight_endpoint"):
+            return _parse_address(f"http://{update.flight_endpoint}")
         return None
 
     def _flight_client(
-        self, executor: ballista_pb2.ExecutorEndpoint, proxy
+        self, executor: ballista_pb2.ExecutorEndpoint, endpoint
     ) -> flight.FlightClient:
-        host, port = proxy if proxy is not None else (executor.host, executor.port)
+        host, port = (
+            endpoint if endpoint is not None else (executor.host, executor.port)
+        )
         key = (host, port)
         with self._flight_clients_lock:
             if self._closed:
@@ -546,7 +547,7 @@ class BallistaJob:
                 time.sleep(wait / 1000)
 
     def _fetch_partition(
-        self, location: ballista_pb2.PartitionLocation, proxy
+        self, location: ballista_pb2.PartitionLocation, endpoint
     ) -> Iterator[pa.RecordBatch]:
         executor = location.executor_meta
         fetch = ballista_pb2.FetchPartition(
@@ -565,7 +566,7 @@ class BallistaJob:
         if location.HasField("file_id"):
             fetch.file_id = location.file_id
         reader = self._do_get(
-            self._flight_client(executor, proxy),
+            self._flight_client(executor, endpoint),
             ballista_pb2.Action(fetch_partition=fetch),
             retry=True,
         )
@@ -573,7 +574,7 @@ class BallistaJob:
             yield _aligned(chunk.data)
 
     def _fetch_pipelined_partition(
-        self, location: ballista_pb2.PipelinedPartitionLocation, proxy
+        self, location: ballista_pb2.PipelinedPartitionLocation, endpoint
     ):
         executor = location.executor_meta
         timeout = int(
@@ -591,12 +592,12 @@ class BallistaJob:
         # a pipelined producer hands its partition to a single reader, so it
         # can not be retried
         return self._do_get(
-            self._flight_client(executor, proxy),
+            self._flight_client(executor, endpoint),
             ballista_pb2.Action(fetch_pipelined_partition=fetch),
             retry=False,
         )
 
-    def _pipelined(self, locations, proxy, watch: bool) -> Iterator[pa.RecordBatch]:
+    def _pipelined(self, locations, endpoint, watch: bool) -> Iterator[pa.RecordBatch]:
         """
         Stream every output partition of a pipelined job's final stage at once.
 
@@ -620,7 +621,7 @@ class BallistaJob:
 
         def read(location):
             try:
-                reader = self._fetch_pipelined_partition(location, proxy)
+                reader = self._fetch_pipelined_partition(location, endpoint)
                 with readers_lock:
                     readers.append(reader)
                 for chunk in reader:
