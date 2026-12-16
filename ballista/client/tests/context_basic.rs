@@ -463,4 +463,57 @@ mod basic {
         }
         Ok(())
     }
+    #[tokio::test]
+    async fn test_generate_series_and_range() -> Result<()> {
+        let context = SessionContext::standalone().await?;
+
+        let res = context
+            .sql("SELECT * FROM generate_series(1, 3)")
+            .await?
+            .collect()
+            .await?;
+        let expected = vec![
+            "+-------+",
+            "| value |",
+            "+-------+",
+            "| 1     |",
+            "| 2     |",
+            "| 3     |",
+            "+-------+",
+        ];
+        assert_result_eq(expected, &res);
+
+        let res = context
+            .sql("SELECT * FROM range(3)")
+            .await?
+            .collect()
+            .await?;
+        let expected = vec![
+            "+-------+",
+            "| value |",
+            "+-------+",
+            "| 0     |",
+            "| 1     |",
+            "| 2     |",
+            "+-------+",
+        ];
+        assert_result_eq(expected, &res);
+
+        let res = context
+            .sql("SELECT * FROM generate_series(arrow_cast('2025-01-01T00:00:00+02:00', 'Timestamp(Nanosecond, Some(\"+02:00\"))'), arrow_cast('2025-01-01T02:00:00+02:00', 'Timestamp(Nanosecond, Some(\"+02:00\"))'), INTERVAL '1 hour')")
+            .await?
+            .collect()
+            .await?;
+        let expected = vec![
+            "+---------------------------+",
+            "| value                     |",
+            "+---------------------------+",
+            "| 2025-01-01T00:00:00+02:00 |",
+            "| 2025-01-01T01:00:00+02:00 |",
+            "| 2025-01-01T02:00:00+02:00 |",
+            "+---------------------------+",
+        ];
+        assert_result_eq(expected, &res);
+        Ok(())
+    }
 }
