@@ -775,13 +775,18 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                     Ok(events) => events,
                     Err(error) => match &graph.status().status {
                         Some(job_status::Status::Running(running)) => {
+                            let queued_at = running.queued_at;
                             let fail_message =
                                 format!("Failed to apply task status updates: {error}");
                             error!("Job {job_id}: {fail_message}");
+                            // Fail the graph now, like the normal failure path,
+                            // so a later update for this job is not applied and
+                            // does not fail it a second time.
+                            graph.fail_job(fail_message.clone());
                             vec![QueryStageSchedulerEvent::JobRunningFailed {
                                 job_id: job_id.into(),
                                 fail_message,
-                                queued_at: running.queued_at,
+                                queued_at,
                                 failed_at: timestamp_millis(),
                             }]
                         }
@@ -1809,7 +1814,7 @@ mod tests {
             (graph.job_id().clone(), queued_at)
         };
         let events = manager
-            .update_task_statuses(&executor, vec![invalid_status, valid_status])
+            .update_task_statuses(&executor, vec![invalid_status.clone(), valid_status])
             .await?;
 
         // The job whose update failed is failed instead of left waiting.
@@ -1824,6 +1829,20 @@ mod tests {
             event,
             QueryStageSchedulerEvent::JobRunningFailed { job_id, .. }
                 if *job_id == valid_job_id
+        )));
+
+        // The graph is failed right away, so another update that errors for
+        // the same job does not fail it a second time.
+        assert!(matches!(
+            invalid_graph.read().await.status().status,
+            Some(job_status::Status::Failed(_))
+        ));
+        let events = manager
+            .update_task_statuses(&executor, vec![invalid_status])
+            .await?;
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            QueryStageSchedulerEvent::JobRunningFailed { .. }
         )));
 
         let graph = manager
