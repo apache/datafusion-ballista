@@ -25,7 +25,10 @@ mod standalone {
 
     use ballista::prelude::{SessionConfigExt, SessionContextExt};
     use ballista_core::logical_plan_hook::LogicalPlanHook;
-    use ballista_core::test_utils::logical_plan_hook::{AlwaysFail, CountCalls};
+    use ballista_core::test_utils::logical_plan_hook::{
+        AlwaysFail, CountCalls, RemoveAllRows,
+    };
+    use datafusion::arrow::array::AsArray;
     use datafusion::assert_batches_eq;
     use datafusion::error::Result;
     use datafusion::logical_expr::JoinType;
@@ -34,6 +37,10 @@ mod standalone {
     use crate::common::{set_option, state_with_config};
 
     /// Standalone Ballista whose session runs `hook`.
+    ///
+    /// The in-process scheduler's sessions start from the same state, so they
+    /// share `hook`. A scheduler that hooked a plan the client sent would call
+    /// it a second time on each run, which the counts below would show.
     async fn context(hook: impl LogicalPlanHook + 'static) -> Result<SessionContext> {
         let config = SessionConfig::new_with_ballista()
             .with_ballista_logical_plan_hook(Arc::new(hook));
@@ -100,6 +107,37 @@ mod standalone {
                 "{sql}"
             );
         }
+
+        Ok(())
+    }
+
+    /// `EXPLAIN ANALYZE` runs the plan its hooks return: the hook filters out
+    /// every row, so the plan that ran reads nothing.
+    #[tokio::test]
+    async fn should_run_the_hooked_plan_under_explain_analyze() -> Result<()> {
+        let ctx = context(RemoveAllRows).await?;
+        let result = ctx
+            .sql("EXPLAIN ANALYZE SELECT column1 AS run FROM (VALUES (0))")
+            .await?
+            .collect()
+            .await?;
+
+        // Metrics hold timings, so only the plan is compared.
+        let plan = result[0]
+            .column(1)
+            .as_string::<i32>()
+            .value(0)
+            .lines()
+            .map(|line| line.split(", metrics=[").next().unwrap_or(line))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            plan,
+            [
+                "=========SuccessfulStage[stage_id=0, partitions=1]=========",
+                "ShuffleWriterExec: partitioning: UnknownPartitioning(1)",
+                "  EmptyExec",
+            ]
+        );
 
         Ok(())
     }

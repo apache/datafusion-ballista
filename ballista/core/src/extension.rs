@@ -1209,14 +1209,19 @@ impl UserDefinedLogicalNodeCore for BallistaCacheNode {
 }
 #[cfg(test)]
 mod test {
+    use std::hash::{BuildHasher, RandomState};
+
     use datafusion::{
         execution::{SessionState, SessionStateBuilder},
+        logical_expr::LogicalPlanBuilder,
         prelude::SessionConfig,
     };
 
     use crate::{
         config::{BALLISTA_EXECUTION_MODE, BALLISTA_JOB_NAME, ExecutionMode},
-        extension::{SessionConfigExt, SessionConfigHelperExt, SessionStateExt},
+        extension::{
+            BallistaCacheNode, SessionConfigExt, SessionConfigHelperExt, SessionStateExt,
+        },
     };
 
     // Ballista disables round robin repatriations
@@ -1556,5 +1561,24 @@ mod test {
         assert!(state.scalar_functions().contains_key("abs"));
         assert!(state.aggregate_functions().contains_key("count"));
         assert!(state.window_functions().contains_key("row_number"));
+    }
+
+    /// What a cache node keeps when its input is hooked records which tables it
+    /// reads, not which cache it is, so a hooked node compares and hashes the
+    /// same as a node built for the same cache that hasn't been hooked.
+    #[tokio::test]
+    async fn should_compare_and_hash_a_hooked_cache_node_as_unhooked() {
+        let input = LogicalPlanBuilder::empty(true).build().unwrap();
+        let node =
+            || BallistaCacheNode::new("c1".into(), "session".into(), input.clone());
+        let (hooked, unhooked) = (node(), node());
+        hooked
+            .hook_input(|input| async { Ok(input) })
+            .await
+            .unwrap();
+
+        assert_eq!(hooked, unhooked);
+        let hasher = RandomState::new();
+        assert_eq!(hasher.hash_one(&hooked), hasher.hash_one(&unhooked));
     }
 }

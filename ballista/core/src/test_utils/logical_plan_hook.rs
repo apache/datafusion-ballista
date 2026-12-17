@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Result, exec_err};
-use datafusion::logical_expr::{LogicalPlan, Values, lit};
+use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, Values, lit};
 
 use crate::logical_plan_hook::LogicalPlanHook;
 
@@ -73,5 +73,24 @@ impl LogicalPlanHook for AlwaysFail {
         _session: &dyn Session,
     ) -> Result<LogicalPlan> {
         exec_err!("rejected by AlwaysFail")
+    }
+}
+
+/// Filters out every row of the plan it's given.
+///
+/// The optimizer then replaces the plan with an empty one, so it shows in a
+/// physical plan, such as the one `EXPLAIN ANALYZE` prints, whether the hooked
+/// plan is the one that ran.
+#[derive(Debug)]
+pub struct RemoveAllRows;
+
+#[async_trait]
+impl LogicalPlanHook for RemoveAllRows {
+    async fn before_submit(
+        &self,
+        plan: LogicalPlan,
+        _session: &dyn Session,
+    ) -> Result<LogicalPlan> {
+        LogicalPlanBuilder::from(plan).filter(lit(false))?.build()
     }
 }
