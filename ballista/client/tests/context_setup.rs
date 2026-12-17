@@ -234,6 +234,36 @@ mod standalone {
         Ok(())
     }
 
+    // Functions registered on the state must still resolve after
+    // `standalone_with_state` upgrades it.
+    #[tokio::test]
+    async fn should_keep_registered_udf() -> datafusion::error::Result<()> {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::logical_expr::{Volatility, create_udf};
+
+        let setup = SessionContext::new_with_state(state_with_config(
+            SessionConfig::new_with_ballista(),
+        ));
+        setup.register_udf(create_udf(
+            "my_identity",
+            vec![DataType::Int64],
+            DataType::Int64,
+            Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        ));
+
+        let ctx = SessionContext::standalone_with_state(setup.state()).await?;
+        let result = ctx
+            .sql("SELECT my_identity(CAST(1 AS BIGINT)) AS v")
+            .await?
+            .collect()
+            .await?;
+
+        let expected = ["+---+", "| v |", "+---+", "| 1 |", "+---+"];
+        datafusion::assert_batches_eq!(expected, &result);
+        Ok(())
+    }
+
     #[derive(Debug, Default)]
     struct BadLogicalCodec {
         invoked: AtomicBool,
