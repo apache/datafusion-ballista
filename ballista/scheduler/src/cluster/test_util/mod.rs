@@ -18,6 +18,7 @@
 use crate::cluster::{JobState, JobStateEvent};
 use crate::scheduler_server::timestamp_millis;
 use crate::state::execution_graph::ExecutionGraphBox;
+use crate::state::task_manager::JobOverview;
 use crate::test_utils::{await_condition, drain_tasks};
 use ballista_core::JobId;
 use ballista_core::error::Result;
@@ -162,10 +163,19 @@ pub async fn test_job_lifecycle<S: JobState>(
     drain_tasks(graph.as_mut())?;
     graph.succeed_job()?;
 
-    test.update_job(&graph)
+    let test = test
+        .update_job(&graph)
         .await?
         .assert_job_successful(&job_id)
         .await?;
+
+    // A finished job's overview must match the overview of a copy of its graph.
+    let state = &test.state;
+    let copy = state.get_execution_graph(&job_id).await?.expect("a graph");
+    let overview = state.get_job_overview(&job_id).await?.expect("an overview");
+    assert_eq!(overview, JobOverview::from(&copy));
+    assert_eq!(overview.num_stages, graph.stage_count());
+    assert_eq!(overview.completed_stages, graph.stage_count());
 
     Ok(())
 }

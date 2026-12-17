@@ -542,11 +542,11 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                 let graph = cached.read().await;
                 jobs.push(graph.deref().into());
             } else {
-                let graph = self.state
-                    .get_execution_graph(job_id)
+                let overview = self.state
+                    .get_job_overview(job_id)
                     .await?
                     .ok_or_else(|| BallistaError::Internal(format!("Error getting job overview, no execution graph found for job {job_id}")))?;
-                jobs.push((&graph).into());
+                jobs.push(overview);
             }
         }
         Ok(jobs)
@@ -562,8 +562,8 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
             if let Some(cached) = self.get_active_execution_graph(job_id) {
                 let graph = cached.read().await;
                 jobs.push(graph.deref().into());
-            } else if let Some(graph) = self.state.get_execution_graph(job_id).await? {
-                jobs.push((&graph).into());
+            } else if let Some(overview) = self.state.get_job_overview(job_id).await? {
+                jobs.push(overview);
             } else if let Some(job_status) = self.state.get_job_status(job_id).await? {
                 let (start_time, end_time) = match &job_status.status {
                     Some(job_status::Status::Running(r)) => (r.started_at, 0),
@@ -1305,6 +1305,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
 }
 
 /// Summary information about a job for display purposes.
+#[derive(Debug, PartialEq)]
 pub struct JobOverview {
     /// Unique identifier for this job.
     pub job_id: JobId,
