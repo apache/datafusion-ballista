@@ -430,9 +430,9 @@ fn failed_reason(failed: &FailedTask) -> String {
 ///
 /// Executors flatten a task's metrics with
 /// [`ballista_core::utils::collect_plan_metrics`]: a pre-order walk of the
-/// stage plan that appends one [`MetricsSet`] per operator. The scheduler holds the same plan, so walking it the same way
-/// recovers which slot belongs to which operator; the wire format carries no
-/// operator names.
+/// stage plan that appends one [`MetricsSet`] per operator. The scheduler
+/// holds the same plan, so walking it the same way recovers which slot
+/// belongs to which operator; the wire format carries no operator names.
 ///
 /// A stage's rows in are the rows its leaves (shuffle readers, data sources)
 /// produce and its rows out are the rows its root (the shuffle writer)
