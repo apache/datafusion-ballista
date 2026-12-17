@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 //! Encodes and decodes plans with the Iceberg codecs, as Ballista does between
+//! Encodes and decodes plans with the Iceberg codecs, as Ballista does between
 //! client, scheduler and executors, and restricts scans to a task's partitions,
 //! as the scheduler does.
 
@@ -29,36 +30,33 @@ mod iceberg_nodes {
     use datafusion::arrow::datatypes::Schema;
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::arrow::util::pretty::pretty_format_batches;
-    use datafusion::assert_batches_eq;
     use datafusion::catalog::TableProvider;
     use datafusion::common::{Result, TableReference};
     use datafusion::execution::SessionStateBuilder;
-    use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::{
         ExecutionPlan, collect, collect_partitioned, displayable,
     };
     use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
+    use datafusion::{assert_batches_eq, assert_batches_sorted_eq};
     use datafusion_proto::bytes::{
         logical_plan_from_bytes_with_extension_codec,
         logical_plan_to_bytes_with_extension_codec,
     };
     use datafusion_proto::physical_plan::DefaultPhysicalProtoConverter;
     use iceberg::inspect::MetadataTableType;
+    use iceberg::table::StaticTable;
     use iceberg_datafusion::metadata::IcebergMetadataTableProvider;
     use iceberg_datafusion::{
         DataFileConcurrencyLimit, IcebergDataFusionConfig, IcebergTableProvider,
+        IcebergTableSource, to_datafusion_error,
     };
 
-    use crate::common::{catalog_table, insert, memory_catalog};
+    use crate::common::{catalog_table, iceberg_state, insert, memory_catalog};
 
     /// A Ballista client session readied for Iceberg, with `target_partitions`.
     fn session(target_partitions: usize) -> SessionContext {
         let config = SessionConfig::new().with_target_partitions(target_partitions);
-        let state = SessionStateBuilder::new()
-            .with_config(config)
-            .with_default_features()
-            .build();
-        SessionContext::new_with_state(register_iceberg(state))
+        SessionContext::new_with_state(iceberg_state(config))
     }
 
     /// `provider` as the scheduler receives it from the client.
@@ -95,6 +93,42 @@ mod iceberg_nodes {
         displayable(plan.as_ref()).one_line().to_string()
     }
 
+    /// Commits `(1, 'a')`, `(2, 'b')` and `(3, 'c')` one at a time, so `ns.t`
+    /// holds three files, and returns it scanned as the scheduler plans it, in
+    /// `ctx`.
+    async fn three_file_scan(
+        dir: &std::path::Path,
+        ctx: &SessionContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let catalog = memory_catalog(dir).await;
+        insert(&catalog, "(1, 'a')").await;
+        insert(&catalog, "(2, 'b')").await;
+        let table = insert(&catalog, "(3, 'c')").await;
+        let provider = IcebergTableProvider::from_table(table, None)?;
+        send_table(ctx, Arc::new(provider))?
+            .scan(&ctx.state(), None, &[], None)
+            .await
+    }
+
+    /// Each partition's rows, as a table.
+    fn partitions(result: &[Vec<RecordBatch>]) -> Vec<String> {
+        result
+            .iter()
+            .map(|batches| pretty_format_batches(batches).unwrap().to_string())
+            .collect()
+    }
+
+    /// `rows` of `ns.t`, as a table.
+    fn id_name(rows: &[&str]) -> String {
+        let border = "+----+------+";
+        [border, "| id | name |", border]
+            .into_iter()
+            .chain(rows.iter().copied())
+            .chain([border])
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[tokio::test]
     async fn should_keep_scan_snapshot_projection_filter_and_fetch() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -122,23 +156,6 @@ mod iceberg_nodes {
         assert_batches_eq!(expected, &result);
 
         Ok(())
-    }
-
-    /// Commits `(1, 'a')`, `(2, 'b')` and `(3, 'c')` one at a time, so `ns.t`
-    /// holds three files, and returns it scanned as the scheduler plans it, in
-    /// `ctx`.
-    async fn three_file_scan(
-        dir: &std::path::Path,
-        ctx: &SessionContext,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let catalog = memory_catalog(dir).await;
-        insert(&catalog, "(1, 'a')").await;
-        insert(&catalog, "(2, 'b')").await;
-        let table = insert(&catalog, "(3, 'c')").await;
-        let provider = IcebergTableProvider::from_table(table, None)?;
-        send_table(ctx, Arc::new(provider))?
-            .scan(&ctx.state(), None, &[], None)
-            .await
     }
 
     #[test]
@@ -174,15 +191,23 @@ mod iceberg_nodes {
             "DataSourceExec: format=iceberg, projection=[id, name], provider=eager, \
              planned_files=3\n"
         );
-        // Three files dealt to two partitions.
+        // Three files dealt in turn to two partitions. Which file goes where
+        // varies: iceberg-rust lists them in no fixed order.
         let result = collect_partitioned(decoded, ctx.task_ctx()).await?;
-        assert_eq!(
-            result
-                .iter()
-                .map(|batches| rows(batches))
-                .collect::<Vec<_>>(),
-            [2, 1]
-        );
+        let rows = |batches: &Vec<RecordBatch>| -> usize {
+            batches.iter().map(RecordBatch::num_rows).sum()
+        };
+        assert_eq!(result.iter().map(rows).collect::<Vec<_>>(), [2, 1]);
+        let expected = [
+            "+----+------+",
+            "| id | name |",
+            "+----+------+",
+            "| 1  | a    |",
+            "| 2  | b    |",
+            "| 3  | c    |",
+            "+----+------+",
+        ];
+        assert_batches_sorted_eq!(expected, &result.concat());
 
         Ok(())
     }
@@ -197,8 +222,18 @@ mod iceberg_nodes {
             .config()
             .ballista_partition_sliceable_resolver()
             .unwrap();
-        let whole: Vec<Vec<RecordBatch>> =
-            collect_partitioned(scan.clone(), ctx.task_ctx()).await?;
+        // Each partition holds one of the files, in no fixed order.
+        let whole = partitions(&collect_partitioned(scan.clone(), ctx.task_ctx()).await?);
+        let mut sorted = whole.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            [
+                id_name(&["| 1  | a    |"]),
+                id_name(&["| 2  | b    |"]),
+                id_name(&["| 3  | c    |"]),
+            ]
+        );
 
         let restricted = resolver
             .restrict_to_partitions(&scan, vec![], &[2, 0])
@@ -211,58 +246,16 @@ mod iceberg_nodes {
              planned_files=2\n"
         );
         let result = collect_partitioned(decoded, ctx.task_ctx()).await?;
-        assert_eq!(
-            pretty(&result),
-            pretty(&[whole[2].clone(), whole[0].clone()])
-        );
-        // Each partition holds one of the files.
-        assert_eq!(
-            whole
-                .iter()
-                .map(|batches| rows(batches))
-                .collect::<Vec<_>>(),
-            [1, 1, 1]
-        );
+        assert_eq!(partitions(&result), [whole[2].clone(), whole[0].clone()]);
 
         Ok(())
-    }
-
-    fn rows(batches: &[RecordBatch]) -> usize {
-        batches.iter().map(RecordBatch::num_rows).sum()
-    }
-
-    /// Each partition's rows, as a table.
-    fn pretty(partitions: &[Vec<RecordBatch>]) -> Vec<String> {
-        partitions
-            .iter()
-            .map(|batches| pretty_format_batches(batches).unwrap().to_string())
-            .collect()
-    }
-
-    #[test]
-    fn should_leave_other_nodes_to_other_resolvers() {
-        let ctx = session(2);
-        let resolver = ctx
-            .state()
-            .config()
-            .ballista_partition_sliceable_resolver()
-            .unwrap();
-        let empty: Arc<dyn ExecutionPlan> =
-            Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
-
-        assert!(
-            resolver
-                .restrict_to_partitions(&empty, vec![], &[0])
-                .is_none()
-        );
     }
 
     #[tokio::test]
     async fn should_pin_catalog_tables_when_planned() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let catalog = memory_catalog(dir.path()).await;
-        let state = SessionStateBuilder::new().with_default_features().build();
-        let ctx = SessionContext::new_with_state(register_iceberg(state));
+        let ctx = SessionContext::new_with_state(iceberg_state(SessionConfig::new()));
         ctx.register_table("t", Arc::new(catalog_table(&catalog).await))?;
         let codec = ctx.state().config().ballista_logical_extension_codec();
         let send = async |sql: &str| {
@@ -295,6 +288,44 @@ mod iceberg_nodes {
             run(&insert_c).await.unwrap_err().to_string(),
             "This feature is not implemented: Write operations are not supported on a \
              detached Iceberg table"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_keep_whether_a_table_is_readonly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = memory_catalog(dir.path()).await;
+        let table = insert(&catalog, "(1, 'a')").await;
+        let static_table = StaticTable::from_metadata_file(
+            table.metadata_location().unwrap(),
+            table.identifier().clone(),
+            table.file_io().clone(),
+        )
+        .await
+        .map_err(to_datafusion_error)?
+        .into_table();
+        let ctx = session(1);
+        let readonly = |table| -> Result<Option<bool>> {
+            let provider = IcebergTableProvider::from_table(table, None)?;
+            let sent = send_table(&ctx, Arc::new(provider))?;
+            Ok(
+                match sent
+                    .downcast_ref::<IcebergTableProvider>()
+                    .map(IcebergTableProvider::source)
+                {
+                    Some(IcebergTableSource::Static { table, .. }) => {
+                        Some(table.readonly())
+                    }
+                    _ => None,
+                },
+            )
+        };
+
+        assert_eq!(
+            [readonly(table)?, readonly(static_table)?],
+            [Some(false), Some(true)]
         );
 
         Ok(())
@@ -400,8 +431,12 @@ mod other_nodes {
     use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
     use datafusion::prelude::SessionConfig;
     use datafusion_proto::logical_plan::LogicalExtensionCodec;
+    use iceberg_datafusion::IcebergTableProvider;
 
-    /// A codec that encodes any table as `inner`, and decodes only that.
+    use crate::common::{insert, memory_catalog};
+
+    /// A codec that encodes any table as `inner`, and decodes only that, to
+    /// an empty table.
     #[derive(Debug)]
     struct Inner;
 
@@ -458,28 +493,51 @@ mod other_nodes {
         }
     }
 
-    #[test]
-    fn should_keep_the_session_codecs_first() -> Result<()> {
+    /// `plan` restricted to `partitions` by `resolver`, as the restricted
+    /// node's name and partition count: an `EmptyExec`'s display doesn't show
+    /// its partitions.
+    fn restrict(
+        resolver: &dyn PartitionSliceableResolver,
+        plan: Arc<dyn ExecutionPlan>,
+        partitions: &[usize],
+    ) -> Option<std::result::Result<(String, usize), String>> {
+        let restricted = resolver.restrict_to_partitions(&plan, vec![], partitions)?;
+        Some(
+            restricted
+                .map(|plan| {
+                    let count = plan.output_partitioning().partition_count();
+                    (plan.name().to_string(), count)
+                })
+                .map_err(|e| e.to_string()),
+        )
+    }
+
+    // A static Iceberg table, which both codecs can encode, comes back as the
+    // session codec's empty table.
+    #[tokio::test]
+    async fn should_keep_the_session_codecs_first() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = memory_catalog(dir.path()).await;
+        let table = insert(&catalog, "(1, 'a')").await;
         let config =
             SessionConfig::new().with_ballista_logical_extension_codec(Arc::new(Inner));
         let state = SessionStateBuilder::new().with_config(config).build();
         let codec = register_iceberg(state)
             .config()
             .ballista_logical_extension_codec();
-        let table = TableReference::bare("t");
-        let schema = Arc::new(Schema::empty());
+        let t = TableReference::bare("t");
+        let provider = Arc::new(IcebergTableProvider::from_table(table, None)?);
+        let schema = provider.schema();
 
         let mut buf = Vec::new();
-        let provider = Arc::new(EmptyTable::new(schema.clone()));
-        codec.try_encode_table_provider(&table, provider, &mut buf)?;
-        // Position 0, the default, isn't written; then the blob, as field 2.
-        assert_eq!(buf, b"\x12\x05inner");
+        codec.try_encode_table_provider(&t, provider, &mut buf)?;
         let decoded = codec.try_decode_table_provider(
             &buf,
-            &table,
+            &t,
             schema.clone(),
             &TaskContext::default(),
         )?;
+
         assert_eq!(
             format!("{decoded:?}"),
             format!("{:?}", EmptyTable::new(schema))
@@ -488,8 +546,10 @@ mod other_nodes {
         Ok(())
     }
 
+    // Iceberg's resolver leaves the `PlaceholderRowExec` to the session's,
+    // which leaves it too.
     #[test]
-    fn should_keep_the_session_resolver_first() -> Result<()> {
+    fn should_keep_the_session_resolver_first() {
         let config = SessionConfig::new()
             .with_ballista_partition_sliceable_resolver(Arc::new(EmptyResolver));
         let state = SessionStateBuilder::new().with_config(config).build();
@@ -498,28 +558,14 @@ mod other_nodes {
             .ballista_partition_sliceable_resolver()
             .unwrap();
         let schema = Arc::new(Schema::empty());
-        let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema.clone()));
-        let row: Arc<dyn ExecutionPlan> = Arc::new(PlaceholderRowExec::new(schema));
+        let empty = Arc::new(EmptyExec::new(schema.clone()));
+        let row = Arc::new(PlaceholderRowExec::new(schema));
 
-        let restricted = resolver
-            .restrict_to_partitions(&empty, vec![], &[3, 5])
-            .unwrap()?;
-
-        // EmptyResolver's restriction: an EmptyExec with a partition for each.
         assert_eq!(
-            (
-                restricted.name(),
-                restricted.output_partitioning().partition_count()
-            ),
-            ("EmptyExec", 2)
+            restrict(resolver.as_ref(), empty, &[3, 5]),
+            Some(Ok(("EmptyExec".to_string(), 2)))
         );
-        assert!(
-            resolver
-                .restrict_to_partitions(&row, vec![], &[0])
-                .is_none()
-        );
-
-        Ok(())
+        assert_eq!(restrict(resolver.as_ref(), row, &[0]), None);
     }
 
     #[test]

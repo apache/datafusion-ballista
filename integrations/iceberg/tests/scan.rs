@@ -28,14 +28,15 @@ mod standalone {
     use ballista_core::config::{
         BALLISTA_ADAPTIVE_PLANNER_ENABLED, BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK,
     };
-    use ballista_iceberg::register_iceberg;
     use datafusion::error::Result;
-    use datafusion::execution::SessionStateBuilder;
     use datafusion::prelude::{SessionConfig, SessionContext};
     use datafusion::{assert_batches_eq, assert_batches_sorted_eq};
     use iceberg_datafusion::IcebergTableProvider;
 
-    use crate::common::{assert_standalone_scans, catalog_table, insert, memory_catalog};
+    use crate::common::{
+        assert_standalone_scans, catalog_table, iceberg_state, insert, load,
+        memory_catalog,
+    };
 
     #[tokio::test]
     async fn should_scan_latest_and_older_versions() -> Result<()> {
@@ -49,11 +50,8 @@ mod standalone {
     async fn should_keep_a_views_version() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let catalog = memory_catalog(dir.path()).await;
-        let state = SessionStateBuilder::new()
-            .with_config(SessionConfig::new_with_ballista())
-            .with_default_features()
-            .build();
-        let ctx = SessionContext::standalone_with_state(register_iceberg(state)).await?;
+        let state = iceberg_state(SessionConfig::new_with_ballista());
+        let ctx = SessionContext::standalone_with_state(state).await?;
         ctx.register_table("t", Arc::new(catalog_table(&catalog).await))?;
 
         insert(&catalog, "(1, 'a')").await;
@@ -74,26 +72,26 @@ mod standalone {
     }
 
     /// Standalone Ballista over `ns.t` holding `(1, 'a'), (2, 'b')`, committed
-    /// one row at a time, so its scans plan two files in two partitions, and
-    /// `t_v1`, its first version holding `(1, 'a')`. Every stage is split into
-    /// one task per partition, so each partition of a scan, and each branch of
-    /// a union, runs in a task of its own.
+    /// one row at a time, so its scans plan two files in two partitions;
+    /// `t_v1`, its first version holding `(1, 'a')`; and `t_empty`, the table
+    /// before either commit. Every stage is split into one task per partition,
+    /// so each partition of a scan, and each branch of a union, runs in a task
+    /// of its own.
     async fn split_stage_context(dir: &Path, adaptive: bool) -> Result<SessionContext> {
         let catalog = memory_catalog(dir).await;
+        let empty = load(&catalog).await;
         let first = insert(&catalog, "(1, 'a')").await;
         insert(&catalog, "(2, 'b')").await;
         let config = SessionConfig::new_with_ballista()
             .with_target_partitions(2)
             .set_str(BALLISTA_ADAPTIVE_PLANNER_ENABLED, &adaptive.to_string())
             .set_str(BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK, "1");
-        let state = SessionStateBuilder::new()
-            .with_config(config)
-            .with_default_features()
-            .build();
-        let ctx = SessionContext::standalone_with_state(register_iceberg(state)).await?;
+        let ctx = SessionContext::standalone_with_state(iceberg_state(config)).await?;
         ctx.register_table("t", Arc::new(catalog_table(&catalog).await))?;
         let v1 = IcebergTableProvider::from_table(first, None)?;
         ctx.register_table("t_v1", Arc::new(v1))?;
+        let empty = IcebergTableProvider::from_table(empty, None)?;
+        ctx.register_table("t_empty", Arc::new(empty))?;
         Ok(ctx)
     }
 
@@ -173,6 +171,14 @@ mod standalone {
                 "+----+", "| id |", "+----+", "| 11 |", "| 12 |", "| 2  |", "+----+",
             ],
         ),
+        // Scans that read no file: of a table with no snapshot, and with a
+        // filter no row passes.
+        ("SELECT id, name FROM t_empty", &["++", "++"]),
+        (
+            "SELECT count(*) AS n FROM t_empty",
+            &["+---+", "| n |", "+---+", "| 0 |", "+---+"],
+        ),
+        ("SELECT id, name FROM t WHERE id > 5", &["++", "++"]),
         // A branch that isn't an Iceberg scan.
         (
             "SELECT id FROM t UNION ALL SELECT column1 AS id FROM (VALUES (3))",

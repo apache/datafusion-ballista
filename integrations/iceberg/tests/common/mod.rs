@@ -31,7 +31,7 @@ use ballista::prelude::{SessionConfigExt, SessionContextExt};
 use ballista_iceberg::register_iceberg;
 use datafusion::assert_batches_eq;
 use datafusion::error::Result;
-use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
@@ -39,6 +39,16 @@ use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProvider};
+
+/// A session state with DataFusion's default features and `config`, readied
+/// for Iceberg with `register_iceberg`.
+pub fn iceberg_state(config: SessionConfig) -> SessionState {
+    let state = SessionStateBuilder::new()
+        .with_config(config)
+        .with_default_features()
+        .build();
+    register_iceberg(state)
+}
 
 /// A memory catalog with its warehouse in `dir`, holding an empty [`create_table`].
 pub async fn memory_catalog(dir: &Path) -> Arc<dyn Catalog> {
@@ -99,6 +109,11 @@ pub async fn insert(catalog: &Arc<dyn Catalog>, values: &str) -> Table {
         .collect()
         .await
         .unwrap();
+    load(catalog).await
+}
+
+/// `ns.t` as of its latest commit.
+pub async fn load(catalog: &Arc<dyn Catalog>) -> Table {
     catalog
         .load_table(&TableIdent::from_strs(["ns", "t"]).unwrap())
         .await
@@ -110,11 +125,8 @@ pub async fn insert(catalog: &Arc<dyn Catalog>, values: &str) -> Table {
 pub async fn assert_standalone_scans(catalog: Arc<dyn Catalog>) -> Result<()> {
     let first = insert(&catalog, "(1, 'a'), (2, NULL)").await;
 
-    let state = SessionStateBuilder::new()
-        .with_config(SessionConfig::new_with_ballista())
-        .with_default_features()
-        .build();
-    let ctx = SessionContext::standalone_with_state(register_iceberg(state)).await?;
+    let state = iceberg_state(SessionConfig::new_with_ballista());
+    let ctx = SessionContext::standalone_with_state(state).await?;
     let mount = IcebergCatalogProvider::catalog_builder(catalog.clone())
         .build()
         .await?;

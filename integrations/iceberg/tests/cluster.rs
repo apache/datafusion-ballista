@@ -27,6 +27,7 @@ mod cluster {
     use std::any::Any;
     use std::error::Error;
     use std::fmt;
+    use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
     use ballista::prelude::{SessionConfigExt, SessionContextExt};
@@ -38,9 +39,7 @@ mod cluster {
     use ballista_core::serde::protobuf::scheduler_grpc_client::SchedulerGrpcClient;
     use ballista_core::{ConfigProducer, RuntimeProducer};
     use ballista_executor::executor_process::ExecutorProcessConfig;
-    use ballista_iceberg::{
-        ExecutorProcessConfigExt, SchedulerConfigExt, register_iceberg,
-    };
+    use ballista_iceberg::{ExecutorProcessConfigExt, SchedulerConfigExt};
     use ballista_scheduler::cluster::BallistaCluster;
     use ballista_scheduler::config::SchedulerConfig;
     use ballista_scheduler::scheduler_process::{
@@ -61,7 +60,7 @@ mod cluster {
     use iceberg_datafusion::read::{EagerFileScanTaskProvider, IcebergDataSource};
     use tonic::transport::Channel;
 
-    use crate::common::{catalog_table, insert, memory_catalog};
+    use crate::common::{catalog_table, iceberg_state, insert, memory_catalog};
 
     type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
@@ -74,20 +73,16 @@ mod cluster {
         insert(&catalog, "(1, 'a')").await;
         let table = insert(&catalog, "(2, 'b')").await;
 
-        let url = start_scheduler().await?;
-        let first = start_executor(&url).await?;
-        let second = start_executor(&url).await?;
+        let scheduler = start_scheduler().await?;
+        let first = start_executor(scheduler).await?;
+        let second = start_executor(scheduler).await?;
 
         let config = SessionConfig::new_with_ballista()
             .with_target_partitions(2)
             .set_str(BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK, "1");
-        let state = SessionStateBuilder::new()
-            .with_config(config)
-            .with_default_features()
-            .build();
         let ctx = SessionContext::remote_with_state(
-            &url.replace("http://", "df://"),
-            register_iceberg(state),
+            &format!("df://{scheduler}"),
+            iceberg_state(config),
         )
         .await?;
         ctx.register_table("t", Arc::new(catalog_table(&catalog).await))?;
@@ -120,9 +115,9 @@ mod cluster {
     }
 
     /// Starts a push-staged scheduler readied with `with_iceberg`, and returns
-    /// its URL. It pushes each task to an executor with a free slot, so the
+    /// its address. It pushes each task to an executor with a free slot, so the
     /// two tasks of a stage go to two executors of one slot each.
-    async fn start_scheduler() -> Result<String> {
+    async fn start_scheduler() -> Result<SocketAddr> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         // Executors report their tasks' statuses to this address.
@@ -135,14 +130,14 @@ mod cluster {
         let scheduler: SchedulerServer<LogicalPlanNode, PhysicalPlanNode> =
             create_scheduler(cluster, Arc::new(config)).await?;
         tokio::spawn(start_grpc_service_with_listener(listener, scheduler));
-        Ok(format!("http://{address}"))
+        Ok(address)
     }
 
     /// Starts an executor readied with `with_iceberg`, with one task slot so
     /// the scheduler can't give it both tasks of a stage, and registers it
-    /// with the scheduler at `url` before returning. The returned codec
+    /// with the scheduler at `scheduler` before returning. The returned codec
     /// records the files of every Iceberg scan the executor decodes.
-    async fn start_executor(url: &str) -> Result<Arc<RecordingCodec>> {
+    async fn start_executor(scheduler: SocketAddr) -> Result<Arc<RecordingCodec>> {
         let executor = ExecutorProcessConfig::default().with_iceberg();
         let physical = Arc::new(RecordingCodec {
             inner: executor
@@ -157,6 +152,8 @@ mod cluster {
             physical.clone(),
         );
 
+        // A standalone executor serves the tasks a scheduler pushes only when
+        // its config says so; by default it polls for them.
         let config_producer: ConfigProducer = Arc::new(|| {
             SessionConfig::new_with_ballista().set_str(
                 BALLISTA_STANDALONE_TASK_SCHEDULING_POLICY,
@@ -167,7 +164,9 @@ mod cluster {
         let runtime = state.runtime_env().clone();
         let runtime_producer: RuntimeProducer = Arc::new(move |_| Ok(runtime.clone()));
 
-        let channel = Channel::from_shared(url.to_string())?.connect().await?;
+        let channel = Channel::from_shared(format!("http://{scheduler}"))?
+            .connect()
+            .await?;
         ballista_executor::new_standalone_executor_from_builder(
             SchedulerGrpcClient::new(channel),
             1,
