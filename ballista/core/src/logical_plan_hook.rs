@@ -62,7 +62,8 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 ///   `information_schema` alone.
 /// - A session whose query planner is replaced with
 ///   [`SessionConfigExt::with_ballista_query_planner`], unless that planner
-///   delegates to [`BallistaQueryPlanner`].
+///   delegates to [`BallistaQueryPlanner`] or calls
+///   [`run_logical_plan_hooks`] itself.
 /// - A physical plan submitted with [`execute_physical_plan`].
 ///
 /// # Caches
@@ -121,6 +122,11 @@ pub trait LogicalPlanHook: Debug + Send + Sync {
 /// Runs the [`LogicalPlanHook`]s registered in `session`'s config on `plan`, in
 /// the order they were added. Each cache's subplan is hooked once, as described
 /// in [Caches](LogicalPlanHook#caches).
+///
+/// [`BallistaQueryPlanner`](crate::planner::BallistaQueryPlanner) and the
+/// scheduler's Flight SQL backend call it on each plan they submit. A query
+/// planner that replaces `BallistaQueryPlanner` can call it the same way, so
+/// that the session's hooks still run.
 pub async fn run_logical_plan_hooks(
     plan: LogicalPlan,
     session: &dyn Session,
@@ -161,7 +167,9 @@ fn run_hooks<'a>(
 }
 
 /// Replaces each outermost cache in `plan`, subqueries included, with a
-/// [`HiddenCache`]. The result is transformed if `plan` holds a cache.
+/// [`HiddenCache`]. The result is transformed if `plan` holds a cache. A
+/// `HiddenCache` has no children, so the caches inside a cache's input are
+/// left for when that input is hooked.
 fn hide_caches(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     plan.transform_down_with_subqueries(|node| {
         let LogicalPlan::Extension(extension) = &node else {
@@ -171,11 +179,9 @@ fn hide_caches(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         else {
             return Ok(Transformed::no(node));
         };
-        let hidden = LogicalPlan::Extension(Extension {
+        Ok(Transformed::yes(LogicalPlan::Extension(Extension {
             node: Arc::new(HiddenCache(cache.clone())),
-        });
-        // A cache's own input is hidden when it's hooked.
-        Ok(Transformed::new(hidden, true, TreeNodeRecursion::Jump))
+        })))
     })
 }
 

@@ -137,8 +137,9 @@ tables must look inside them as well, for example with
 Hooks don't run for plans the client or the scheduler runs itself, such as
 `SHOW`, DDL, `SET` or a query of `information_schema` alone, for a session
 whose query planner is replaced with `with_ballista_query_planner` (unless that
-planner delegates to `BallistaQueryPlanner`), or for a physical plan submitted
-with `execute_physical_plan`.
+planner delegates to `BallistaQueryPlanner`, or calls
+`ballista_core::logical_plan_hook::run_logical_plan_hooks` on the plans it
+submits), or for a physical plan submitted with `execute_physical_plan`.
 
 ## Example: Custom Object Store Integration
 
