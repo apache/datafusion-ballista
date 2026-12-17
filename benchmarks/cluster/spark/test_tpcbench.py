@@ -45,6 +45,9 @@ import tpcbench  # noqa: E402
 QUERIES_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "queries"
 )
+TPCDS_QUERIES_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "queries-tpcds"
+)
 
 
 class FakeDataFrame:
@@ -148,6 +151,19 @@ class TpcbenchTest(unittest.TestCase):
             (statement,) = tpcbench.load_statements(d, 1, renames)
         self.assertEqual(
             statement, "select ib_income_band_id, ib_income_band_sk_x from income_band"
+        )
+
+    def test_quoted_aliases_become_identifiers(self):
+        (statement,) = tpcbench.load_statements(TPCDS_QUERIES_DIR, 50, [])
+        self.assertIn("as `30 days`", statement)
+        self.assertIn("as `>120 days`", statement)
+        self.assertNotIn("'", statement)
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "q1.sql"), "w") as f:
+                f.write("select 'x' as a, c AS  'order count' from t where s = 'as'")
+            (statement,) = tpcbench.load_statements(d, 1, [])
+        self.assertEqual(
+            statement, "select 'x' as a, c AS  `order count` from t where s = 'as'"
         )
 
     def test_errors_keep_the_root_cause(self):
