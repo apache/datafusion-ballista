@@ -80,5 +80,9 @@ scheduler = ["dep:ballista-scheduler"]
 testcontainers = []
 
 [[test]]
+name = "cluster"
+required-features = ["executor", "scheduler"]
+
+[[test]]
 name = "flight_sql"
 required-features = ["executor", "scheduler"]

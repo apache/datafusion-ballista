@@ -132,6 +132,11 @@ up to that many tasks. Each task's plan, sent with iceberg-datafusion's
 physical codec, carries only the file groups of the partitions that task runs,
 so executors never read the table's metadata or manifests.
 
+`target_partitions` is 16 by default in a Ballista session. Nothing derives it
+from the cluster's size or the table's, so to spread a scan over more task
+slots than that, raise it with `SessionConfig::with_target_partitions` or
+`SET datafusion.execution.target_partitions = 64`.
+
 Only the node that plans a query talks to a catalog: the client, or the
 scheduler for SQL clients. Executors never need catalog configuration.
 
@@ -157,9 +162,13 @@ and executors must all set the same codecs in the same order.
   every `target_partitions`-th file, so a table with a few large files and many
   small ones can leave one task with most of the bytes. Large files aren't
   split.
-- **Plans grow with the files a scan reads.** Each task's plan lists its files,
-  about 1 KB each, and the scheduler lists every file of every scan in memory
-  while it plans the query.
+- **A scan runs as at most `target_partitions` tasks.** That's 16 by default,
+  however many executors there are; see [How it works](#how-it-works).
+- **Planning grows with the files a scan reads.** The scheduler lists every
+  file of every scan before any task starts, in one process, so planning time
+  and memory grow with the number of files. A `LIMIT` doesn't shorten the
+  listing: only filters that rule out files do. Each task's plan also lists its
+  files, about 1 KB each.
 - **Iceberg reader options don't reach a separate scheduler and executors.**
   Ballista sends a session's settings as key-value pairs, and DataFusion lists
   options such as `iceberg.execution.data_file_concurrency_limit` without their
@@ -181,8 +190,9 @@ and executors must all set the same codecs in the same order.
   commits, recreate the view or plan the query again.
 - **A separately deployed scheduler and executors** must link
   `ballista-iceberg` and be readied with `with_iceberg` (see
-  [SQL clients](#sql-clients)). The tests cover standalone mode and an
-  in-process scheduler serving Flight SQL.
+  [SQL clients](#sql-clients)). The tests cover standalone mode, a remote
+  client with a scheduler and two executors, and a scheduler serving Flight
+  SQL, each in one OS process: no test runs executors on separate machines.
 - **`ctx.catalog(name)` returns a wrapper.** `register_iceberg` wraps each
   catalog to pin its tables, so the result doesn't downcast to the type you
   registered. Keep the `Arc` you registered to reach it.
