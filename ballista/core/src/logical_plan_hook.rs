@@ -249,16 +249,15 @@ impl UserDefinedLogicalNodeCore for HiddenCache {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use datafusion::common::exec_err;
-    use datafusion::common::tree_node::TreeNode;
     use datafusion::execution::{SessionState, SessionStateBuilder};
-    use datafusion::logical_expr::{LogicalPlanBuilder, exists, lit};
+    use datafusion::logical_expr::{EmptyRelation, LogicalPlanBuilder, exists, lit};
     use datafusion::prelude::SessionConfig;
 
     use super::*;
-    use crate::test_utils::logical_plan_hook::{AlwaysFail, CountRuns};
+    use crate::test_utils::logical_plan_hook::{AlwaysFail, CountCalls};
 
     /// Limits the plan to `self.0` rows, so the plan shows which hooks ran and
     /// in what order.
@@ -295,27 +294,6 @@ mod tests {
         }
     }
 
-    /// Fails the first plan it's given that holds a `VALUES` list, and passes
-    /// every other plan through unchanged.
-    #[derive(Debug, Default)]
-    struct FailFirstValues(AtomicBool);
-
-    #[async_trait]
-    impl LogicalPlanHook for FailFirstValues {
-        async fn before_submit(
-            &self,
-            plan: LogicalPlan,
-            _session: &dyn Session,
-        ) -> Result<LogicalPlan> {
-            let has_values =
-                plan.exists(|node| Ok(matches!(node, LogicalPlan::Values(_))))?;
-            if has_values && !self.0.swap(true, Ordering::SeqCst) {
-                return exec_err!("rejected by FailFirstValues");
-            }
-            Ok(plan)
-        }
-    }
-
     /// Fails its `self.0`th call, counting from 1, and passes every other plan
     /// through unchanged.
     #[derive(Debug)]
@@ -342,6 +320,33 @@ mod tests {
         }
     }
 
+    /// Replaces each `HiddenCache` with an empty relation of the same schema,
+    /// so the plan no longer reads the cache.
+    #[derive(Debug)]
+    struct DropCaches;
+
+    #[async_trait]
+    impl LogicalPlanHook for DropCaches {
+        async fn before_submit(
+            &self,
+            plan: LogicalPlan,
+            _session: &dyn Session,
+        ) -> Result<LogicalPlan> {
+            let plan = plan.transform_up_with_subqueries(|node| {
+                if hidden_cache(&node).is_none() {
+                    return Ok(Transformed::no(node));
+                }
+                Ok(Transformed::yes(LogicalPlan::EmptyRelation(
+                    EmptyRelation {
+                        produce_one_row: false,
+                        schema: Arc::clone(node.schema()),
+                    },
+                )))
+            })?;
+            Ok(plan.data)
+        }
+    }
+
     /// A session whose config holds `hooks`, added in order.
     fn session(hooks: Vec<Arc<dyn LogicalPlanHook>>) -> SessionState {
         let config = hooks
@@ -353,16 +358,16 @@ mod tests {
     }
 
     /// Runs the hooks of `session` on `plan` and returns the result.
-    async fn run(plan: &LogicalPlan, session: &SessionState) -> Result<String> {
+    async fn hook(plan: &LogicalPlan, session: &SessionState) -> Result<String> {
         let plan = run_logical_plan_hooks(plan.clone(), session).await?;
         Ok(plan.display_indent().to_string())
     }
 
     /// Adds `hooks` to a session's config in order, then runs them on an empty
     /// plan and returns the result.
-    async fn run_hooks(hooks: Vec<Arc<dyn LogicalPlanHook>>) -> Result<String> {
+    async fn hook_empty_plan(hooks: Vec<Arc<dyn LogicalPlanHook>>) -> Result<String> {
         let plan = LogicalPlanBuilder::empty(true).build()?;
-        run(&plan, &session(hooks)).await
+        hook(&plan, &session(hooks)).await
     }
 
     /// `VALUES (0)`.
@@ -387,7 +392,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_leave_the_plan_alone_without_hooks() -> Result<()> {
-        assert_eq!(run_hooks(vec![]).await?, "EmptyRelation: rows=1");
+        assert_eq!(hook_empty_plan(vec![]).await?, "EmptyRelation: rows=1");
         Ok(())
     }
 
@@ -396,7 +401,7 @@ mod tests {
         let hooks: Vec<Arc<dyn LogicalPlanHook>> =
             vec![Arc::new(Limit(2)), Arc::new(Limit(1))];
         assert_eq!(
-            run_hooks(hooks).await?,
+            hook_empty_plan(hooks).await?,
             "Limit: skip=0, fetch=1\n  \
              Limit: skip=0, fetch=2\n    \
              EmptyRelation: rows=1"
@@ -404,14 +409,18 @@ mod tests {
         Ok(())
     }
 
+    /// A hook's error fails the run with that error, and the hooks after it
+    /// don't run.
     #[tokio::test]
     async fn should_fail_with_a_hooks_error() {
+        let record = Arc::new(Record::default());
         let hooks: Vec<Arc<dyn LogicalPlanHook>> =
-            vec![Arc::new(Limit(2)), Arc::new(AlwaysFail), Arc::new(Limit(1))];
+            vec![Arc::new(AlwaysFail), record.clone()];
         assert_eq!(
-            run_hooks(hooks).await.unwrap_err().to_string(),
+            hook_empty_plan(hooks).await.unwrap_err().to_string(),
             "Execution error: rejected by AlwaysFail"
         );
+        assert_eq!(*record.0.lock().unwrap(), Vec::<String>::new());
     }
 
     /// The plan is hooked on every run, but the cache's subplan only on the
@@ -419,18 +428,18 @@ mod tests {
     /// only the plan (3), keeping the cache's subplan from run 1.
     #[tokio::test]
     async fn should_hook_a_caches_subplan_on_the_first_run_only() -> Result<()> {
-        let session = session(vec![Arc::new(CountRuns::default())]);
+        let session = session(vec![Arc::new(CountCalls::default())]);
         let plan = cached_union_uncached()?;
 
         assert_eq!(
-            run(&plan, &session).await?,
+            hook(&plan, &session).await?,
             "Union\
              \n  BallistaCacheNode\
              \n    Values: (Int64(2))\
              \n  Values: (Int64(1))"
         );
         assert_eq!(
-            run(&plan, &session).await?,
+            hook(&plan, &session).await?,
             "Union\
              \n  BallistaCacheNode\
              \n    Values: (Int64(2))\
@@ -447,8 +456,8 @@ mod tests {
         let session = session(vec![record.clone()]);
         let plan = cached_union_uncached()?;
 
-        run(&plan, &session).await?;
-        run(&plan, &session).await?;
+        hook(&plan, &session).await?;
+        hook(&plan, &session).await?;
 
         let plan_seen = "Union\n  HiddenCache: c1\n  Values: (Int64(0))";
         assert_eq!(
@@ -464,7 +473,7 @@ mod tests {
     /// hooks the plan only (4).
     #[tokio::test]
     async fn should_hook_a_nested_cache_on_its_own() -> Result<()> {
-        let session = session(vec![Arc::new(CountRuns::default())]);
+        let session = session(vec![Arc::new(CountCalls::default())]);
         let outer_input = LogicalPlanBuilder::from(cache("inner", values()?))
             .union(values()?)?
             .build()?;
@@ -475,8 +484,8 @@ mod tests {
                         \n    BallistaCacheNode\
                         \n      Values: (Int64(3))\
                         \n    Values: (Int64(2))";
-        assert_eq!(run(&plan, &session).await?, expected);
-        assert_eq!(run(&plan, &session).await?, expected);
+        assert_eq!(hook(&plan, &session).await?, expected);
+        assert_eq!(hook(&plan, &session).await?, expected);
         Ok(())
     }
 
@@ -485,13 +494,13 @@ mod tests {
     /// the plan (3).
     #[tokio::test]
     async fn should_hook_a_cache_in_a_subquery_once() -> Result<()> {
-        let session = session(vec![Arc::new(CountRuns::default())]);
+        let session = session(vec![Arc::new(CountCalls::default())]);
         let plan = LogicalPlanBuilder::from(values()?)
             .filter(exists(Arc::new(cache("c1", values()?))))?
             .build()?;
 
         assert_eq!(
-            run(&plan, &session).await?,
+            hook(&plan, &session).await?,
             "Filter: EXISTS (<subquery>)\
              \n  Subquery:\
              \n    BallistaCacheNode\
@@ -499,7 +508,7 @@ mod tests {
              \n  Values: (Int64(1))"
         );
         assert_eq!(
-            run(&plan, &session).await?,
+            hook(&plan, &session).await?,
             "Filter: EXISTS (<subquery>)\
              \n  Subquery:\
              \n    BallistaCacheNode\
@@ -515,7 +524,7 @@ mod tests {
     #[tokio::test]
     async fn should_keep_a_hooked_cache_when_another_cache_fails() -> Result<()> {
         let session = session(vec![
-            Arc::new(CountRuns::default()),
+            Arc::new(CountCalls::default()),
             Arc::new(FailCall::new(3)),
         ]);
         let plan = LogicalPlanBuilder::from(cache("c1", values()?))
@@ -523,11 +532,11 @@ mod tests {
             .build()?;
 
         assert_eq!(
-            run(&plan, &session).await.unwrap_err().to_string(),
+            hook(&plan, &session).await.unwrap_err().to_string(),
             "Execution error: rejected call 3"
         );
         assert_eq!(
-            run(&plan, &session).await?,
+            hook(&plan, &session).await?,
             "Union\
              \n  BallistaCacheNode\
              \n    Values: (Int64(2))\
@@ -544,18 +553,35 @@ mod tests {
     #[tokio::test]
     async fn should_hook_a_cache_again_after_its_hooks_fail() -> Result<()> {
         let session = session(vec![
-            Arc::new(CountRuns::default()),
-            Arc::new(FailFirstValues::default()),
+            Arc::new(CountCalls::default()),
+            Arc::new(FailCall::new(2)),
         ]);
         let plan = cache("c1", values()?);
 
         assert_eq!(
-            run(&plan, &session).await.unwrap_err().to_string(),
-            "Execution error: rejected by FailFirstValues"
+            hook(&plan, &session).await.unwrap_err().to_string(),
+            "Execution error: rejected call 2"
         );
         let expected = "BallistaCacheNode\n  Values: (Int64(4))";
-        assert_eq!(run(&plan, &session).await?, expected);
-        assert_eq!(run(&plan, &session).await?, expected);
+        assert_eq!(hook(&plan, &session).await?, expected);
+        assert_eq!(hook(&plan, &session).await?, expected);
+        Ok(())
+    }
+
+    /// A cache a hook drops from the plan is not read, so its subplan is never
+    /// hooked: each run calls the hooks once, on the plan (1, then 2).
+    #[tokio::test]
+    async fn should_not_hook_a_cache_a_hook_drops() -> Result<()> {
+        let session =
+            session(vec![Arc::new(CountCalls::default()), Arc::new(DropCaches)]);
+        let plan = cached_union_uncached()?;
+
+        for call in [1, 2] {
+            assert_eq!(
+                hook(&plan, &session).await?,
+                format!("Union\n  EmptyRelation: rows=0\n  Values: (Int64({call}))")
+            );
+        }
         Ok(())
     }
 }

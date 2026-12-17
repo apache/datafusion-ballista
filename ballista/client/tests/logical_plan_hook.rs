@@ -25,7 +25,7 @@ mod standalone {
 
     use ballista::prelude::{SessionConfigExt, SessionContextExt};
     use ballista_core::logical_plan_hook::LogicalPlanHook;
-    use ballista_core::test_utils::logical_plan_hook::{AlwaysFail, CountRuns};
+    use ballista_core::test_utils::logical_plan_hook::{AlwaysFail, CountCalls};
     use datafusion::assert_batches_eq;
     use datafusion::error::Result;
     use datafusion::logical_expr::JoinType;
@@ -42,7 +42,7 @@ mod standalone {
 
     #[tokio::test]
     async fn should_run_the_hook_once_on_each_run_of_a_dataframe() -> Result<()> {
-        let ctx = context(CountRuns::default()).await?;
+        let ctx = context(CountCalls::default()).await?;
         let df = ctx.sql("SELECT column1 AS run FROM (VALUES (0))").await?;
 
         for run in ["| 1   |", "| 2   |"] {
@@ -61,7 +61,7 @@ mod standalone {
     /// cache (2). Runs 2 and 3 hook only the query (3, 4).
     #[tokio::test]
     async fn should_hook_a_cached_dataframe_once() -> Result<()> {
-        let ctx = context(CountRuns::default()).await?;
+        let ctx = context(CountCalls::default()).await?;
         set_option(&ctx, "ballista.cache.noop", "false").await;
         let cached = ctx
             .sql("SELECT column1 AS cached FROM (VALUES (0))")

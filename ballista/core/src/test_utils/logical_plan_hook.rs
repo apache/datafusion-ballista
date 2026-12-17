@@ -28,29 +28,30 @@ use datafusion::logical_expr::{LogicalPlan, Values, lit};
 use crate::logical_plan_hook::LogicalPlanHook;
 
 /// Replaces every `VALUES` list in a plan with one row holding `n`, the number
-/// of times this hook has run, starting at 1.
+/// of times this hook has been called, starting at 1.
 ///
-/// Run on `SELECT column1 AS run FROM (VALUES (0))`, a query returns which run
-/// of the hook it is, so a result of 1 and then 2 shows the hook ran exactly
-/// once per run, and that the plan it returned is the one that ran. A list in
-/// a cached frame shows which run hooked the cache.
+/// A run of a query calls it once, plus once for each cache whose subplan the
+/// run hooks. Run on `SELECT column1 AS run FROM (VALUES (0))`, which holds no
+/// cache, a query returns which run it is, so a result of 1 and then 2 shows
+/// the hook ran exactly once per run, and that the plan it returned is the one
+/// that ran. A list in a cached frame shows which call hooked the cache.
 #[derive(Debug, Default)]
-pub struct CountRuns(AtomicI64);
+pub struct CountCalls(AtomicI64);
 
 #[async_trait]
-impl LogicalPlanHook for CountRuns {
+impl LogicalPlanHook for CountCalls {
     async fn before_submit(
         &self,
         plan: LogicalPlan,
         _session: &dyn Session,
     ) -> Result<LogicalPlan> {
-        let run = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+        let call = self.0.fetch_add(1, Ordering::SeqCst) + 1;
         let plan = plan.transform_up_with_subqueries(|node| {
             Ok(match node {
                 LogicalPlan::Values(Values { schema, .. }) => {
                     Transformed::yes(LogicalPlan::Values(Values {
                         schema,
-                        values: vec![vec![lit(run)]],
+                        values: vec![vec![lit(call)]],
                     }))
                 }
                 node => Transformed::no(node),

@@ -31,7 +31,7 @@ use ballista_core::error::BallistaError;
 use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::scheduler_grpc_client::SchedulerGrpcClient;
-use ballista_core::test_utils::logical_plan_hook::CountRuns;
+use ballista_core::test_utils::logical_plan_hook::CountCalls;
 use ballista_core::utils::{
     GrpcClientConfig, create_grpc_client_connection, default_config_producer,
     default_session_builder,
@@ -348,12 +348,11 @@ async fn flight_sql_supports_prepared_statements() -> Result {
 }
 
 /// A prepared statement is planned once, but the scheduler runs its logical
-/// plan hooks each time it's executed. Preparing it and the DDL before it run
-/// none.
+/// plan hooks each time it's executed. Preparing it runs none.
 #[tokio::test]
 async fn flight_sql_runs_logical_plan_hooks_on_each_execution() -> Result {
     let config = default_config_producer()
-        .with_ballista_logical_plan_hook(Arc::new(CountRuns::default()));
+        .with_ballista_logical_plan_hook(Arc::new(CountCalls::default()));
     let url = start_cluster_with_config(config).await?;
     let mut client = connect(&url).await?;
 
