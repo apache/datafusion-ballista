@@ -229,13 +229,20 @@ mod custom_s3_config {
     use ballista::prelude::SessionConfigExt;
     use ballista_core::RuntimeProducer;
     use ballista_core::object_store::{CustomObjectStoreRegistry, S3Options};
+    use ballista_core::s3_credentials::{
+        S3CredentialContext, S3CredentialProvider, S3CredentialProviderFactory,
+        S3Credentials, register_s3_credential_provider_factory,
+    };
     use ballista_examples::test_util::examples_test_data;
     use datafusion::execution::SessionState;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionConfig;
     use datafusion::{assert_batches_eq, prelude::SessionContext};
     use datafusion::{error::DataFusionError, execution::SessionStateBuilder};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime};
     use testcontainers::runners::AsyncRunner;
 
     #[tokio::test]
@@ -376,6 +383,129 @@ mod custom_s3_config {
         ];
 
         assert_batches_eq!(expected, &result);
+        Ok(())
+    }
+
+    /// Hands out the RustFS credentials and counts how often it is asked.
+    #[derive(Debug)]
+    struct CountingProvider {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl S3CredentialProvider for CountingProvider {
+        async fn credentials(
+            &self,
+            ctx: &S3CredentialContext,
+        ) -> datafusion::error::Result<S3Credentials> {
+            assert_eq!(ctx.bucket, crate::common::BUCKET);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(S3Credentials {
+                access_key_id: ACCESS_KEY_ID.to_string(),
+                secret_access_key: SECRET_KEY.to_string(),
+                session_token: None,
+                expiry: Some(SystemTime::now() + Duration::from_secs(3600)),
+            })
+        }
+    }
+
+    struct CountingFactory {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl S3CredentialProviderFactory for CountingFactory {
+        fn create(
+            &self,
+            _options: &BTreeMap<String, String>,
+        ) -> datafusion::error::Result<Arc<dyn S3CredentialProvider>> {
+            Ok(Arc::new(CountingProvider {
+                calls: self.calls.clone(),
+            }))
+        }
+    }
+
+    // No s3.access_key_id or s3.secret_access_key is set anywhere, so the read
+    // and write can only succeed with the credentials the provider supplies.
+    #[tokio::test]
+    async fn should_read_and_write_with_credential_provider()
+    -> datafusion::error::Result<()> {
+        let test_data = examples_test_data();
+        let calls = Arc::new(AtomicUsize::new(0));
+        register_s3_credential_provider_factory(
+            "rustfs-test",
+            Arc::new(CountingFactory {
+                calls: calls.clone(),
+            }),
+        )?;
+
+        let container = crate::common::create_s3_container();
+        let node = container.start().await.unwrap();
+        node.exec(crate::common::create_bucket_command())
+            .await
+            .unwrap();
+        let endpoint_host = node.get_host().await.unwrap();
+        let endpoint_port = node
+            .get_host_port_ipv4(crate::common::S3_PORT)
+            .await
+            .unwrap();
+
+        let config_producer =
+            Arc::new(ballista_core::object_store::session_config_with_s3_support);
+        let runtime_producer: RuntimeProducer =
+            Arc::new(ballista_core::object_store::runtime_env_with_s3_support);
+        let session_builder =
+            Arc::new(ballista_core::object_store::session_state_with_s3_support);
+        let state = session_builder(config_producer())?;
+        let (host, port) = crate::common::setup_test_cluster_with_builders(
+            config_producer,
+            runtime_producer,
+            session_builder,
+        )
+        .await;
+
+        let ctx =
+            SessionContext::remote_with_state(&format!("df://{host}:{port}"), state)
+                .await?;
+        ctx.sql("SET s3.allow_http = true").await?.show().await?;
+        ctx.sql("SET s3.credential.provider = 'rustfs-test'")
+            .await?
+            .show()
+            .await?;
+        ctx.sql(&format!(
+            "SET s3.endpoint = 'http://{endpoint_host}:{endpoint_port}'"
+        ))
+        .await?
+        .show()
+        .await?;
+
+        ctx.register_parquet(
+            "test",
+            &format!("{test_data}/alltypes_plain.parquet"),
+            Default::default(),
+        )
+        .await?;
+        let path = format!("s3://{}/provider_test.parquet", crate::common::BUCKET);
+        ctx.sql("select * from test")
+            .await?
+            .write_parquet(&path, Default::default(), Default::default())
+            .await?;
+        ctx.register_parquet("written_table", &path, Default::default())
+            .await?;
+
+        let result = ctx
+            .sql("select max(id) as max, min(id) as min from written_table")
+            .await?
+            .collect()
+            .await?;
+        let expected = [
+            "+-----+-----+",
+            "| max | min |",
+            "+-----+-----+",
+            "| 7   | 0   |",
+            "+-----+-----+",
+        ];
+        assert_batches_eq!(expected, &result);
+        assert!(calls.load(Ordering::SeqCst) > 0, "provider was never asked");
         Ok(())
     }
 
