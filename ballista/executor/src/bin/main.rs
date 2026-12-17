@@ -88,6 +88,8 @@ async fn main() -> ballista_core::error::Result<()> {
         .with_ansi(false)
         .with_thread_names(config.print_thread_info)
         .with_thread_ids(config.print_thread_info)
+        // A failed log write (for example to a full disk) must not panic.
+        .log_internal_errors(false)
         .with_env_filter(log_filter);
 
     // File layer

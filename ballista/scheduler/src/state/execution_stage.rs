@@ -972,7 +972,13 @@ impl RunningStage {
     /// failure counters using the task's `global_input_partition_ids`.
     pub fn update_task_info(&mut self, task_id: usize, status: TaskStatus) -> bool {
         debug!("Updating TaskInfo for task_id {task_id}");
-        let task_info = &self.task_infos[task_id];
+        let Some(task_info) = self.task_infos.get(task_id) else {
+            warn!(
+                "Ignore TaskStatus update for task_id {task_id} of stage {}, which has no such task",
+                self.stage_id
+            );
+            return false;
+        };
         if let task_status::Status::Failed(FailedTask {
             failed_reason:
                 Some(FailedReason::TaskKilled(_)) | Some(FailedReason::ResultLost(_)),
@@ -2110,10 +2116,11 @@ mod tests {
         ));
     }
 
-    /// After `reset_tasks` marks a task as ResultLost, a late status update
-    /// from the (now lost) executor must be rejected without panicking.
+    /// Once `reset_tasks` marks a task as ResultLost, a late status from its
+    /// lost executor is rejected. So is a status for a task the stage never
+    /// handed out, which leaves the stage as it was.
     #[test]
-    fn test_update_task_info_after_executor_lost() {
+    fn test_update_task_info_rejects_lost_and_unknown_tasks() {
         let mut stage = make_running_stage(2);
         append_running_task(&mut stage, 0, "executor-1", vec![0]);
         append_running_task(&mut stage, 1, "executor-1", vec![1]);
@@ -2123,22 +2130,57 @@ mod tests {
         // Executor heartbeat times out - tasks are marked lost and
         // their partitions get pushed back to pending.
         let reset_count = stage.reset_tasks("executor-1");
-        assert_eq!(reset_count, 2);
-        assert_eq!(stage.pending.remaining(), 2);
-        assert!(matches!(
-            &stage.task_infos[0].task_status,
-            task_status::Status::Failed(FailedTask {
-                failed_reason: Some(FailedReason::ResultLost(_)),
-                ..
-            })
-        ));
+        assert_eq!(reset_count, 2, "the tasks reset");
+        assert_eq!(
+            stage.pending.remaining(),
+            2,
+            "the pending partitions after the reset"
+        );
+        assert!(
+            matches!(
+                &stage.task_infos[0].task_status,
+                task_status::Status::Failed(FailedTask {
+                    failed_reason: Some(FailedReason::ResultLost(_)),
+                    ..
+                })
+            ),
+            "the reset task is lost"
+        );
 
-        // Late status update from the (now lost) executor.
-        let status = make_task_status(0);
-        let result = stage.update_task_info(0, status);
+        assert!(
+            !stage.update_task_info(0, make_task_status(0)),
+            "a late status from the lost executor is rejected"
+        );
 
-        // Should gracefully reject the update, not panic.
-        assert!(!result);
+        let failure_numbers = stage.task_failure_numbers.clone();
+        assert!(
+            !stage.update_task_info(2, make_task_status(2)),
+            "a status for a task the stage never handed out is rejected"
+        );
+        assert_eq!(
+            stage.task_infos.len(),
+            2,
+            "the stage's tasks after the unknown task's status"
+        );
+        assert!(
+            stage.task_infos.iter().all(|info| matches!(
+                info.task_status,
+                task_status::Status::Failed(FailedTask {
+                    failed_reason: Some(FailedReason::ResultLost(_)),
+                    ..
+                })
+            )),
+            "the stage's tasks are still lost after the unknown task's status"
+        );
+        assert_eq!(
+            stage.pending.remaining(),
+            2,
+            "the stage's pending partitions after the unknown task's status"
+        );
+        assert_eq!(
+            stage.task_failure_numbers, failure_numbers,
+            "the stage's failure counts after the unknown task's status"
+        );
     }
 
     #[test]

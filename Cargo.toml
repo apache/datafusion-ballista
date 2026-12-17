@@ -78,14 +78,11 @@ prost = "0.14"
 rstest = { version = "0.29" }
 tikv-jemallocator = { version = "0.8" }
 tonic = { version = "0.14" }
-tonic-build = { version = "0.14", default-features = false, features = [
-    "transport",
-] }
 tonic-prost = { version = "0.14" }
 tonic-prost-build = { version = "0.14" }
 tracing = "0.1"
 tracing-appender = "0.2.2"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
 
 async-trait = { version = "0.1" }
 axum = "0.8.9"
