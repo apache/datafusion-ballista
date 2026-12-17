@@ -35,19 +35,25 @@ use iceberg::Runtime;
 use iceberg_datafusion::codec::IcebergPhysicalCodec;
 use iceberg_datafusion::read::{EagerFileScanTaskProvider, IcebergDataSource};
 
+use crate::IcebergOptions;
 use crate::wire::RUNTIME;
 
 /// Composes `codec`, or Ballista's when `None`, with iceberg-datafusion's
-/// [`IcebergPhysicalCodec`] after it. Decoded scans read their files on the
-/// runtime that rebuilds tables.
+/// [`IcebergPhysicalCodec`], configured by `options`, after it. Decoded scans
+/// read their files on the runtime that rebuilds tables.
 pub(crate) fn physical_codec_after(
     codec: Option<Arc<dyn PhysicalExtensionCodec>>,
+    options: &IcebergOptions,
 ) -> Arc<dyn PhysicalExtensionCodec> {
     let codec =
         codec.unwrap_or_else(|| Arc::new(BallistaPhysicalExtensionCodec::default()));
+    let mut iceberg = IcebergPhysicalCodec::new(Runtime::new(&RUNTIME));
+    if let Some(file_io_codec) = &options.file_io_codec {
+        iceberg = iceberg.with_file_io_codec(Arc::clone(file_io_codec));
+    }
     Arc::new(ComposedPhysicalExtensionCodec::new(vec![
         codec,
-        Arc::new(IcebergPhysicalCodec::new(Runtime::new(&RUNTIME))),
+        Arc::new(iceberg),
     ]))
 }
 

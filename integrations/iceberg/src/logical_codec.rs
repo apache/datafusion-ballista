@@ -28,10 +28,12 @@ use datafusion::common::{Result, TableReference, exec_err, not_impl_err};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Extension, LogicalPlan};
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
+use iceberg_datafusion::codec::FileIOCodec;
 use iceberg_datafusion::metadata::IcebergMetadataTableProvider;
 use iceberg_datafusion::{IcebergTableProvider, IcebergTableSource};
 use serde::{Deserialize, Serialize};
 
+use crate::IcebergOptions;
 use crate::wire::{self, TableWire};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -47,18 +49,25 @@ struct ProviderWire {
 ///
 /// [`register_iceberg`]: crate::register_iceberg
 #[derive(Debug)]
-pub(crate) struct IcebergLogicalCodec;
+pub(crate) struct IcebergLogicalCodec {
+    file_io_codec: Option<Arc<dyn FileIOCodec>>,
+}
 
 impl IcebergLogicalCodec {
-    /// Composes `codec`, or Ballista's when `None`, with this codec after it.
+    /// Composes `codec`, or Ballista's when `None`, with this codec, configured
+    /// by `options`, after it.
     pub(crate) fn after(
         codec: Option<Arc<dyn LogicalExtensionCodec>>,
+        options: &IcebergOptions,
     ) -> Arc<dyn LogicalExtensionCodec> {
         let codec =
             codec.unwrap_or_else(|| Arc::new(BallistaLogicalExtensionCodec::default()));
+        let iceberg = Self {
+            file_io_codec: options.file_io_codec.clone(),
+        };
         Arc::new(ComposedLogicalExtensionCodec::new(vec![
             codec,
-            Arc::new(Self),
+            Arc::new(iceberg),
         ]))
     }
 }
@@ -82,10 +91,11 @@ impl LogicalExtensionCodec for IcebergLogicalCodec {
         buf: &[u8],
         table_ref: &TableReference,
         schema: SchemaRef,
-        _ctx: &TaskContext,
+        ctx: &TaskContext,
     ) -> Result<Arc<dyn TableProvider>> {
         let ProviderWire { table, snapshot_id } = wire::decode(buf)?;
-        let provider = IcebergTableProvider::from_table(table.load()?, snapshot_id)?;
+        let table = table.load(self.file_io_codec.as_deref(), ctx)?;
+        let provider = IcebergTableProvider::from_table(table, snapshot_id)?;
         // Metadata files never change, so the version gives the schema the
         // client planned against, unless the two run different versions of
         // this crate.
@@ -108,7 +118,7 @@ impl LogicalExtensionCodec for IcebergLogicalCodec {
         {
             match provider.source() {
                 IcebergTableSource::Static { table, snapshot_id } => ProviderWire {
-                    table: TableWire::new(table)?,
+                    table: TableWire::new(table, self.file_io_codec.as_deref())?,
                     snapshot_id: *snapshot_id,
                 },
                 IcebergTableSource::Catalog { .. } => {

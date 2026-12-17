@@ -21,11 +21,13 @@
 use std::fmt;
 use std::sync::LazyLock;
 
-use datafusion::common::{DataFusionError, exec_datafusion_err};
+use datafusion::common::{DataFusionError, exec_datafusion_err, exec_err};
+use datafusion::execution::TaskContext;
 use iceberg::io::FileIO;
 use iceberg::spec::TableMetadata;
 use iceberg::table::Table;
 use iceberg::{Runtime, TableIdent};
+use iceberg_datafusion::codec::FileIOCodec;
 use iceberg_datafusion::to_datafusion_error;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -60,8 +62,18 @@ pub(crate) fn block_on<T: Send + 'static>(
 pub(crate) struct TableWire {
     identifier: TableIdent,
     metadata_location: String,
-    file_io: serde_json::Value,
+    file_io: FileIoWire,
     readonly: bool,
+}
+
+/// A table's storage access, as iceberg-datafusion's physical codec sends a
+/// scan's.
+#[derive(Serialize, Deserialize)]
+enum FileIoWire {
+    /// [`FileIO::serialize_all`]: every property, storage credentials included.
+    Serialized(serde_json::Value),
+    /// What a [`FileIOCodec`] wrote.
+    Custom(Vec<u8>),
 }
 
 impl fmt::Debug for TableWire {
@@ -76,29 +88,63 @@ impl fmt::Debug for TableWire {
 }
 
 impl TableWire {
-    pub(crate) fn new(table: &Table) -> Result<Self, DataFusionError> {
-        let file_io = table
-            .file_io()
-            .serialize_all()
-            .map_err(to_datafusion_error)?;
+    /// Sends `table`'s storage access as `codec` encodes it, or serialized in
+    /// full without one.
+    pub(crate) fn new(
+        table: &Table,
+        codec: Option<&dyn FileIOCodec>,
+    ) -> Result<Self, DataFusionError> {
+        let file_io = match codec {
+            Some(codec) => {
+                let mut buf = Vec::new();
+                codec.try_encode(table.file_io(), &mut buf)?;
+                FileIoWire::Custom(buf)
+            }
+            None => {
+                let file_io = table
+                    .file_io()
+                    .serialize_all()
+                    .map_err(to_datafusion_error)?;
+                FileIoWire::Serialized(
+                    serde_json::from_slice(&file_io).map_err(json_err)?,
+                )
+            }
+        };
         Ok(Self {
             identifier: table.identifier().clone(),
             metadata_location: table
                 .metadata_location_result()
                 .map_err(to_datafusion_error)?
                 .to_string(),
-            file_io: serde_json::from_slice(&file_io).map_err(json_err)?,
+            file_io,
             readonly: table.readonly(),
         })
     }
 
-    /// Rebuilds the table, reading its metadata file.
-    pub(crate) fn load(self) -> Result<Table, DataFusionError> {
-        block_on(self.read())?.map_err(to_datafusion_error)
+    /// Rebuilds the table, reading its metadata file. Storage access is
+    /// rebuilt with `codec`, which must be the one that encoded it.
+    pub(crate) fn load(
+        self,
+        codec: Option<&dyn FileIOCodec>,
+        ctx: &TaskContext,
+    ) -> Result<Table, DataFusionError> {
+        let file_io = match (&self.file_io, codec) {
+            (FileIoWire::Serialized(file_io), _) => {
+                let bytes = serde_json::to_vec(file_io).map_err(json_err)?;
+                FileIO::deserialize_all(&bytes).map_err(to_datafusion_error)?
+            }
+            (FileIoWire::Custom(buf), Some(codec)) => codec.try_decode(buf, ctx)?,
+            (FileIoWire::Custom(_), None) => {
+                return exec_err!(
+                    "The encoded Iceberg table needs a FileIOCodec to decode its storage \
+                     access: set the same IcebergOptions on the client and the scheduler"
+                );
+            }
+        };
+        block_on(self.read(file_io))?.map_err(to_datafusion_error)
     }
 
-    async fn read(self) -> iceberg::Result<Table> {
-        let file_io = FileIO::deserialize_all(&serde_json::to_vec(&self.file_io)?)?;
+    async fn read(self, file_io: FileIO) -> iceberg::Result<Table> {
         let metadata =
             TableMetadata::read_from(&file_io, &self.metadata_location).await?;
         Table::builder()

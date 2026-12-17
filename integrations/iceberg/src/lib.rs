@@ -62,12 +62,14 @@
 //! - A view, or a `DataFrame` or prepared statement reused across runs, reads
 //!   the version from when it was planned.
 //! - No encrypted tables.
-//! - Storage credentials travel in plain text.
+//! - Storage credentials travel in plain text, unless a [`FileIOCodec`] is set
+//!   with [`IcebergOptions`].
 
 mod catalog;
 #[cfg(feature = "executor")]
 mod executor;
 mod logical_codec;
+mod options;
 mod physical_codec;
 #[cfg(feature = "scheduler")]
 mod scheduler;
@@ -88,8 +90,11 @@ use crate::physical_codec::{IcebergPartitionSliceableResolver, physical_codec_af
 
 #[cfg(feature = "executor")]
 pub use crate::executor::ExecutorProcessConfigExt;
+pub use crate::options::IcebergOptions;
 #[cfg(feature = "scheduler")]
 pub use crate::scheduler::SchedulerConfigExt;
+/// How [`IcebergOptions::with_file_io_codec`] sends storage access.
+pub use iceberg_datafusion::codec::FileIOCodec;
 
 /// Readies a client's session for Iceberg: adds the Iceberg codecs after the
 /// session's codecs and Iceberg's partition-sliceable resolver after its
@@ -98,14 +103,26 @@ pub use crate::scheduler::SchedulerConfigExt;
 /// files and sends each task its own, and pins each catalog-backed table a
 /// query names to the version its catalog serves when the query is planned. A
 /// session that is already ready is returned unchanged.
-pub fn register_iceberg(mut state: SessionState) -> SessionState {
+pub fn register_iceberg(state: SessionState) -> SessionState {
+    register_iceberg_with(state, &IcebergOptions::default())
+}
+
+/// [`register_iceberg`] with `options`, which the scheduler and executors must
+/// share.
+pub fn register_iceberg_with(
+    mut state: SessionState,
+    options: &IcebergOptions,
+) -> SessionState {
     if state.catalog_list().is::<PinningCatalogList>() {
         return state;
     }
     let config = state.config_mut();
-    let logical =
-        IcebergLogicalCodec::after(Some(config.ballista_logical_extension_codec()));
-    let physical = physical_codec_after(Some(config.ballista_physical_extension_codec()));
+    let logical = IcebergLogicalCodec::after(
+        Some(config.ballista_logical_extension_codec()),
+        options,
+    );
+    let physical =
+        physical_codec_after(Some(config.ballista_physical_extension_codec()), options);
     let resolver = IcebergPartitionSliceableResolver::after(
         config.ballista_partition_sliceable_resolver(),
     );
@@ -114,7 +131,7 @@ pub fn register_iceberg(mut state: SessionState) -> SessionState {
         .with_ballista_logical_extension_codec(logical)
         .with_ballista_physical_extension_codec(physical)
         .with_ballista_partition_sliceable_resolver(resolver);
-    register_iceberg_options(config);
+    register_iceberg_session_options(config);
     let catalogs = PinningCatalogList(state.catalog_list().clone());
     // `new_from_existing` would otherwise give the session a new ID.
     let session_id = state.session_id().to_string();
@@ -127,7 +144,7 @@ pub fn register_iceberg(mut state: SessionState) -> SessionState {
 /// Registers iceberg-datafusion's `iceberg.*` session options in `config`,
 /// keeping any already set, and turns on eager file planning: executors can
 /// only read a scan whose files the scheduler listed.
-fn register_iceberg_options(config: &mut SessionConfig) {
+fn register_iceberg_session_options(config: &mut SessionConfig) {
     let extensions = &mut config.options_mut().extensions;
     let mut iceberg = extensions
         .get::<IcebergDataFusionConfig>()

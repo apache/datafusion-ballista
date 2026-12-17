@@ -25,14 +25,14 @@ use datafusion::catalog::CatalogProvider;
 
 use crate::logical_codec::IcebergLogicalCodec;
 use crate::physical_codec::{IcebergPartitionSliceableResolver, physical_codec_after};
-use crate::register_iceberg;
+use crate::{IcebergOptions, register_iceberg_with};
 
 /// Readies a [`SchedulerConfig`] for Iceberg.
 pub trait SchedulerConfigExt {
     /// Adds the Iceberg codecs after any codecs already set, and
     /// Iceberg's partition-sliceable resolver after any resolver already set, so
     /// a scan split between tasks sends each task only its own files. Mounts
-    /// `catalogs` in each session, readied with [`register_iceberg`]. The
+    /// `catalogs` in each session, readied with [`register_iceberg`](crate::register_iceberg). The
     /// scheduler plans queries from Flight SQL clients itself, so they can
     /// then query those catalogs.
     ///
@@ -42,15 +42,32 @@ pub trait SchedulerConfigExt {
         self,
         catalogs: impl IntoIterator<Item = (N, Arc<dyn CatalogProvider>)>,
     ) -> Self;
+
+    /// [`Self::with_iceberg`] with `options`, which clients and executors must
+    /// share.
+    fn with_iceberg_options<N: Into<String>>(
+        self,
+        catalogs: impl IntoIterator<Item = (N, Arc<dyn CatalogProvider>)>,
+        options: &IcebergOptions,
+    ) -> Self;
 }
 
 impl SchedulerConfigExt for SchedulerConfig {
     fn with_iceberg<N: Into<String>>(
-        mut self,
+        self,
         catalogs: impl IntoIterator<Item = (N, Arc<dyn CatalogProvider>)>,
     ) -> Self {
-        let logical = IcebergLogicalCodec::after(self.override_logical_codec.take());
-        let physical = physical_codec_after(self.override_physical_codec.take());
+        self.with_iceberg_options(catalogs, &IcebergOptions::default())
+    }
+
+    fn with_iceberg_options<N: Into<String>>(
+        mut self,
+        catalogs: impl IntoIterator<Item = (N, Arc<dyn CatalogProvider>)>,
+        options: &IcebergOptions,
+    ) -> Self {
+        let logical =
+            IcebergLogicalCodec::after(self.override_logical_codec.take(), options);
+        let physical = physical_codec_after(self.override_physical_codec.take(), options);
         let resolver = IcebergPartitionSliceableResolver::after(
             self.partition_sliceable_resolver.take(),
         );
@@ -65,8 +82,9 @@ impl SchedulerConfigExt for SchedulerConfig {
             .into_iter()
             .map(|(name, catalog)| (name.into(), catalog))
             .collect();
+        let options = options.clone();
         self.with_override_session_builder(Arc::new(move |config| {
-            let state = register_iceberg(base(config)?);
+            let state = register_iceberg_with(base(config)?, &options);
             for (name, catalog) in &catalogs {
                 state
                     .catalog_list()

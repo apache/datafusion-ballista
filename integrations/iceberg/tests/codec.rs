@@ -26,7 +26,7 @@ mod iceberg_nodes {
     use std::sync::Arc;
 
     use ballista_core::extension::SessionConfigExt;
-    use ballista_iceberg::register_iceberg;
+    use ballista_iceberg::{IcebergOptions, register_iceberg};
     use datafusion::arrow::datatypes::Schema;
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::arrow::util::pretty::pretty_format_batches;
@@ -51,7 +51,10 @@ mod iceberg_nodes {
         IcebergTableSource, to_datafusion_error,
     };
 
-    use crate::common::{catalog_table, iceberg_state, insert, memory_catalog};
+    use crate::common::{
+        LocalStorageCodec, catalog_table, iceberg_state, iceberg_state_with, insert,
+        memory_catalog,
+    };
 
     /// A Ballista client session readied for Iceberg, with `target_partitions`.
     fn session(target_partitions: usize) -> SessionContext {
@@ -356,6 +359,41 @@ mod iceberg_nodes {
             error.to_string(),
             "Execution error: Iceberg table t decoded with another schema than it was \
              planned with: run the same ballista-iceberg on client and scheduler"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_refuse_a_table_sent_with_a_file_io_codec_it_lacks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = memory_catalog(dir.path()).await;
+        let table = insert(&catalog, "(1, 'a')").await;
+        let options =
+            IcebergOptions::default().with_file_io_codec(Arc::new(LocalStorageCodec));
+        let client = iceberg_state_with(SessionConfig::new(), &options);
+        let t = TableReference::bare("t");
+        let provider = Arc::new(IcebergTableProvider::from_table(table, None)?);
+        let schema = provider.schema();
+        let mut buf = Vec::new();
+        client
+            .config()
+            .ballista_logical_extension_codec()
+            .try_encode_table_provider(&t, provider, &mut buf)?;
+
+        let ctx = session(1);
+        let error = ctx
+            .state()
+            .config()
+            .ballista_logical_extension_codec()
+            .try_decode_table_provider(&buf, &t, schema, &ctx.task_ctx())
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Execution error: The encoded Iceberg table needs a FileIOCodec to decode \
+             its storage access: set the same IcebergOptions on the client and the \
+             scheduler"
         );
 
         Ok(())

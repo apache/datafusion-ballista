@@ -143,6 +143,34 @@ slots than that, raise it with `SessionConfig::with_target_partitions` or
 Only the node that plans a query talks to a catalog: the client, or the
 scheduler for SQL clients. Executors never need catalog configuration.
 
+## Keeping storage credentials out of plans
+
+By default, each table and scan is sent with its serialized `FileIO`, whose
+properties include its storage credentials, as Iceberg Java does with Spark.
+Catalog-vended credentials then reach executors that have none of their own.
+
+Where executors have their own credentials, such as an instance role, or policy
+forbids credentials in plans, implement `FileIOCodec` and set it with
+`IcebergOptions`. Each table and scan is then sent as the codec encodes its
+`FileIO`, and each process rebuilds the `FileIO` with the codec, supplying its
+own credentials. The client, the scheduler and the executors must set the same
+options:
+
+```rust
+use ballista_iceberg::{IcebergOptions, register_iceberg_with};
+
+let options = IcebergOptions::default().with_file_io_codec(Arc::new(MyCodec));
+
+// The client:
+let state = register_iceberg_with(state, &options);
+// The scheduler:
+let config = SchedulerConfig::default().with_iceberg_options(catalogs, &options);
+// The executors:
+let config = ExecutorProcessConfig::default().with_iceberg_options(&options);
+```
+
+A plan encoded with a codec fails to decode where none is set.
+
 ## Combining with other table formats
 
 `register_iceberg` and `with_iceberg` add the Iceberg codecs after the codecs
@@ -186,9 +214,11 @@ and executors must all set the same codecs in the same order.
   `SET`s don't.
 - **No encrypted tables.** A table with `encryption.key-id` set fails to load
   on the scheduler and executors, which have no key management client.
-- **Storage credentials travel in plain text.** Each table's and scan's
-  serialized `FileIO` includes them, so the links between client, scheduler and
-  executors must be trusted.
+- **Storage credentials travel in plain text by default.** Each table's and
+  scan's serialized `FileIO` includes them, so the links between client,
+  scheduler and executors must be trusted, unless a `FileIOCodec` keeps them out
+  (see
+  [Keeping storage credentials out of plans](#keeping-storage-credentials-out-of-plans)).
 - **A view keeps the version from when it was created.** DataFusion stores a
   view as a planned query, and tables are pinned when a query is planned. The
   same goes for a `DataFrame` or a Flight SQL prepared statement run more than

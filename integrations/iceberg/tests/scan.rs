@@ -28,20 +28,51 @@ mod standalone {
     use ballista_core::config::{
         BALLISTA_ADAPTIVE_PLANNER_ENABLED, BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK,
     };
+    use ballista_iceberg::IcebergOptions;
     use datafusion::error::Result;
     use datafusion::prelude::{SessionConfig, SessionContext};
     use datafusion::{assert_batches_eq, assert_batches_sorted_eq};
     use iceberg_datafusion::IcebergTableProvider;
 
     use crate::common::{
-        assert_standalone_scans, catalog_table, iceberg_state, insert, load,
-        memory_catalog,
+        LocalStorageCodec, assert_standalone_scans, catalog_table, iceberg_state,
+        iceberg_state_with, insert, load, memory_catalog, with_secret,
     };
 
     #[tokio::test]
     async fn should_scan_latest_and_older_versions() -> Result<()> {
         let dir = tempfile::tempdir()?;
         assert_standalone_scans(memory_catalog(dir.path()).await).await
+    }
+
+    #[tokio::test]
+    async fn should_scan_with_a_file_io_codec() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = memory_catalog(dir.path()).await;
+        let table = with_secret(insert(&catalog, "(1, 'a'), (2, 'b')").await);
+        let options =
+            IcebergOptions::default().with_file_io_codec(Arc::new(LocalStorageCodec));
+        let state = iceberg_state_with(SessionConfig::new_with_ballista(), &options);
+        let ctx = SessionContext::standalone_with_state(state).await?;
+        let provider = IcebergTableProvider::from_table(table, None)?;
+        ctx.register_table("t", Arc::new(provider))?;
+
+        let result = ctx
+            .sql("SELECT * FROM t ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        let expected = [
+            "+----+------+",
+            "| id | name |",
+            "+----+------+",
+            "| 1  | a    |",
+            "| 2  | b    |",
+            "+----+------+",
+        ];
+        assert_batches_eq!(expected, &result);
+
+        Ok(())
     }
 
     // A known limitation: a view stores its planned query, and tables are
