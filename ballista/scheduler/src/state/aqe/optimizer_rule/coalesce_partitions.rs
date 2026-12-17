@@ -94,6 +94,11 @@
 //! when any leaf is sorted. Such a stage is usually the final merge of an
 //! `ORDER BY`, which runs as one task whatever its input partition count.
 //!
+//! The rule also leaves the stage alone when a leaf keeps a constant of each
+//! input partition, such as the literal column of a `UNION ALL` branch. Each
+//! partition is sorted on its own value, and a coalesced reader would
+//! interleave the values of the partitions it groups.
+//!
 //! # Carrier semantics
 //!
 //! The `CoalescePlan` lives on the upstream `ExchangeExec`; the rule does
