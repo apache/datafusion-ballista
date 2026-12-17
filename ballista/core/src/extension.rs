@@ -1082,7 +1082,7 @@ pub struct BallistaCacheNode {
 /// reaches the cache sets it, and every copy of the cache's node shares it, so
 /// later runs and rebuilds read the tables the cache was built from.
 ///
-/// It records when the cache's tables were read, not which cache it is, so
+/// It records which tables the cache reads, not which cache it is, so
 /// comparisons and hashing ignore it.
 #[derive(Clone, Default)]
 struct HookedInput(Arc<tokio::sync::OnceCell<LogicalPlan>>);

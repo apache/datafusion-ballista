@@ -95,9 +95,10 @@ let config = SessionConfig::new_with_ballista()
 ```
 
 A hook runs once each time a query is submitted, on the node that planned it,
-before the plan is encoded or physically planned. A reused `DataFrame` or Flight
-SQL prepared statement runs it again on every run. Hooks run in the order they
-were added.
+before the plan is encoded or physically planned, plus once on a cache's
+subplan the first time a run reaches the cache (see below). A reused
+`DataFrame` or Flight SQL prepared statement runs it again on every run. Hooks
+run in the order they were added.
 
 - For a client, add the hook to the configuration of the session state the
   context is built from. It runs in the client's query planner, after
@@ -107,15 +108,18 @@ were added.
   or `with_override_session_builder`. It runs before the scheduler optimizes
   the plan. A plan sent by a client isn't hooked again on the scheduler.
 
-A `DataFrame::cache()` is computed once and then reused, so its subplan is
-hooked once, not on every run. The first run that reaches a cache passes the
-cache's subplan to the hooks on its own, and the cache keeps what they return.
-Every later run submits the kept subplan, so a cache that is rebuilt after its
-data is lost reads the same tables as the first build. Hooks never see inside a
-cache: in the plan a hook is given, each cache is a childless `HiddenCache` node
-with the cache's schema, which the hook should leave in place. If the hooks fail
-on a cache's subplan, that cache keeps nothing and the next run hooks it again.
-A cache whose subplan was hooked keeps it even if the run fails afterwards.
+By default `DataFrame::cache()` does nothing, so a cached frame's subplan is
+part of the plan and hooked on every run. With `ballista.cache.noop` set to
+`false`, a cache is computed once and then reused, so its subplan is hooked
+once, not on every run. The first run that reaches a cache passes the cache's
+subplan to the hooks on its own, and the cache keeps what they return. That run
+and every later one submit the kept subplan, so a cache that is rebuilt after
+its data is lost reads the same tables as the first build. Hooks never see
+inside a cache: in the plan a hook is given, each cache is a childless
+`HiddenCache` node with the cache's schema, which the hook should leave in
+place. If the hooks fail on a cache's subplan, that cache keeps nothing and the
+next run hooks it again. A cache whose subplan was hooked keeps it even if the
+run fails afterwards.
 
 A hook must return a plan with the same schema. A client's plan is already
 optimized, so a `TableScan` may hold pushed-down filters, a projection and a
@@ -131,10 +135,10 @@ tables must look inside them as well, for example with
 `LogicalPlan::transform_up_with_subqueries`, as `transform` and `apply` don't.
 
 Hooks don't run for plans the client or the scheduler runs itself, such as
-`SHOW`, DDL or a query of `information_schema` alone, for a session whose query
-planner is replaced with `with_ballista_query_planner` (unless that planner
-delegates to `BallistaQueryPlanner`), or for a physical plan submitted with
-`execute_physical_plan`.
+`SHOW`, DDL, `SET` or a query of `information_schema` alone, for a session
+whose query planner is replaced with `with_ballista_query_planner` (unless that
+planner delegates to `BallistaQueryPlanner`), or for a physical plan submitted
+with `execute_physical_plan`.
 
 ## Example: Custom Object Store Integration
 

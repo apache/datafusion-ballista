@@ -45,8 +45,9 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 ///
 /// # When it runs
 ///
-/// Once per run, on the node that planned the query, before the plan is
-/// encoded or physically planned:
+/// Once on each run's plan, plus once on a cache's subplan the first time a
+/// run reaches the cache (see [Caches](#caches)). Hooks run on the node that
+/// planned the query, before the plan is encoded or physically planned:
 ///
 /// - On a client, in [`BallistaQueryPlanner`], after DataFusion has optimized
 ///   the plan.
@@ -57,7 +58,8 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 ///
 /// - A plan the client runs itself, such as `SHOW` or a query of
 ///   `information_schema` alone, or a statement Flight SQL runs on the
-///   scheduler itself, such as DDL, `SHOW` or a catalog query.
+///   scheduler itself, such as DDL, `SET`, `SHOW` or a query of
+///   `information_schema` alone.
 /// - A session whose query planner is replaced with
 ///   [`SessionConfigExt::with_ballista_query_planner`], unless that planner
 ///   delegates to [`BallistaQueryPlanner`].
@@ -65,8 +67,10 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 ///
 /// # Caches
 ///
-/// A `DataFrame::cache()` is computed once and then reused, so its subplan is
-/// hooked once, not on every run. The first run that reaches a cache passes the
+/// By default `DataFrame::cache()` does nothing, so a cached frame's subplan is
+/// part of the plan and hooked on every run. With `ballista.cache.noop` set to
+/// `false`, a cache is computed once and then reused, so its subplan is hooked
+/// once, not on every run. The first run that reaches a cache passes the
 /// cache's subplan to the hooks on its own, and the cache keeps what they
 /// return. That run and every later one submit the kept subplan, so a cache
 /// rebuilt after its data is lost reads the same tables as the first build. A
@@ -76,13 +80,14 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 /// Each cache keeps its subplan on its own. If the hooks fail on a cache's
 /// subplan, that cache keeps nothing, so the next run hooks it again. A cache
 /// whose subplan was hooked keeps it even if the run fails afterwards, for
-/// example because the hooks fail on another cache or the job fails: the next
-/// run reads the tables that run's hooks chose.
+/// example because the hooks fail on another cache or the job fails. Later
+/// runs then read the tables the failed run's hooks chose.
 ///
 /// Hooks never see inside a cache. Where a plan holds one, a hook sees a
 /// childless `HiddenCache` node with the cache's schema, and the cache takes
 /// its place again once every hook has run. A hook should leave that node in
-/// place; if a hook drops it, the run doesn't read the cache.
+/// place; if a hook drops it, the run doesn't read the cache, and the cache's
+/// subplan isn't hooked.
 ///
 /// # Contract
 ///
@@ -127,9 +132,10 @@ pub async fn run_logical_plan_hooks(
     run_hooks(&hooks, plan, session).await
 }
 
-/// Runs `hooks` on `plan` with each cache in it hidden, then puts each cache
-/// that is still there back, reading its hooked input. Boxed, as it calls
-/// itself to hook a cache's input.
+/// Runs `hooks` on `plan` with each cache in it hidden. Then, for each cache
+/// still in the plan, hooks the cache's input if no run has yet, and puts the
+/// cache back, reading its hooked input. Boxed, as it calls itself to hook a
+/// cache's input.
 fn run_hooks<'a>(
     hooks: &'a [Arc<dyn LogicalPlanHook>],
     plan: LogicalPlan,

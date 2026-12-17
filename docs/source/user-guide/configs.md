@@ -83,7 +83,7 @@ fn with_ballista_logical_plan_hook(
 
 which could be used to change default ballista behavior.
 
-A `LogicalPlanHook` runs once each time a query is submitted, on the node that
+A `LogicalPlanHook` runs each time a query is submitted, on the node that
 planned it: the client, or the scheduler for a Flight SQL client. A reused
 `DataFrame` or prepared statement runs it again on every run, so it is where an
 integration decides what should be decided when a query runs rather than when
