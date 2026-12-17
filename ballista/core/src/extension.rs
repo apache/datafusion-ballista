@@ -1126,8 +1126,9 @@ impl BallistaCacheNode {
 
     /// Passes this cache's input to `run_hooks` and keeps what it returns,
     /// unless this node or a copy of it already has. Concurrent calls run it
-    /// once. If `run_hooks` fails, nothing is kept, so the next call runs it
-    /// again.
+    /// once. If `run_hooks` fails, this cache keeps nothing, so the next call
+    /// runs it again. What it keeps is kept even if the run that called it
+    /// fails afterwards.
     pub(crate) async fn hook_input<F, Fut>(
         &self,
         run_hooks: F,

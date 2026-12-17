@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{DFSchemaRef, Result, internal_datafusion_err};
 use datafusion::logical_expr::{
     Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore,
@@ -70,8 +70,14 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 /// cache's subplan to the hooks on its own, and the cache keeps what they
 /// return. That run and every later one submit the kept subplan, so a cache
 /// rebuilt after its data is lost reads the same tables as the first build. A
-/// cache in a cache's subplan is hooked once in the same way, before the
+/// cache in a cache's subplan is hooked once in the same way, after the
 /// subplan that holds it.
+///
+/// Each cache keeps its subplan on its own. If the hooks fail on a cache's
+/// subplan, that cache keeps nothing, so the next run hooks it again. A cache
+/// whose subplan was hooked keeps it even if the run fails afterwards, for
+/// example because the hooks fail on another cache or the job fails: the next
+/// run reads the tables that run's hooks chose.
 ///
 /// Hooks never see inside a cache. Where a plan holds one, a hook sees a
 /// childless `HiddenCache` node with the cache's schema, and the cache takes
@@ -86,6 +92,13 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 /// [`TableProviderFilterPushDown::Exact`] is applied nowhere else. A hook that
 /// replaces a scan's source must replace it with one that applies them the
 /// same way, or the query returns wrong rows.
+///
+/// A plan may hold subqueries in its expressions, such as `IN`, `EXISTS` or a
+/// scalar subquery. A Flight SQL plan isn't optimized yet, so it keeps every
+/// one, and the optimizer can leave some in a client's plan too. A hook that
+/// rewrites tables must look inside them as well, for example with
+/// [`LogicalPlan::transform_up_with_subqueries`], as `transform` and `apply`
+/// don't.
 ///
 /// [`BallistaQueryPlanner`]: crate::planner::BallistaQueryPlanner
 /// [`execute_physical_plan`]: crate::execution_plans::execute_physical_plan
@@ -141,10 +154,10 @@ fn run_hooks<'a>(
     })
 }
 
-/// Replaces each outermost cache in `plan` with a [`HiddenCache`]. The result
-/// is transformed if `plan` holds a cache.
+/// Replaces each outermost cache in `plan`, subqueries included, with a
+/// [`HiddenCache`]. The result is transformed if `plan` holds a cache.
 fn hide_caches(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    plan.transform_down(|node| {
+    plan.transform_down_with_subqueries(|node| {
         let LogicalPlan::Extension(extension) = &node else {
             return Ok(Transformed::no(node));
         };
@@ -160,22 +173,23 @@ fn hide_caches(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     })
 }
 
-/// Returns the caches hidden in `plan`.
-fn hidden_caches(plan: &LogicalPlan) -> Result<Vec<&BallistaCacheNode>> {
+/// Returns the caches hidden in `plan`, subqueries included. Each is a copy
+/// that shares what the cache keeps.
+fn hidden_caches(plan: &LogicalPlan) -> Result<Vec<BallistaCacheNode>> {
     let mut caches = vec![];
-    plan.apply(|node| {
+    plan.apply_with_subqueries(|node| {
         if let Some(HiddenCache(cache)) = hidden_cache(node) {
-            caches.push(cache);
+            caches.push(cache.clone());
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(caches)
 }
 
-/// Replaces each [`HiddenCache`] in `plan` with its cache, reading its hooked
-/// input.
+/// Replaces each [`HiddenCache`] in `plan`, subqueries included, with its
+/// cache, reading its hooked input.
 fn restore_caches(plan: LogicalPlan) -> Result<LogicalPlan> {
-    let plan = plan.transform_up(|node| {
+    let plan = plan.transform_up_with_subqueries(|node| {
         let Some(HiddenCache(cache)) = hidden_cache(&node) else {
             return Ok(Transformed::no(node));
         };
@@ -235,11 +249,12 @@ impl UserDefinedLogicalNodeCore for HiddenCache {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use datafusion::common::exec_err;
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::execution::{SessionState, SessionStateBuilder};
-    use datafusion::logical_expr::{LogicalPlanBuilder, lit};
+    use datafusion::logical_expr::{LogicalPlanBuilder, exists, lit};
     use datafusion::prelude::SessionConfig;
 
     use super::*;
@@ -296,6 +311,32 @@ mod tests {
                 plan.exists(|node| Ok(matches!(node, LogicalPlan::Values(_))))?;
             if has_values && !self.0.swap(true, Ordering::SeqCst) {
                 return exec_err!("rejected by FailFirstValues");
+            }
+            Ok(plan)
+        }
+    }
+
+    /// Fails its `self.0`th call, counting from 1, and passes every other plan
+    /// through unchanged.
+    #[derive(Debug)]
+    struct FailCall(usize, AtomicUsize);
+
+    impl FailCall {
+        fn new(call: usize) -> Self {
+            Self(call, AtomicUsize::new(0))
+        }
+    }
+
+    #[async_trait]
+    impl LogicalPlanHook for FailCall {
+        async fn before_submit(
+            &self,
+            plan: LogicalPlan,
+            _session: &dyn Session,
+        ) -> Result<LogicalPlan> {
+            let call = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == self.0 {
+                return exec_err!("rejected call {call}");
             }
             Ok(plan)
         }
@@ -436,6 +477,63 @@ mod tests {
                         \n    Values: (Int64(2))";
         assert_eq!(run(&plan, &session).await?, expected);
         assert_eq!(run(&plan, &session).await?, expected);
+        Ok(())
+    }
+
+    /// A cache in a subquery is hidden and hooked once like any other: run 1
+    /// hooks the plan (1), then the cache's subplan (2), and run 2 hooks only
+    /// the plan (3).
+    #[tokio::test]
+    async fn should_hook_a_cache_in_a_subquery_once() -> Result<()> {
+        let session = session(vec![Arc::new(CountRuns::default())]);
+        let plan = LogicalPlanBuilder::from(values()?)
+            .filter(exists(Arc::new(cache("c1", values()?))))?
+            .build()?;
+
+        assert_eq!(
+            run(&plan, &session).await?,
+            "Filter: EXISTS (<subquery>)\
+             \n  Subquery:\
+             \n    BallistaCacheNode\
+             \n      Values: (Int64(2))\
+             \n  Values: (Int64(1))"
+        );
+        assert_eq!(
+            run(&plan, &session).await?,
+            "Filter: EXISTS (<subquery>)\
+             \n  Subquery:\
+             \n    BallistaCacheNode\
+             \n      Values: (Int64(2))\
+             \n  Values: (Int64(3))"
+        );
+        Ok(())
+    }
+
+    /// A cache keeps its hooked subplan even if the run fails on another
+    /// cache: run 1 hooks the plan (1) and `c1`'s subplan (2), then fails on
+    /// `c2`'s (3). Run 2 hooks the plan (4) and only `c2`'s subplan (5).
+    #[tokio::test]
+    async fn should_keep_a_hooked_cache_when_another_cache_fails() -> Result<()> {
+        let session = session(vec![
+            Arc::new(CountRuns::default()),
+            Arc::new(FailCall::new(3)),
+        ]);
+        let plan = LogicalPlanBuilder::from(cache("c1", values()?))
+            .union(cache("c2", values()?))?
+            .build()?;
+
+        assert_eq!(
+            run(&plan, &session).await.unwrap_err().to_string(),
+            "Execution error: rejected call 3"
+        );
+        assert_eq!(
+            run(&plan, &session).await?,
+            "Union\
+             \n  BallistaCacheNode\
+             \n    Values: (Int64(2))\
+             \n  BallistaCacheNode\
+             \n    Values: (Int64(5))"
+        );
         Ok(())
     }
 

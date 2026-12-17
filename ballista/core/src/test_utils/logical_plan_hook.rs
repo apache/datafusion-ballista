@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Result, exec_err};
 use datafusion::logical_expr::{LogicalPlan, Values, lit};
 
@@ -45,7 +45,7 @@ impl LogicalPlanHook for CountRuns {
         _session: &dyn Session,
     ) -> Result<LogicalPlan> {
         let run = self.0.fetch_add(1, Ordering::SeqCst) + 1;
-        let plan = plan.transform_up(|node| {
+        let plan = plan.transform_up_with_subqueries(|node| {
             Ok(match node {
                 LogicalPlan::Values(Values { schema, .. }) => {
                     Transformed::yes(LogicalPlan::Values(Values {

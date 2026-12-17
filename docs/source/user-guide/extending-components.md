@@ -113,7 +113,9 @@ cache's subplan to the hooks on its own, and the cache keeps what they return.
 Every later run submits the kept subplan, so a cache that is rebuilt after its
 data is lost reads the same tables as the first build. Hooks never see inside a
 cache: in the plan a hook is given, each cache is a childless `HiddenCache` node
-with the cache's schema, which the hook should leave in place.
+with the cache's schema, which the hook should leave in place. If the hooks fail
+on a cache's subplan, that cache keeps nothing and the next run hooks it again.
+A cache whose subplan was hooked keeps it even if the run fails afterwards.
 
 A hook must return a plan with the same schema. A client's plan is already
 optimized, so a `TableScan` may hold pushed-down filters, a projection and a
@@ -121,6 +123,12 @@ limit, and a filter its source accepted as `Exact` isn't applied anywhere else.
 A hook that swaps a scan's source must use one that applies them the same way,
 or the query returns wrong rows. An error from a hook fails the query with that
 error.
+
+A plan may hold subqueries in its expressions, such as `IN`, `EXISTS` or a
+scalar subquery. A Flight SQL plan isn't optimized yet, so it keeps every one,
+and the optimizer can leave some in a client's plan too. A hook that rewrites
+tables must look inside them as well, for example with
+`LogicalPlan::transform_up_with_subqueries`, as `transform` and `apply` don't.
 
 Hooks don't run for plans the client or the scheduler runs itself, such as
 `SHOW`, DDL or a query of `information_schema` alone, for a session whose query
