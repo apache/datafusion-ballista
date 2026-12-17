@@ -14,9 +14,9 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-
 //! Encodes and decodes plans with the Iceberg codecs, as Ballista does between
-//! client, scheduler and executors.
+//! client, scheduler and executors, and restricts scans to a task's partitions,
+//! as the scheduler does.
 
 mod common;
 
@@ -25,26 +25,75 @@ mod iceberg_nodes {
     use std::sync::Arc;
 
     use ballista_core::extension::SessionConfigExt;
-    use ballista_iceberg::{IcebergLogicalCodec, register_iceberg};
+    use ballista_iceberg::register_iceberg;
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::arrow::util::pretty::pretty_format_batches;
     use datafusion::assert_batches_eq;
     use datafusion::catalog::TableProvider;
     use datafusion::common::{Result, TableReference};
-    use datafusion::datasource::source::DataSourceExec;
     use datafusion::execution::SessionStateBuilder;
-    use datafusion::physical_plan::{collect, displayable};
-    use datafusion::prelude::{SessionContext, col, lit};
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::{
+        ExecutionPlan, collect, collect_partitioned, displayable,
+    };
+    use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
     use datafusion_proto::bytes::{
         logical_plan_from_bytes_with_extension_codec,
         logical_plan_to_bytes_with_extension_codec,
     };
-    use datafusion_proto::logical_plan::LogicalExtensionCodec;
     use datafusion_proto::physical_plan::DefaultPhysicalProtoConverter;
     use iceberg::inspect::MetadataTableType;
-    use iceberg_datafusion::IcebergStaticTableProvider;
     use iceberg_datafusion::metadata::IcebergMetadataTableProvider;
-    use iceberg_datafusion::read::IcebergDataSource;
+    use iceberg_datafusion::{
+        DataFileConcurrencyLimit, IcebergDataFusionConfig, IcebergTableProvider,
+    };
 
     use crate::common::{catalog_table, insert, memory_catalog};
+
+    /// A Ballista client session readied for Iceberg, with `target_partitions`.
+    fn session(target_partitions: usize) -> SessionContext {
+        let config = SessionConfig::new().with_target_partitions(target_partitions);
+        let state = SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features()
+            .build();
+        SessionContext::new_with_state(register_iceberg(state))
+    }
+
+    /// `provider` as the scheduler receives it from the client.
+    fn send_table(
+        ctx: &SessionContext,
+        provider: Arc<dyn TableProvider>,
+    ) -> Result<Arc<dyn TableProvider>> {
+        let codec = ctx.state().config().ballista_logical_extension_codec();
+        let table = TableReference::bare("t");
+        let schema = provider.schema();
+        let mut buf = Vec::new();
+        codec.try_encode_table_provider(&table, provider, &mut buf)?;
+        codec.try_decode_table_provider(&buf, &table, schema, &ctx.task_ctx())
+    }
+
+    /// `plan` as an executor receives it from the scheduler.
+    fn send_plan(
+        ctx: &SessionContext,
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        // The session's codecs: Ballista's, then Iceberg's.
+        let codec = ctx.state().config().ballista_physical_extension_codec();
+        let mut buf = Vec::new();
+        codec.try_encode(plan, &mut buf, &DefaultPhysicalProtoConverter {})?;
+        codec.try_decode(
+            &buf,
+            &[],
+            &ctx.task_ctx(),
+            &DefaultPhysicalProtoConverter {},
+        )
+    }
+
+    fn one_line(plan: &Arc<dyn ExecutionPlan>) -> String {
+        displayable(plan.as_ref()).one_line().to_string()
+    }
 
     #[tokio::test]
     async fn should_keep_scan_snapshot_projection_filter_and_fetch() -> Result<()> {
@@ -53,40 +102,159 @@ mod iceberg_nodes {
         let first = insert(&catalog, "(1, 'a'), (2, 'b'), (3, 'c')").await;
         let first = first.metadata().current_snapshot_id().unwrap();
         let table = insert(&catalog, "(4, 'd')").await;
-        let provider =
-            IcebergStaticTableProvider::try_new_from_table_snapshot(table, first).await?;
-        let state = SessionStateBuilder::new().with_default_features().build();
-        let ctx = SessionContext::new_with_state(register_iceberg(state));
+        let provider = IcebergTableProvider::from_table(table, Some(first))?;
+        let ctx = session(4);
         let filters = [col("id").gt(lit(1))];
-        let scan = provider
-            .scan(&ctx.state(), Some(&vec![1]), &filters, Some(1))
+        let scan = send_table(&ctx, Arc::new(provider))?
+            .scan(&ctx.state(), Some(&[1]), &filters, Some(1))
             .await?;
 
-        // The session's codecs: Ballista's, then Iceberg's.
-        let codec = ctx.state().config().ballista_physical_extension_codec();
-        let mut buf = Vec::new();
-        codec.try_encode(scan, &mut buf, &DefaultPhysicalProtoConverter {})?;
-        let decoded = codec.try_decode(
-            &buf,
-            &[],
-            &ctx.task_ctx(),
-            &DefaultPhysicalProtoConverter {},
-        )?;
+        let decoded = send_plan(&ctx, scan)?;
 
-        let source = decoded
-            .downcast_ref::<DataSourceExec>()
-            .and_then(|exec| exec.data_source().downcast_ref::<IcebergDataSource>())
-            .unwrap();
-        assert_eq!(source.snapshot_id(), Some(first));
+        // The first snapshot holds one file, the table two.
         assert_eq!(
-            displayable(decoded.as_ref()).one_line().to_string(),
-            "DataSourceExec: format=iceberg, projection=[name], predicate=id > 1, fetch=1\n"
+            one_line(&decoded),
+            "DataSourceExec: format=iceberg, projection=[name], provider=eager, \
+             planned_files=1, predicates=[id > 1], fetch=1\n"
         );
         let result = collect(decoded, ctx.task_ctx()).await?;
         let expected = ["+------+", "| name |", "+------+", "| b    |", "+------+"];
         assert_batches_eq!(expected, &result);
 
         Ok(())
+    }
+
+    /// Commits `(1, 'a')`, `(2, 'b')` and `(3, 'c')` one at a time, so `ns.t`
+    /// holds three files, and returns it scanned as the scheduler plans it, in
+    /// `ctx`.
+    async fn three_file_scan(
+        dir: &std::path::Path,
+        ctx: &SessionContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let catalog = memory_catalog(dir).await;
+        insert(&catalog, "(1, 'a')").await;
+        insert(&catalog, "(2, 'b')").await;
+        let table = insert(&catalog, "(3, 'c')").await;
+        let provider = IcebergTableProvider::from_table(table, None)?;
+        send_table(ctx, Arc::new(provider))?
+            .scan(&ctx.state(), None, &[], None)
+            .await
+    }
+
+    #[test]
+    fn should_turn_on_eager_file_planning_and_keep_other_iceberg_options() {
+        let mut iceberg = IcebergDataFusionConfig::default();
+        iceberg.execution.eager_file_planning = false;
+        iceberg.execution.data_file_concurrency_limit =
+            DataFileConcurrencyLimit::Fixed(4);
+        let config = SessionConfig::new().with_option_extension(iceberg.clone());
+        let state = SessionStateBuilder::new().with_config(config).build();
+
+        let state = register_iceberg(state);
+
+        iceberg.execution.eager_file_planning = true;
+        // It has no `PartialEq`.
+        let registered = state
+            .config()
+            .options()
+            .extensions
+            .get::<IcebergDataFusionConfig>();
+        assert_eq!(format!("{registered:?}"), format!("{:?}", Some(&iceberg)));
+    }
+
+    #[tokio::test]
+    async fn should_deal_a_scans_files_to_its_partitions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = session(2);
+
+        let decoded = send_plan(&ctx, three_file_scan(dir.path(), &ctx).await?)?;
+
+        assert_eq!(
+            one_line(&decoded),
+            "DataSourceExec: format=iceberg, projection=[id, name], provider=eager, \
+             planned_files=3\n"
+        );
+        // Three files dealt to two partitions.
+        let result = collect_partitioned(decoded, ctx.task_ctx()).await?;
+        assert_eq!(
+            result
+                .iter()
+                .map(|batches| rows(batches))
+                .collect::<Vec<_>>(),
+            [2, 1]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_restrict_eager_scans_to_a_tasks_partitions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = session(3);
+        let scan = three_file_scan(dir.path(), &ctx).await?;
+        let resolver = ctx
+            .state()
+            .config()
+            .ballista_partition_sliceable_resolver()
+            .unwrap();
+        let whole: Vec<Vec<RecordBatch>> =
+            collect_partitioned(scan.clone(), ctx.task_ctx()).await?;
+
+        let restricted = resolver
+            .restrict_to_partitions(&scan, vec![], &[2, 0])
+            .unwrap()?;
+        let decoded = send_plan(&ctx, restricted)?;
+
+        assert_eq!(
+            one_line(&decoded),
+            "DataSourceExec: format=iceberg, projection=[id, name], provider=eager, \
+             planned_files=2\n"
+        );
+        let result = collect_partitioned(decoded, ctx.task_ctx()).await?;
+        assert_eq!(
+            pretty(&result),
+            pretty(&[whole[2].clone(), whole[0].clone()])
+        );
+        // Each partition holds one of the files.
+        assert_eq!(
+            whole
+                .iter()
+                .map(|batches| rows(batches))
+                .collect::<Vec<_>>(),
+            [1, 1, 1]
+        );
+
+        Ok(())
+    }
+
+    fn rows(batches: &[RecordBatch]) -> usize {
+        batches.iter().map(RecordBatch::num_rows).sum()
+    }
+
+    /// Each partition's rows, as a table.
+    fn pretty(partitions: &[Vec<RecordBatch>]) -> Vec<String> {
+        partitions
+            .iter()
+            .map(|batches| pretty_format_batches(batches).unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn should_leave_other_nodes_to_other_resolvers() {
+        let ctx = session(2);
+        let resolver = ctx
+            .state()
+            .config()
+            .ballista_partition_sliceable_resolver()
+            .unwrap();
+        let empty: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+
+        assert!(
+            resolver
+                .restrict_to_partitions(&empty, vec![], &[0])
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -125,8 +293,38 @@ mod iceberg_nodes {
         assert_batches_eq!(expected, &run(&select).await?);
         assert_eq!(
             run(&insert_c).await.unwrap_err().to_string(),
-            "This feature is not implemented: INSERT INTO an Iceberg table isn't \
-             supported on Ballista yet"
+            "This feature is not implemented: Write operations are not supported on a \
+             detached Iceberg table"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_refuse_a_table_decoded_with_another_schema() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = memory_catalog(dir.path()).await;
+        let table = insert(&catalog, "(1, 'a')").await;
+        let ctx = session(1);
+        let codec = ctx.state().config().ballista_logical_extension_codec();
+        let t = TableReference::bare("t");
+        let mut buf = Vec::new();
+        let provider = Arc::new(IcebergTableProvider::from_table(table, None)?);
+        codec.try_encode_table_provider(&t, provider, &mut buf)?;
+
+        let error = codec
+            .try_decode_table_provider(
+                &buf,
+                &t,
+                Arc::new(Schema::empty()),
+                &ctx.task_ctx(),
+            )
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Execution error: Iceberg table t decoded with another schema than it was \
+             planned with: run the same ballista-iceberg on client and scheduler"
         );
 
         Ok(())
@@ -146,8 +344,13 @@ mod iceberg_nodes {
         let dir = tempfile::tempdir()?;
         let catalog = memory_catalog(dir.path()).await;
         let table = insert(&catalog, "(1, 'a')").await;
+        // The session's codecs: Ballista's, then Iceberg's.
+        let codec = session(1)
+            .state()
+            .config()
+            .ballista_logical_extension_codec();
         let encode = |provider: Arc<dyn TableProvider>| {
-            IcebergLogicalCodec
+            codec
                 .try_encode_table_provider(
                     &TableReference::bare("t"),
                     provider,
@@ -159,16 +362,20 @@ mod iceberg_nodes {
 
         assert_eq!(
             encode(Arc::new(catalog_table(&catalog).await)),
-            "Execution error: Iceberg table t is catalog-backed but wasn't pinned to \
-             a version: build the client's session with ballista_iceberg::register_iceberg"
+            "Execution error: no composed codec could encode it: codec 0: This feature is \
+             not implemented: LogicalExtensionCodec is not provided; codec 1: Execution \
+             error: Iceberg table t is catalog-backed but wasn't pinned to a version: \
+             build the client's session with ballista_iceberg::register_iceberg"
         );
         assert_eq!(
-            encode(Arc::new(IcebergMetadataTableProvider::new(
+            encode(Arc::new(IcebergMetadataTableProvider::try_new(
                 table,
                 MetadataTableType::Snapshots
-            ))),
-            "This feature is not implemented: Iceberg metadata table t isn't supported \
-             on Ballista yet"
+            )?)),
+            "Execution error: no composed codec could encode it: codec 0: This feature is \
+             not implemented: LogicalExtensionCodec is not provided; codec 1: This \
+             feature is not implemented: Iceberg metadata table t isn't supported on \
+             Ballista yet"
         );
 
         Ok(())
@@ -179,8 +386,9 @@ mod iceberg_nodes {
 mod other_nodes {
     use std::sync::Arc;
 
+    use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
     use ballista_core::extension::SessionConfigExt;
-    use ballista_iceberg::{IcebergLogicalCodec, IcebergPhysicalCodec, register_iceberg};
+    use ballista_iceberg::register_iceberg;
     use datafusion::arrow::datatypes::Schema;
     use datafusion::catalog::TableProvider;
     use datafusion::common::{Result, TableReference};
@@ -188,11 +396,10 @@ mod other_nodes {
     use datafusion::execution::{SessionStateBuilder, TaskContext};
     use datafusion::logical_expr::{Extension, LogicalPlan};
     use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
+    use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
     use datafusion::prelude::SessionConfig;
     use datafusion_proto::logical_plan::LogicalExtensionCodec;
-    use datafusion_proto::physical_plan::{
-        DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
-    };
 
     /// A codec that encodes any table as `inner`, and decodes only that.
     #[derive(Debug)]
@@ -234,6 +441,23 @@ mod other_nodes {
         }
     }
 
+    /// A resolver that restricts any `EmptyExec`, and nothing else.
+    #[derive(Debug)]
+    struct EmptyResolver;
+
+    impl PartitionSliceableResolver for EmptyResolver {
+        fn restrict_to_partitions(
+            &self,
+            plan: &Arc<dyn ExecutionPlan>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+            partitions: &[usize],
+        ) -> Option<Result<Arc<dyn ExecutionPlan>>> {
+            plan.downcast_ref::<EmptyExec>()?;
+            let empty = EmptyExec::new(plan.schema()).with_partitions(partitions.len());
+            Some(Ok(Arc::new(empty)))
+        }
+    }
+
     #[test]
     fn should_keep_the_session_codecs_first() -> Result<()> {
         let config =
@@ -265,47 +489,58 @@ mod other_nodes {
     }
 
     #[test]
-    fn should_refuse_other_nodes() {
+    fn should_keep_the_session_resolver_first() -> Result<()> {
+        let config = SessionConfig::new()
+            .with_ballista_partition_sliceable_resolver(Arc::new(EmptyResolver));
+        let state = SessionStateBuilder::new().with_config(config).build();
+        let resolver = register_iceberg(state)
+            .config()
+            .ballista_partition_sliceable_resolver()
+            .unwrap();
         let schema = Arc::new(Schema::empty());
-        let logical = IcebergLogicalCodec
-            .try_encode_table_provider(
-                &TableReference::bare("t"),
-                Arc::new(EmptyTable::new(schema.clone())),
-                &mut Vec::new(),
-            )
-            .unwrap_err();
+        let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema.clone()));
+        let row: Arc<dyn ExecutionPlan> = Arc::new(PlaceholderRowExec::new(schema));
+
+        let restricted = resolver
+            .restrict_to_partitions(&empty, vec![], &[3, 5])
+            .unwrap()?;
+
+        // EmptyResolver's restriction: an EmptyExec with a partition for each.
         assert_eq!(
-            logical.to_string(),
-            "This feature is not implemented: t isn't an Iceberg table"
+            (
+                restricted.name(),
+                restricted.output_partitioning().partition_count()
+            ),
+            ("EmptyExec", 2)
+        );
+        assert!(
+            resolver
+                .restrict_to_partitions(&row, vec![], &[0])
+                .is_none()
         );
 
-        let physical = IcebergPhysicalCodec
-            .try_encode(
-                Arc::new(EmptyExec::new(schema)),
-                &mut Vec::new(),
-                &DefaultPhysicalProtoConverter {},
-            )
-            .unwrap_err();
-        assert_eq!(
-            physical.to_string(),
-            "This feature is not implemented: EmptyExec isn't an Iceberg scan"
-        );
+        Ok(())
     }
 
     #[test]
-    fn should_reject_malformed_payload() {
-        let err = IcebergPhysicalCodec
-            .try_decode(
-                b"inner",
-                &[],
-                &TaskContext::default(),
-                &DefaultPhysicalProtoConverter {},
+    fn should_refuse_other_tables() {
+        let schema = Arc::new(Schema::empty());
+        let state = SessionStateBuilder::new().build();
+        let codec = register_iceberg(state)
+            .config()
+            .ballista_logical_extension_codec();
+        let error = codec
+            .try_encode_table_provider(
+                &TableReference::bare("t"),
+                Arc::new(EmptyTable::new(schema)),
+                &mut Vec::new(),
             )
             .unwrap_err();
         assert_eq!(
-            err.to_string(),
-            "Execution error: invalid ballista-iceberg payload: expected value at line 1 \
-             column 1"
+            error.to_string(),
+            "Execution error: no composed codec could encode it: codec 0: This feature is \
+             not implemented: LogicalExtensionCodec is not provided; codec 1: This \
+             feature is not implemented: t isn't an Iceberg table"
         );
     }
 }

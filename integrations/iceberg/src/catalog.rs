@@ -20,22 +20,15 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{
-    CatalogProvider, CatalogProviderList, SchemaProvider, Session, TableProvider,
+    CatalogProvider, CatalogProviderList, SchemaProvider, TableProvider,
 };
-use datafusion::common::{Result, not_impl_err};
+use datafusion::common::Result;
 use datafusion::datasource::TableType;
-use datafusion::datasource::source::DataSourceExec;
-use datafusion::logical_expr::dml::InsertOp;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
-use datafusion::physical_plan::ExecutionPlan;
-use iceberg::table::Table;
-use iceberg_datafusion::read::IcebergDataSource;
-use iceberg_datafusion::{IcebergCatalogTableProvider, to_datafusion_error};
+use iceberg_datafusion::{IcebergTableProvider, IcebergTableSource, to_datafusion_error};
 
-/// A session's catalogs, serving each catalog-backed Iceberg table as a
-/// [`PinnedTable`].
+/// A session's catalogs, serving each catalog-backed Iceberg table as a static
+/// [`IcebergTableProvider`] of the version its catalog serves now.
 ///
 /// DataFusion looks up each table a query names once, while planning it, so
 /// every scan of a table in the query reads the same version, and encoding the
@@ -109,19 +102,19 @@ impl SchemaProvider for PinningSchema {
         let Some(table) = self.0.table(name).await? else {
             return Ok(None);
         };
-        let Some(provider) = table.downcast_ref::<IcebergCatalogTableProvider>() else {
+        let Some(IcebergTableSource::Catalog { catalog, ident }) = table
+            .downcast_ref::<IcebergTableProvider>()
+            .map(IcebergTableProvider::source)
+        else {
             return Ok(Some(table));
         };
-        let pinned = provider
-            .catalog()
-            .load_table(provider.table_ident())
+        let pinned = catalog
+            .load_table(ident)
             .await
             .map_err(to_datafusion_error)?;
-        Ok(Some(Arc::new(PinnedTable {
-            table: pinned,
-            snapshot_id: None,
-            schema: provider.schema(),
-        })))
+        Ok(Some(Arc::new(IcebergTableProvider::from_table(
+            pinned, None,
+        )?)))
     }
 
     async fn table_type(&self, name: &str) -> Result<Option<TableType>> {
@@ -142,63 +135,5 @@ impl SchemaProvider for PinningSchema {
 
     fn table_exist(&self, name: &str) -> bool {
         self.0.table_exist(name)
-    }
-}
-
-/// One version of an Iceberg table, read with the schema the client planned
-/// against.
-///
-/// Not an [`IcebergStaticTableProvider`]: that derives its schema from the
-/// table, which may have evolved since planning, and is built asynchronously,
-/// which a codec's decode can't await.
-///
-/// [`IcebergStaticTableProvider`]: iceberg_datafusion::IcebergStaticTableProvider
-#[derive(Debug)]
-pub(crate) struct PinnedTable {
-    pub(crate) table: Table,
-    pub(crate) snapshot_id: Option<i64>,
-    pub(crate) schema: SchemaRef,
-}
-
-#[async_trait]
-impl TableProvider for PinnedTable {
-    fn schema(&self) -> SchemaRef {
-        self.schema.clone()
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let source = IcebergDataSource::builder(self.table.clone(), self.schema.clone())
-            .with_snapshot_id(self.snapshot_id)
-            .with_projection(projection)
-            .with_filters(filters)
-            .with_fetch(limit)
-            .build()?;
-        Ok(DataSourceExec::from_data_source(source))
-    }
-
-    fn supports_filters_pushdown(
-        &self,
-        filters: &[&Expr],
-    ) -> Result<Vec<TableProviderFilterPushDown>> {
-        Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
-    }
-
-    async fn insert_into(
-        &self,
-        _state: &dyn Session,
-        _input: Arc<dyn ExecutionPlan>,
-        _insert_op: InsertOp,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        not_impl_err!("INSERT INTO an Iceberg table isn't supported on Ballista yet")
     }
 }

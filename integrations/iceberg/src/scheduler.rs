@@ -23,11 +23,15 @@ use ballista_core::utils::default_session_builder;
 use ballista_scheduler::config::SchedulerConfig;
 use datafusion::catalog::CatalogProvider;
 
-use crate::{IcebergLogicalCodec, IcebergPhysicalCodec, register_iceberg};
+use crate::logical_codec::IcebergLogicalCodec;
+use crate::physical_codec::{IcebergPartitionSliceableResolver, physical_codec_after};
+use crate::register_iceberg;
 
 /// Readies a [`SchedulerConfig`] for Iceberg.
 pub trait SchedulerConfigExt {
-    /// Adds the Iceberg codecs after any codecs already set, and mounts
+    /// Adds the Iceberg codecs after any codecs already set, and
+    /// Iceberg's partition-sliceable resolver after any resolver already set, so
+    /// a scan split between tasks sends each task only its own files. Mounts
     /// `catalogs` in each session, readied with [`register_iceberg`]. The
     /// scheduler plans queries from Flight SQL clients itself, so they can
     /// then query those catalogs.
@@ -46,9 +50,13 @@ impl SchedulerConfigExt for SchedulerConfig {
         catalogs: impl IntoIterator<Item = (N, Arc<dyn CatalogProvider>)>,
     ) -> Self {
         let logical = IcebergLogicalCodec::after(self.override_logical_codec.take());
-        let physical = IcebergPhysicalCodec::after(self.override_physical_codec.take());
+        let physical = physical_codec_after(self.override_physical_codec.take());
+        let resolver = IcebergPartitionSliceableResolver::after(
+            self.partition_sliceable_resolver.take(),
+        );
         self.override_logical_codec = Some(logical);
         self.override_physical_codec = Some(physical);
+        self.partition_sliceable_resolver = Some(resolver);
         let base = self
             .override_session_builder
             .take()
