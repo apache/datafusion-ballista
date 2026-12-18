@@ -158,10 +158,12 @@ fn range_repartition_becomes_a_range_routed_shuffle_stage() -> Result<()> {
     Ok(())
 }
 
-/// A shuffle cannot merge sorted inputs, so this has to be an error rather than
-/// partitions that are range-disjoint but no longer sorted.
+/// A shuffle cannot merge sorted inputs, so a range repartition that must
+/// preserve its input's order becomes a shuffle with each partition sorted
+/// again above it, not partitions that are range-disjoint but unsorted.
 #[test]
-fn range_repartition_that_must_preserve_order_is_refused() {
+fn range_repartition_that_must_preserve_order_is_sorted_after_the_shuffle() -> Result<()>
+{
     let sorted_input = Arc::new(
         SortExec::new(key_ordering(), source(&[vec![], vec![]]))
             .with_preserve_partitioning(true),
@@ -171,11 +173,15 @@ fn range_repartition_that_must_preserve_order_is_refused() {
         .with_preserve_order();
     assert!(repartition.preserve_order(), "setup: must preserve order");
 
-    let err = plan_stages(Arc::new(repartition), 2)
-        .expect_err("a shuffle cannot preserve the order of its input")
-        .to_string();
+    let stages = plan_stages(Arc::new(repartition), 2)?;
 
-    assert!(err.contains("preserve"), "actual: {err}");
+    assert_eq!(stages.len(), 2, "a boundary at the repartition");
+    assert_plan!(stages[1].as_ref(), @r"
+    ShuffleWriterExec: partitioning: Range([k@0 ASC NULLS LAST], [(100), (200)], 3)
+      SortExec: expr=[k@0 ASC NULLS LAST], preserve_partitioning=[true]
+        UnresolvedShuffleExec: stage=1, partitioning: Range([k@0 ASC NULLS LAST], [(100), (200)], 3)
+    ");
+    Ok(())
 }
 
 #[test]

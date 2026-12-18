@@ -42,6 +42,7 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::statistics::StatisticsContext;
 use datafusion::physical_plan::union::UnionExec;
@@ -321,14 +322,6 @@ impl DefaultDistributedPlanner {
             ))
         } else if let Some(repart) = execution_plan.downcast_ref::<RepartitionExec>() {
             match repart.properties().output_partitioning() {
-                // A shuffle cannot merge sorted inputs, so a sort-preserving
-                // repartition cannot be planned as one.
-                Partitioning::Range(_) if repart.preserve_order() => {
-                    Err(BallistaError::NotImplemented(format!(
-                        "cannot plan {} as a shuffle: it must preserve its input's order",
-                        repart.partitioning()
-                    )))
-                }
                 // Unlike round-robin, a range repartition decides which rows
                 // each partition holds, so it cannot be dropped.
                 Partitioning::Hash(_, _) | Partitioning::Range(_) => {
@@ -347,7 +340,7 @@ impl DefaultDistributedPlanner {
                         create_unresolved_shuffle(shuffle_writer.as_ref());
 
                     stages.push(shuffle_writer);
-                    Ok((unresolved_shuffle, stages))
+                    Ok((replace_with_shuffle(repart, unresolved_shuffle), stages))
                 }
                 Partitioning::RoundRobinBatch(_)
                 | Partitioning::UnknownPartitioning(_) => {
@@ -780,6 +773,27 @@ fn create_unresolved_shuffle(
         shuffle_writer.schema(),
         shuffle_writer.properties().output_partitioning().clone(),
     ))
+}
+
+/// Returns the plan that stands in for `repartition`, a hash or range
+/// `RepartitionExec`, once it is planned as the shuffle `shuffle` reads.
+///
+/// Both planners go through this. A shuffle doesn't keep the order of its
+/// input: each output partition gets the rows of every input partition, in
+/// whatever order they arrive. When `repartition` claims an order, because it
+/// was planned to preserve it or because its input has a single partition,
+/// the operators above may rely on that order, so each output partition is
+/// sorted again on top of the shuffle.
+pub(crate) fn replace_with_shuffle(
+    repartition: &RepartitionExec,
+    shuffle: Arc<dyn ExecutionPlan>,
+) -> Arc<dyn ExecutionPlan> {
+    match repartition.properties().output_ordering() {
+        Some(ordering) => Arc::new(
+            SortExec::new(ordering.clone(), shuffle).with_preserve_partitioning(true),
+        ),
+        None => shuffle,
+    }
 }
 
 /// Returns all unresolved shuffle nodes in the execution plan.

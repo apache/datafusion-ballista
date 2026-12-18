@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::physical_optimizer::join_selection::collect_left_broadcast_safe;
+use crate::planner::replace_with_shuffle;
 use crate::state::aqe::adapter::BallistaAdapter;
 use crate::state::aqe::execution_plan::{AdaptiveDatafusionExec, ExchangeExec};
 use crate::state::task_builder::branch_splits;
@@ -146,13 +147,16 @@ impl DistributedExchangeRule {
         {
             let input = repartition.input();
             if !matches!(nearest_exchange_status(input), ExchangeStatus::Unresolved) {
-                let exchange_exec = ExchangeExec::new(
+                let exchange = ExchangeExec::new(
                     input.clone(),
                     Some(repartition.partitioning().clone()),
                     self.plan_id_generator
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 );
-                return Ok(Transformed::yes(Arc::new(exchange_exec)));
+                return Ok(Transformed::yes(replace_with_shuffle(
+                    repartition,
+                    Arc::new(exchange),
+                )));
             }
         } else if !execution_plan.is::<ExchangeExec>() {
             let children = execution_plan.children();
