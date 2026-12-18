@@ -14,7 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-//! Encodes and decodes plans with the Iceberg codecs, as Ballista does between
+
 //! Encodes and decodes plans with the Iceberg codecs, as Ballista does between
 //! client, scheduler and executors, and restricts scans to a task's partitions,
 //! as the scheduler does.
@@ -476,9 +476,12 @@ mod other_nodes {
         }
     }
 
-    /// A resolver that restricts any `EmptyExec`, and nothing else.
+    /// A resolver that restricts each node it `knows` to an `EmptyExec`, and
+    /// leaves the rest.
     #[derive(Debug)]
-    struct EmptyResolver;
+    struct EmptyResolver {
+        knows: fn(&Arc<dyn ExecutionPlan>) -> bool,
+    }
 
     impl PartitionSliceableResolver for EmptyResolver {
         fn restrict_to_partitions(
@@ -487,10 +490,38 @@ mod other_nodes {
             _children: Vec<Arc<dyn ExecutionPlan>>,
             partitions: &[usize],
         ) -> Option<Result<Arc<dyn ExecutionPlan>>> {
-            plan.downcast_ref::<EmptyExec>()?;
+            if !(self.knows)(plan) {
+                return None;
+            }
             let empty = EmptyExec::new(plan.schema()).with_partitions(partitions.len());
             Some(Ok(Arc::new(empty)))
         }
+    }
+
+    /// The resolver of a session readied with `register_iceberg` after
+    /// `resolver`, and a scan of `ns.t` as that session plans it: three files,
+    /// one in each of three partitions.
+    async fn resolver_and_scan(
+        dir: &std::path::Path,
+        resolver: EmptyResolver,
+    ) -> Result<(Arc<dyn PartitionSliceableResolver>, Arc<dyn ExecutionPlan>)> {
+        let catalog = memory_catalog(dir).await;
+        insert(&catalog, "(1, 'a')").await;
+        insert(&catalog, "(2, 'b')").await;
+        let table = insert(&catalog, "(3, 'c')").await;
+        let config = SessionConfig::new()
+            .with_target_partitions(3)
+            .with_ballista_partition_sliceable_resolver(Arc::new(resolver));
+        let state =
+            register_iceberg(SessionStateBuilder::new().with_config(config).build());
+        let scan = IcebergTableProvider::from_table(table, None)?
+            .scan(&state, None, &[], None)
+            .await?;
+        let resolver = state
+            .config()
+            .ballista_partition_sliceable_resolver()
+            .unwrap();
+        Ok((resolver, scan))
     }
 
     /// `plan` restricted to `partitions` by `resolver`, as the restricted
@@ -546,26 +577,49 @@ mod other_nodes {
         Ok(())
     }
 
-    // Iceberg's resolver leaves the `PlaceholderRowExec` to the session's,
-    // which leaves it too.
-    #[test]
-    fn should_keep_the_session_resolver_first() {
-        let config = SessionConfig::new()
-            .with_ballista_partition_sliceable_resolver(Arc::new(EmptyResolver));
-        let state = SessionStateBuilder::new().with_config(config).build();
-        let resolver = register_iceberg(state)
-            .config()
-            .ballista_partition_sliceable_resolver()
-            .unwrap();
+    // Iceberg's resolver restricts the Iceberg scan the session's leaves, and
+    // neither restricts the `PlaceholderRowExec`.
+    #[tokio::test]
+    async fn should_ask_icebergs_resolver_after_the_sessions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let session = EmptyResolver {
+            knows: |plan| plan.is::<EmptyExec>(),
+        };
+        let (resolver, scan) = resolver_and_scan(dir.path(), session).await?;
         let schema = Arc::new(Schema::empty());
         let empty = Arc::new(EmptyExec::new(schema.clone()));
         let row = Arc::new(PlaceholderRowExec::new(schema));
 
         assert_eq!(
-            restrict(resolver.as_ref(), empty, &[3, 5]),
+            [
+                restrict(resolver.as_ref(), empty, &[3, 5]),
+                restrict(resolver.as_ref(), scan, &[2, 0]),
+                restrict(resolver.as_ref(), row, &[0]),
+            ],
+            [
+                Some(Ok(("EmptyExec".to_string(), 2))),
+                Some(Ok(("DataSourceExec".to_string(), 2))),
+                None,
+            ]
+        );
+
+        Ok(())
+    }
+
+    // An Iceberg scan, which both resolvers can restrict, comes back as the
+    // session resolver's `EmptyExec`.
+    #[tokio::test]
+    async fn should_keep_the_session_resolver_first() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let session = EmptyResolver { knows: |_| true };
+        let (resolver, scan) = resolver_and_scan(dir.path(), session).await?;
+
+        assert_eq!(
+            restrict(resolver.as_ref(), scan, &[2, 0]),
             Some(Ok(("EmptyExec".to_string(), 2)))
         );
-        assert_eq!(restrict(resolver.as_ref(), row, &[0]), None);
+
+        Ok(())
     }
 
     #[test]
