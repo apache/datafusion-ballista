@@ -34,8 +34,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::io::ReaderStream;
 
-use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
+use arrow_flight::encode::{
+    DictionaryHandling, FlightDataEncoderBuilder, GRPC_TARGET_MAX_FLIGHT_SIZE_BYTES,
+};
 use arrow_flight::error::FlightError;
+use arrow_select::dictionary::garbage_collect_any_dictionary;
 use ballista_core::error::BallistaError;
 use ballista_core::execution_plans::sort_shuffle::{
     ShuffleIndex, get_index_path, is_sort_shuffle_output, stream_sort_shuffle_partition,
@@ -46,6 +49,8 @@ use ballista_core::serving::{
     BoxedFlightStream, ResultBackend, from_ballista_err, serve_do_get,
 };
 use ballista_core::utils::create_write_options;
+use datafusion::arrow::array::AsArray;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::ipc::CompressionType;
 
 use arrow_flight::{
@@ -158,14 +163,7 @@ impl ResultBackend for LocalDiskBackend {
                         .stream
                         .map_err(|e| FlightError::from(ArrowError::from(e)));
                     Ok::<_, Status>(
-                        FlightDataEncoderBuilder::new()
-                            .with_schema(schema)
-                            .with_options(options)
-                            // Keep dictionary columns dictionary-encoded: the
-                            // reader declares the producer's schema, which a
-                            // hydrated stream would not match.
-                            .with_dictionary_handling(DictionaryHandling::Resend)
-                            .build(batches)
+                        encode_for_flight(schema, options, batches)
                             .map_err(|err| Status::from_error(Box::new(err))),
                     )
                 })
@@ -219,11 +217,9 @@ impl ResultBackend for LocalDiskBackend {
                     let write_options: IpcWriteOptions = IpcWriteOptions::default()
                         .try_with_compression(Some(CompressionType::LZ4_FRAME))
                         .map_err(|e| from_arrow_err(&e))?;
-                    let flight_data_stream = FlightDataEncoderBuilder::new()
-                        .with_schema(schema)
-                        .with_options(write_options)
-                        .build(stream)
-                        .map_err(|err| Status::from_error(Box::new(err)));
+                    let flight_data_stream =
+                        encode_for_flight(schema, write_options, stream)
+                            .map_err(|err| Status::from_error(Box::new(err)));
 
                     return Ok(
                         Box::pin(flight_data_stream) as BoxedFlightStream<FlightData>
@@ -275,11 +271,9 @@ impl ResultBackend for LocalDiskBackend {
                 let write_options: IpcWriteOptions = IpcWriteOptions::default()
                     .try_with_compression(Some(CompressionType::LZ4_FRAME))
                     .map_err(|e| from_arrow_err(&e))?;
-                let flight_data_stream = FlightDataEncoderBuilder::new()
-                    .with_schema(schema)
-                    .with_options(write_options)
-                    .build(ReceiverStream::new(rx))
-                    .map_err(|err| Status::from_error(Box::new(err)));
+                let flight_data_stream =
+                    encode_for_flight(schema, write_options, ReceiverStream::new(rx))
+                        .map_err(|err| Status::from_error(Box::new(err)));
 
                 Ok(Box::pin(flight_data_stream) as BoxedFlightStream<FlightData>)
             }
@@ -677,6 +671,95 @@ fn from_arrow_err(e: &ArrowError) -> Status {
     Status::internal(format!("ArrowError: {e:?}"))
 }
 
+/// Encodes a partition's batches for Flight, keeping dictionary columns
+/// dictionary-encoded, so the reader gets the batches in the schema sent first.
+///
+/// [`FlightDataEncoder`](arrow_flight::encode::FlightDataEncoder) splits a
+/// batch by its buffer size and, with [`DictionaryHandling::Resend`], sends
+/// each piece with its dictionaries. A large dictionary would then be counted
+/// and sent in full with every piece, so [`split_for_flight`] splits the
+/// batches here instead.
+fn encode_for_flight<S>(
+    schema: SchemaRef,
+    options: IpcWriteOptions,
+    batches: S,
+) -> impl Stream<Item = Result<FlightData, FlightError>> + Send
+where
+    S: Stream<Item = Result<RecordBatch, FlightError>> + Send + 'static,
+{
+    let pieces = batches
+        .and_then(|batch| async move {
+            let pieces = split_for_flight(batch, GRPC_TARGET_MAX_FLIGHT_SIZE_BYTES)?;
+            Ok(futures::stream::iter(pieces.into_iter().map(Ok)))
+        })
+        .try_flatten();
+    FlightDataEncoderBuilder::new()
+        .with_schema(schema)
+        .with_options(options)
+        .with_dictionary_handling(DictionaryHandling::Resend)
+        // The pieces are already split, and a slice still reports the full
+        // buffers of the batch it came from.
+        .with_max_flight_data_size(usize::MAX)
+        .build(pieces)
+}
+
+/// Splits `batch` into pieces of about `max_flight_data_size` bytes, the way
+/// the Flight encoder would, but first drops the dictionary values that no row
+/// of the piece uses. Each piece's dictionaries are then no larger than the
+/// values the piece would hold without them.
+fn split_for_flight(
+    batch: RecordBatch,
+    max_flight_data_size: usize,
+) -> Result<Vec<RecordBatch>, ArrowError> {
+    let rows = batch.num_rows();
+    if rows == 0 {
+        return Ok(vec![]);
+    }
+    let has_dictionary = batch
+        .columns()
+        .iter()
+        .any(|column| column.as_any_dictionary_opt().is_some());
+    let batch = if has_dictionary {
+        compact_dictionaries(&batch)?
+    } else {
+        batch
+    };
+    let size: usize = batch
+        .columns()
+        .iter()
+        .map(|column| column.get_buffer_memory_size())
+        .sum();
+    let pieces = size.div_ceil(max_flight_data_size).max(1);
+    if pieces == 1 {
+        return Ok(vec![batch]);
+    }
+    let rows_per_piece = (rows / pieces).max(1);
+    (0..rows)
+        .step_by(rows_per_piece)
+        .map(|offset| {
+            let piece = batch.slice(offset, rows_per_piece.min(rows - offset));
+            if has_dictionary {
+                compact_dictionaries(&piece)
+            } else {
+                Ok(piece)
+            }
+        })
+        .collect()
+}
+
+/// Drops the values of each top-level dictionary column that no key uses.
+fn compact_dictionaries(batch: &RecordBatch) -> Result<RecordBatch, ArrowError> {
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| match column.as_any_dictionary_opt() {
+            Some(dictionary) => garbage_collect_any_dictionary(dictionary),
+            None => Ok(Arc::clone(column)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new(batch.schema(), columns)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,6 +894,117 @@ mod tests {
             .unwrap();
         assert_eq!(column.len(), 4);
         assert_eq!(column.values().len(), 3);
+    }
+
+    /// A string dictionary column of `rows` rows. Row `i` uses value
+    /// `i % used`, and the dictionary holds `values` values of `width` bytes.
+    fn dictionary_batch(
+        rows: usize,
+        used: usize,
+        values: usize,
+        width: usize,
+    ) -> RecordBatch {
+        use datafusion::arrow::array::{Array, DictionaryArray, Int32Array, StringArray};
+
+        let values: StringArray =
+            (0..values).map(|i| Some(format!("{i:0width$}"))).collect();
+        let keys = Int32Array::from_iter_values((0..rows).map(|i| (i % used) as i32));
+        let column = DictionaryArray::try_new(keys, Arc::new(values)).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "d",
+            column.data_type().clone(),
+            false,
+        )]));
+        RecordBatch::try_new(schema, vec![Arc::new(column)]).unwrap()
+    }
+
+    /// Total bytes and largest message of `batch` encoded the given way, and
+    /// the batches a Flight reader decodes from it.
+    async fn encode(
+        batch: RecordBatch,
+        split_here: bool,
+        handling: DictionaryHandling,
+    ) -> (usize, usize, Vec<RecordBatch>) {
+        let schema = batch.schema();
+        let batches = futures::stream::iter(vec![Ok(batch)]);
+        let messages: Vec<FlightData> = if split_here {
+            encode_for_flight(schema, IpcWriteOptions::default(), batches)
+                .try_collect()
+                .await
+                .unwrap()
+        } else {
+            FlightDataEncoderBuilder::new()
+                .with_schema(schema)
+                .with_dictionary_handling(handling)
+                .build(batches)
+                .try_collect()
+                .await
+                .unwrap()
+        };
+        let sizes: Vec<usize> = messages
+            .iter()
+            .map(|m| m.data_header.len() + m.data_body.len())
+            .collect();
+        let decoded = FlightRecordBatchStream::new_from_flight_data(
+            futures::stream::iter(messages.into_iter().map(Ok)),
+        )
+        .try_collect()
+        .await
+        .unwrap();
+        (
+            sizes.iter().sum(),
+            sizes.iter().copied().max().unwrap_or(0),
+            decoded,
+        )
+    }
+
+    /// A large dictionary that the rows use little of, as a hash shuffle
+    /// leaves behind, and a dictionary of distinct values. Compared with
+    /// hydrating, sending the dictionaries costs about the same bytes, and no
+    /// message is much larger than the encoder's target size.
+    #[tokio::test]
+    async fn dictionaries_cost_about_what_hydrated_values_do() {
+        use datafusion::arrow::compute::cast;
+
+        let target = GRPC_TARGET_MAX_FLIGHT_SIZE_BYTES;
+        for (name, batch) in [
+            // 8,192 rows over 16 of 100,000 values of 100 bytes.
+            ("few used values", dictionary_batch(8_192, 16, 100_000, 100)),
+            // 8,192 rows, each with its own value of 1,000 bytes.
+            (
+                "distinct values",
+                dictionary_batch(8_192, 8_192, 8_192, 1_000),
+            ),
+        ] {
+            let (hydrated, hydrated_max, _) =
+                encode(batch.clone(), false, DictionaryHandling::Hydrate).await;
+            let (resent, resent_max, _) =
+                encode(batch.clone(), false, DictionaryHandling::Resend).await;
+            let (sent, sent_max, decoded) =
+                encode(batch.clone(), true, DictionaryHandling::Resend).await;
+            println!("{name}: hydrate {hydrated} bytes, largest message {hydrated_max}");
+            println!("{name}: resend {resent} bytes, largest message {resent_max}");
+            println!(
+                "{name}: split and compacted {sent} bytes, largest message {sent_max}"
+            );
+
+            assert!(
+                sent <= hydrated + hydrated / 10,
+                "{name}: {sent} > {hydrated}"
+            );
+            assert!(sent_max <= target + target / 2, "{name}: {sent_max}");
+
+            let column = batch.column(0);
+            let expected = cast(column, &DataType::Utf8).unwrap();
+            let mut rows = 0;
+            for piece in &decoded {
+                assert_eq!(piece.column(0).data_type(), column.data_type());
+                let got = cast(piece.column(0), &DataType::Utf8).unwrap();
+                assert_eq!(&got, &expected.slice(rows, piece.num_rows()));
+                rows += piece.num_rows();
+            }
+            assert_eq!(rows, batch.num_rows());
+        }
     }
 
     #[tokio::test]

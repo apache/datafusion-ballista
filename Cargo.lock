@@ -1168,6 +1168,7 @@ version = "56.0.0"
 dependencies = [
  "arrow",
  "arrow-flight",
+ "arrow-select",
  "async-trait",
  "axum",
  "ballista-core",

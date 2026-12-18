@@ -58,6 +58,7 @@ jemalloc = ["dep:tikv-jemallocator"]
 [dependencies]
 arrow = { workspace = true }
 arrow-flight = { workspace = true }
+arrow-select = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true, optional = true }
 ballista-core = { workspace = true }
