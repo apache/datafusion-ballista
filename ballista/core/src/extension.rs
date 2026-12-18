@@ -31,6 +31,7 @@ use crate::config::{
     BallistaConfig, ExecutionMode,
 };
 use crate::execution_plans::plan_algebra::PartitionSliceableResolver;
+use crate::logical_plan_hook::LogicalPlanHook;
 use crate::planner::BallistaQueryPlanner;
 use crate::serde::protobuf::KeyValuePair;
 use crate::serde::{BallistaLogicalExtensionCodec, BallistaPhysicalExtensionCodec};
@@ -159,6 +160,17 @@ pub trait SessionConfigExt {
     fn ballista_query_planner(
         &self,
     ) -> Option<Arc<dyn QueryPlanner + Send + Sync + 'static>>;
+
+    /// Adds a hook that rewrites each query's logical plan when it's submitted,
+    /// after the hooks already added. See [LogicalPlanHook].
+    fn with_ballista_logical_plan_hook(
+        self,
+        hook: Arc<dyn LogicalPlanHook>,
+    ) -> SessionConfig;
+
+    /// Returns the hooks that rewrite each query's logical plan when it's
+    /// submitted, in the order they run.
+    fn ballista_logical_plan_hooks(&self) -> Vec<Arc<dyn LogicalPlanHook>>;
 
     /// Returns parallelism of standalone cluster
     fn ballista_standalone_parallelism(&self) -> usize;
@@ -598,6 +610,21 @@ impl SessionConfigExt for SessionConfig {
             .map(|c| c.planner())
     }
 
+    fn with_ballista_logical_plan_hook(
+        self,
+        hook: Arc<dyn LogicalPlanHook>,
+    ) -> SessionConfig {
+        let mut hooks = self.ballista_logical_plan_hooks();
+        hooks.push(hook);
+        self.with_extension(Arc::new(BallistaLogicalPlanHooks(hooks)))
+    }
+
+    fn ballista_logical_plan_hooks(&self) -> Vec<Arc<dyn LogicalPlanHook>> {
+        self.get_extension::<BallistaLogicalPlanHooks>()
+            .map(|hooks| hooks.0.clone())
+            .unwrap_or_default()
+    }
+
     fn with_ballista_grpc_metadata(self, metadata: HashMap<String, String>) -> Self {
         let extension = BallistaGrpcMetadataInterceptor::new(metadata);
         self.with_extension(Arc::new(extension))
@@ -947,6 +974,10 @@ impl BallistaQueryPlannerExtension {
     }
 }
 
+/// The hooks that rewrite each query's logical plan when it's submitted, in the
+/// order they run.
+struct BallistaLogicalPlanHooks(Vec<Arc<dyn LogicalPlanHook>>);
+
 /// Wrapper allowing additional metadata keys to be decorated to the scheduler
 /// gRPC request
 #[derive(Default, Clone)]
@@ -1038,12 +1069,47 @@ impl CacheFactory for BallistaCacheFactory {
 }
 
 /// Ballista logical Extension for caching.
-#[derive(PartialEq, Eq, PartialOrd, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct BallistaCacheNode {
     cache_id: String,
     session_id: String,
     input: LogicalPlan,
     exprs: Vec<Expr>,
+    hooked_input: HookedInput,
+}
+
+/// The subplan the logical plan hooks returned for a cache. The first run that
+/// reaches the cache sets it, and every copy of the cache's node shares it, so
+/// later runs and rebuilds read the tables the cache was built from.
+///
+/// It records which tables the cache reads, not which cache it is, so
+/// comparisons and hashing ignore it.
+#[derive(Clone, Default)]
+struct HookedInput(Arc<tokio::sync::OnceCell<LogicalPlan>>);
+
+impl PartialEq for HookedInput {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for HookedInput {}
+
+impl PartialOrd for HookedInput {
+    fn partial_cmp(&self, _other: &Self) -> Option<std::cmp::Ordering> {
+        Some(std::cmp::Ordering::Equal)
+    }
+}
+
+impl std::hash::Hash for HookedInput {
+    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+}
+
+impl std::fmt::Debug for HookedInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let state = if self.0.initialized() { "set" } else { "unset" };
+        write!(f, "HookedInput({state})")
+    }
 }
 
 impl BallistaCacheNode {
@@ -1054,7 +1120,41 @@ impl BallistaCacheNode {
             session_id,
             input,
             exprs: vec![],
+            hooked_input: HookedInput::default(),
         }
+    }
+
+    /// Passes this cache's input to `run_hooks` and keeps what it returns,
+    /// unless this node or a copy of it already has. Concurrent calls run it
+    /// once. If `run_hooks` fails, this cache keeps nothing, so the next call
+    /// runs it again. What it keeps is kept even if the run that called it
+    /// fails afterwards.
+    pub(crate) async fn hook_input<F, Fut>(
+        &self,
+        run_hooks: F,
+    ) -> datafusion::error::Result<()>
+    where
+        F: FnOnce(LogicalPlan) -> Fut,
+        Fut: Future<Output = datafusion::error::Result<LogicalPlan>>,
+    {
+        self.hooked_input
+            .0
+            .get_or_try_init(|| run_hooks(self.input.clone()))
+            .await?;
+        Ok(())
+    }
+
+    /// Returns this cache node reading the input [`Self::hook_input`] kept, or
+    /// `None` if it hasn't kept one.
+    pub(crate) fn with_hooked_input(&self) -> Option<Self> {
+        let input = self.hooked_input.0.get()?.clone();
+        Some(Self {
+            cache_id: self.cache_id.clone(),
+            session_id: self.session_id.clone(),
+            input,
+            exprs: self.exprs.clone(),
+            hooked_input: self.hooked_input.clone(),
+        })
     }
 
     /// Returns cache id.
@@ -1103,19 +1203,25 @@ impl UserDefinedLogicalNodeCore for BallistaCacheNode {
             session_id: self.session_id.clone(),
             input,
             exprs,
+            hooked_input: self.hooked_input.clone(),
         })
     }
 }
 #[cfg(test)]
 mod test {
+    use std::hash::{BuildHasher, RandomState};
+
     use datafusion::{
         execution::{SessionState, SessionStateBuilder},
+        logical_expr::LogicalPlanBuilder,
         prelude::SessionConfig,
     };
 
     use crate::{
         config::{BALLISTA_EXECUTION_MODE, BALLISTA_JOB_NAME, ExecutionMode},
-        extension::{SessionConfigExt, SessionConfigHelperExt, SessionStateExt},
+        extension::{
+            BallistaCacheNode, SessionConfigExt, SessionConfigHelperExt, SessionStateExt,
+        },
     };
 
     // Ballista disables round robin repatriations
@@ -1455,5 +1561,24 @@ mod test {
         assert!(state.scalar_functions().contains_key("abs"));
         assert!(state.aggregate_functions().contains_key("count"));
         assert!(state.window_functions().contains_key("row_number"));
+    }
+
+    /// What a cache node keeps when its input is hooked records which tables it
+    /// reads, not which cache it is, so a hooked node compares and hashes the
+    /// same as a node built for the same cache that hasn't been hooked.
+    #[tokio::test]
+    async fn should_compare_and_hash_a_hooked_cache_node_as_unhooked() {
+        let input = LogicalPlanBuilder::empty(true).build().unwrap();
+        let node =
+            || BallistaCacheNode::new("c1".into(), "session".into(), input.clone());
+        let (hooked, unhooked) = (node(), node());
+        hooked
+            .hook_input(|input| async { Ok(input) })
+            .await
+            .unwrap();
+
+        assert_eq!(hooked, unhooked);
+        let hasher = RandomState::new();
+        assert_eq!(hasher.hash_one(&hooked), hasher.hash_one(&unhooked));
     }
 }

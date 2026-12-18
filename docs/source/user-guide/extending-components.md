@@ -30,6 +30,7 @@ new configuration extensions, object stores, logical and physical codecs ...
 - `logical codec` - overrides `LogicalCodec`
 - `physical codec` - overrides `PhysicalCodec`
 - `partition sliceable resolver` - lets the scheduler restrict `ExecutionPlan` nodes of your own to the partitions of a task, see [Custom Physical Plan Nodes](#custom-physical-plan-nodes)
+- `logical plan hook` - rewrites a query's logical plan each time it's submitted, see [Rewriting the Logical Plan When a Query Runs](#rewriting-the-logical-plan-when-a-query-runs)
 
 Ballista executor can be configured using `ExecutorProcessConfig` which supports overriding `function registry`,`runtime producer`, `config producer`, `logical codec`, `physical codec`.
 
@@ -63,6 +64,82 @@ name, so only the first codec can encode a function. DataFusion's
 `ComposedPhysicalExtensionCodec` also doesn't route custom physical expressions,
 window functions or higher-order functions to its codecs. Table scans, such as
 Iceberg's, need neither.
+
+## Rewriting the Logical Plan When a Query Runs
+
+Some decisions belong to each run of a query rather than to its planning, such
+as which version of a table to read. DataFusion makes that one in
+`TableProvider::scan`, but Ballista physically plans a job on the scheduler,
+possibly more than once, and a client never calls `scan`. A
+`LogicalPlanHook` from `ballista_core::logical_plan_hook` is the place for it:
+
+```rust
+#[derive(Debug)]
+struct PinTables;
+
+#[async_trait]
+impl LogicalPlanHook for PinTables {
+    async fn before_submit(
+        &self,
+        plan: LogicalPlan,
+        _session: &dyn Session,
+    ) -> Result<LogicalPlan> {
+        // For example, swap each scan of a catalog-backed table for the
+        // version its catalog serves now.
+        Ok(plan)
+    }
+}
+
+let config = SessionConfig::new_with_ballista()
+    .with_ballista_logical_plan_hook(Arc::new(PinTables));
+```
+
+A hook runs once each time a query is submitted, on the node that planned it,
+before the plan is encoded or physically planned, plus once on a cache's
+subplan the first time a run reaches the cache (see below). A reused
+`DataFrame` or Flight SQL prepared statement runs it again on every run. Hooks
+run in the order they were added.
+
+- For a client, add the hook to the configuration of the session state the
+  context is built from. It runs in the client's query planner, after
+  DataFusion has optimized the plan.
+- For Flight SQL clients, whose queries the scheduler plans, add the hook to the
+  scheduler's sessions with `SchedulerConfig::with_override_config_producer`
+  or `with_override_session_builder`. It runs before the scheduler optimizes
+  the plan. A plan sent by a client isn't hooked again on the scheduler.
+
+By default `DataFrame::cache()` does nothing, so a cached frame's subplan is
+part of the plan and hooked on every run. With `ballista.cache.noop` set to
+`false`, a cache is computed once and then reused, so its subplan is hooked
+once, not on every run. The first run that reaches a cache passes the cache's
+subplan to the hooks on its own, and the cache keeps what they return. That run
+and every later one submit the kept subplan, so a cache that is rebuilt after
+its data is lost reads the same tables as the first build. Hooks never see
+inside a cache: in the plan a hook is given, each cache is a childless
+`HiddenCache` node with the cache's schema, which the hook should leave in
+place. If the hooks fail on a cache's subplan, that cache keeps nothing and the
+next run hooks it again. A cache whose subplan was hooked keeps it even if the
+run fails afterwards.
+
+A hook must return a plan with the same schema. A client's plan is already
+optimized, so a `TableScan` may hold pushed-down filters, a projection and a
+limit, and a filter its source accepted as `Exact` isn't applied anywhere else.
+A hook that swaps a scan's source must use one that applies them the same way,
+or the query returns wrong rows. An error from a hook fails the query with that
+error.
+
+A plan may hold subqueries in its expressions, such as `IN`, `EXISTS` or a
+scalar subquery. A Flight SQL plan isn't optimized yet, so it keeps every one,
+and the optimizer can leave some in a client's plan too. A hook that rewrites
+tables must look inside them as well, for example with
+`LogicalPlan::transform_up_with_subqueries`, as `transform` and `apply` don't.
+
+Hooks don't run for plans the client or the scheduler runs itself, such as
+`SHOW`, DDL, `SET` or a query of `information_schema` alone, for a session
+whose query planner is replaced with `with_ballista_query_planner` (unless that
+planner delegates to `BallistaQueryPlanner`, or calls
+`ballista_core::logical_plan_hook::run_logical_plan_hooks` on the plans it
+submits), or for a physical plan submitted with `execute_physical_plan`.
 
 ## Example: Custom Object Store Integration
 
