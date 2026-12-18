@@ -87,8 +87,11 @@ impl PartitionSliceableResolver for IcebergPartitionSliceableResolver {
     }
 }
 
-/// `source` reading only the file groups of `partitions`, in that order. The
-/// scheduler handles an empty `partitions` before asking a resolver.
+/// `source` reading only the file groups of `partitions`, in that order.
+/// `partitions` isn't empty, which `EagerFileScanTaskProvider` would refuse:
+/// Ballista 56's scheduler turns a leaf a task runs none of into an empty one
+/// without asking a resolver (`restrict` in `ballista-scheduler`'s
+/// `state/task_builder.rs`).
 fn restrict_eager_scan(
     source: &IcebergDataSource,
     eager: &EagerFileScanTaskProvider,
