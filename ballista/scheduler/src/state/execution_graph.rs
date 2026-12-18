@@ -175,8 +175,8 @@ pub trait ExecutionGraph: Debug {
     ///
     /// Returns a mutable reference to the running stage if a suitable
     /// stage is found. task_id is assigned per-stage as
-    /// `task_infos.len()` at bind time (see `bind_one`), so no external
-    /// generator is needed.
+    /// `task_infos.len()` at bind time (see `RunningStage::append_task`),
+    /// so no external generator is needed.
     fn fetch_running_stage(&mut self, black_list: &[usize]) -> Option<&mut RunningStage>;
 
     /// Updates the job status.
@@ -365,7 +365,12 @@ pub trait ExecutionGraph: Debug {
     /// Returns the total number of stages in this execution graph.
     fn stage_count(&self) -> usize;
 
-    /// Clones execution graph
+    /// A copy of this graph that can run apart from it.
+    ///
+    /// This can't return an error. An adaptive graph whose planner can't be
+    /// copied returns a copy that still shares that planner's state with this
+    /// graph, so running the copy changes this graph's plan. Only a warning in
+    /// the log says so.
     fn cloned(&self) -> ExecutionGraphBox;
 
     /// The graph as a pipelined job's, which places every task at once, or
@@ -772,6 +777,14 @@ impl StaticExecutionGraph {
         for stage_id in resubmit_successful_stages.iter() {
             self.rerun_successful_stage(*stage_id);
         }
+
+        // Reset tasks of a running final stage re-run, so drop the entries they
+        // already added to the job's output. A stage with consumers had its
+        // outputs pruned from their inputs above.
+        self.output_locations.retain(|loc| {
+            loc.executor_meta.id != executor_id
+                || !reset_running_stage.contains(&loc.partition_id.stage_id)
+        });
 
         let mut reset_stage = HashSet::new();
         reset_stage.extend(reset_running_stage);
@@ -1810,51 +1823,14 @@ impl ExecutionGraph for StaticExecutionGraph {
                         "Error getting next task for job {job_id}: Stage {stage_id} is ready but has no pending tasks"
                     )));
                 }
-                // task_id is the append slot in `task_infos` — assigned as
-                // `task_infos.len()` at bind time. `(job_id, stage_id, task_id)`
-                // is globally unique.
-                let task_id = stage.task_infos.len();
-                let task_attempt = input_partition_ids
-                    .iter()
-                    .map(|pid| stage.task_failure_numbers[*pid])
-                    .max()
-                    .unwrap_or(0);
-                let task_info = TaskInfo {
-                    task_id,
-                    scheduled_time: SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis(),
-                    // Those times will be updated when the task finish
-                    launch_time: 0,
-                    start_exec_time: 0,
-                    end_exec_time: 0,
-                    finish_time: 0,
-                    task_status: task_status::Status::Running(RunningTask {
-                        executor_id: executor_id.to_owned()
-                    }),
-                    global_input_partition_ids: input_partition_ids.clone(),
-                    vcores_consumed: input_partition_ids.len() as u32,
-                };
-                stage.task_infos.push(task_info);
-
-                let key = TaskKey {
-                    job_id,
-                    stage_id: *stage_id,
-                    task_id,
-                };
-
                 let vcores_consumed = input_partition_ids.len() as u32;
-                Ok(TaskDescription {
-                    session_id,
-                    key,
-                    stage_attempt_num: stage.stage_attempt_num,
-                    task_attempt,
-                    global_input_partition_ids: input_partition_ids,
+                Ok(stage.append_task(
+                    &session_id,
+                    &job_id,
+                    executor_id,
+                    input_partition_ids,
                     vcores_consumed,
-                    plan: stage.plan.clone(),
-                    session_config: self.session_config.clone()
-                })
+                ))
             } else {
                 Err(BallistaError::General(format!("Stage {stage_id} is not a running stage")))
             }
@@ -3003,6 +2979,40 @@ mod test {
                 .flat_map(|p| (0..4).map(move |m| (p, m)))
                 .collect::<Vec<_>>()
         );
+        Ok(())
+    }
+
+    /// A running final stage re-runs a lost executor's finished tasks, so their
+    /// old entries must leave the job's output.
+    #[tokio::test]
+    async fn test_executor_loss_discards_reset_final_outputs() -> Result<()> {
+        let executor1 = mock_executor("executor-id1".to_string());
+        let executor2 = mock_executor("executor-id2".to_string());
+        let mut agg_graph = test_aggregation_plan(4).await;
+        // Stage 1 runs on executor 1, so losing executor 2 resets final-stage
+        // tasks without rolling the stage back.
+        revive_graph_and_complete_next_stage(&mut agg_graph)?;
+
+        // Final-stage task 0 succeeds on executor 1 and task 1 on executor 2,
+        // which is then lost.
+        for executor in [&executor1, &executor2] {
+            let task = agg_graph.pop_next_task(&executor.id)?.unwrap();
+            let statuses = vec![mock_completed_task(task, &executor.id)];
+            agg_graph.update_task_status(executor, statuses, 4, 4)?;
+        }
+        agg_graph.reset_stages_on_lost_executor(&executor2.id)?;
+
+        drain_tasks(&mut agg_graph)?;
+        assert!(agg_graph.is_successful());
+        // Task 0's output stays and task 1's is gone; tasks 2-4 run partitions 1-3.
+        assert_eq!(
+            location_keys(&agg_graph.output_locations()),
+            [(0, 0), (0, 2), (0, 3), (0, 4)]
+        );
+
+        // A finished job's output stays: nothing would re-run it.
+        agg_graph.reset_stages_on_lost_executor(&executor1.id)?;
+        assert_eq!(agg_graph.output_locations().len(), 4);
         Ok(())
     }
 

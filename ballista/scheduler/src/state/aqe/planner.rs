@@ -20,7 +20,7 @@ use crate::physical_optimizer::filter_pushdown::FilterPushdown;
 use crate::state::aqe::adapter::BallistaAdapter;
 use crate::state::aqe::adaptive_rules::AdaptiveRules;
 use crate::state::aqe::execution_plan::{
-    AdaptiveDatafusionExec, ExchangeExec, RangeRepartitionRouting,
+    AdaptiveDatafusionExec, DetachedState, ExchangeExec, RangeRepartitionRouting,
 };
 use crate::state::aqe::optimizer_rule::chaos_exec::ChaosCreatingRule;
 use crate::state::aqe::optimizer_rule::{
@@ -54,7 +54,7 @@ use log::debug;
 use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::time::Instant;
 
 type PhysicalOptimizerRuleRef =
@@ -106,7 +106,7 @@ pub struct AdaptivePlanner {
     /// The exchange that launched each stage a later exchange may read
     /// instead of running a stage of its own, by its key (see
     /// [`crate::state::aqe::reuse_exchange`]). Spark's AQE `stageCache`.
-    reusable_stages: HashMap<ReuseKey, Arc<dyn ExecutionPlan>>,
+    pub(super) reusable_stages: HashMap<ReuseKey, Arc<dyn ExecutionPlan>>,
     /// The codec stages are encoded with to ship to executors, which
     /// [`reuse_key`] encodes them with too. The session's codec unless
     /// [`Self::with_physical_codec`] sets the scheduler's.
@@ -115,6 +115,10 @@ pub struct AdaptivePlanner {
     /// asks about operators of their own.
     adaptive_rules: Option<Arc<dyn AdaptiveRules>>,
     runtime_filters: Option<super::runtime_filter_planner::RuntimeFilterPlanner>,
+    /// The plan id generator of the default rules and the embedder's, or
+    /// `None` for a planner given its rules by
+    /// [`Self::try_new_with_optimizers`].
+    pub(super) plan_id_generator: Option<Arc<AtomicUsize>>,
 }
 
 impl Debug for AdaptivePlanner {
@@ -164,6 +168,7 @@ impl AdaptivePlanner {
             job_id,
             runnable_stage_output: HashMap::new(),
             reusable_stages: HashMap::new(),
+            plan_id_generator: None,
         };
         planner.replan_stages(Pass::Initial)?;
         Ok(planner)
@@ -228,9 +233,10 @@ impl AdaptivePlanner {
             state_builder,
             plan,
             job_id,
-            Self::default_optimizers_with(plan_id_generator, replan_optimizers),
+            Self::default_optimizers_with(plan_id_generator.clone(), replan_optimizers),
         )?;
         planner.adaptive_rules = rules;
+        planner.plan_id_generator = Some(plan_id_generator);
         Ok(planner)
     }
 
@@ -291,9 +297,10 @@ impl AdaptivePlanner {
             SessionStateBuilder::from(ctx.state()),
             plan,
             job_id,
-            Self::default_optimizers_with(plan_id_generator, replan_optimizers),
+            Self::default_optimizers_with(plan_id_generator.clone(), replan_optimizers),
         )?;
         planner.adaptive_rules = rules;
+        planner.plan_id_generator = Some(plan_id_generator);
         Ok(planner)
     }
 
@@ -310,6 +317,41 @@ impl AdaptivePlanner {
     ) -> Self {
         self.physical_codec = codec;
         self
+    }
+
+    /// A copy of this planner that shares no state with it.
+    ///
+    /// The exchanges of a plan hold their stage's id and output in state they
+    /// share with the exchanges a replan rebuilds, so a clone's plan would
+    /// change the original's. The copy's plan, runnable stages and reusable
+    /// stages hold copies of that state instead, linked to each other as the
+    /// original's are. Its rules draw plan ids from a generator of their own,
+    /// unless the planner was given its rules by
+    /// [`Self::try_new_with_optimizers`], whose generator is shared.
+    pub(crate) fn detached(&self) -> common::Result<Self> {
+        let mut state = DetachedState::default();
+        let mut copy = self.clone();
+        copy.plan = state.detach(&self.plan)?;
+        for stage in copy.runnable_stage_cache.values_mut() {
+            stage.boundary = state.detach(&stage.boundary)?;
+        }
+        for exchange in copy.reusable_stages.values_mut() {
+            *exchange = state.detach(exchange)?;
+        }
+        if let Some(plan_ids) = &self.plan_id_generator {
+            let plan_ids = Arc::new(AtomicUsize::new(plan_ids.load(Ordering::Relaxed)));
+            let replan_rules = self
+                .adaptive_rules
+                .as_ref()
+                .map(|rules| rules.replan_rules(Arc::clone(&plan_ids)))
+                .unwrap_or_default();
+            copy.session_state = Self::create_session_state(
+                SessionStateBuilder::from(self.session_state.clone()),
+                Self::default_optimizers_with(Arc::clone(&plan_ids), replan_rules),
+            );
+            copy.plan_id_generator = Some(plan_ids);
+        }
+        Ok(copy)
     }
 
     /// Cancels a stage by its ID.
@@ -580,10 +622,16 @@ impl AdaptivePlanner {
                         .shuffle_output_partitioning()
                         .map(|partitioning| partitioning.partition_count())
                         .unwrap_or_else(|| stage.plan.input_partition_count());
-                    self.runnable_stage_cache
-                        .get_mut(&stage.plan.stage_id())
-                        .unwrap()
-                        .output_partition_count = output_count;
+                    let stage_id = stage.plan.stage_id();
+                    let Some(cached) = self.runnable_stage_cache.get_mut(&stage_id)
+                    else {
+                        return internal_err!(
+                            "job {}: runnable stage {stage_id} is not in the planner's \
+                             runnable stages",
+                            self.job_id
+                        );
+                    };
+                    cached.output_partition_count = output_count;
                 }
 
                 let stages_to_cancel = self

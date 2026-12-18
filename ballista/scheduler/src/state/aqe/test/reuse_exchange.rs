@@ -20,6 +20,7 @@
 
 use crate::state::aqe::AdaptiveExecutionGraph;
 use crate::state::aqe::SchedulerExtensions;
+use crate::state::aqe::adaptive_rules::{AdaptiveRule, AdaptiveRules};
 use crate::state::aqe::execution_plan::{AdaptiveDatafusionExec, ExchangeExec};
 use crate::state::aqe::planner::AdaptivePlanner;
 use crate::state::aqe::reuse_exchange::{Unshareable, reuse_key};
@@ -33,6 +34,7 @@ use crate::test_utils::{
     revive_graph_and_complete_next_stage_with_executor,
 };
 use ballista_core::extension::SessionConfigExt;
+use ballista_core::serde::protobuf::job_status;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
@@ -43,14 +45,16 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
-    ExecutionPlan, Partitioning, PhysicalExpr, expressions::Column,
+    ExecutionPlan, Partitioning, PhysicalExpr, displayable, expressions::Column,
     replace_children_if_necessary,
 };
 use datafusion::prelude::SessionConfig;
 use datafusion::prelude::SessionContext;
 use parking_lot::Mutex;
 use rstest::rstest;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A common table expression read twice by a union.
 const UNION: &str = "with v as (select c, sum(a) as s from t group by c) \
@@ -80,6 +84,14 @@ async fn planner(ctx: &SessionContext, sql: &str) -> AdaptivePlanner {
 }
 
 async fn graph(ctx: &SessionContext, sql: &str) -> AdaptiveExecutionGraph {
+    graph_with(ctx, sql, SchedulerExtensions::default()).await
+}
+
+async fn graph_with(
+    ctx: &SessionContext,
+    sql: &str,
+    extensions: SchedulerExtensions,
+) -> AdaptiveExecutionGraph {
     let plan = ctx.sql(sql).await.unwrap().logical_plan().clone();
     AdaptiveExecutionGraph::try_new(
         "scheduler",
@@ -88,10 +100,43 @@ async fn graph(ctx: &SessionContext, sql: &str) -> AdaptiveExecutionGraph {
         ctx,
         &plan,
         0,
-        SchedulerExtensions::default(),
+        extensions,
     )
     .await
     .unwrap()
+}
+
+/// Takes a plan id each time it runs, as a rule that places an exchange does.
+#[derive(Debug)]
+struct TakePlanId(Arc<AtomicUsize>);
+
+impl PhysicalOptimizerRule for TakePlanId {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(plan)
+    }
+
+    fn name(&self) -> &str {
+        "TakePlanId"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+/// An embedder whose replan rule is [`TakePlanId`].
+#[derive(Debug)]
+struct TakesPlanIds;
+
+impl AdaptiveRules for TakesPlanIds {
+    fn replan_rules(&self, plan_ids: Arc<AtomicUsize>) -> Vec<AdaptiveRule> {
+        vec![Arc::new(TakePlanId(plan_ids))]
+    }
 }
 
 /// Runs every stage of `graph` and returns how many stages ran.
@@ -164,6 +209,111 @@ async fn a_job_reading_an_aggregate_twice_runs_one_stage_fewer(
     let with = run_to_completion(&mut graph(&context(true), sql).await);
 
     assert_eq!(with, without - 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_copy_of_a_job_sharing_a_stage_runs_apart_from_it(
+    #[values(UNION, SELF_JOIN, Q15_SHAPE)] sql: &str,
+) {
+    let extensions = SchedulerExtensions {
+        adaptive_rules: Some(Arc::new(TakesPlanIds)),
+        ..SchedulerExtensions::default()
+    };
+    let mut graph = graph_with(&context(true), sql, extensions).await;
+    revive_graph_and_complete_next_stage(&mut graph).unwrap();
+    let plan = |graph: &AdaptiveExecutionGraph| {
+        displayable(graph.planner.plan.as_ref())
+            .indent(true)
+            .to_string()
+    };
+    let stages = |graph: &dyn ExecutionGraph| {
+        graph
+            .stages()
+            .iter()
+            .map(|(stage_id, stage)| (*stage_id, stage.variant_name().to_string()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let output_partitions = |graph: &dyn ExecutionGraph| {
+        let mut partitions: Vec<_> = graph
+            .output_locations()
+            .into_iter()
+            .map(|location| location.partition_id.partition_id)
+            .collect();
+        partitions.sort_unstable();
+        partitions
+    };
+    let plan_ids = |graph: &AdaptiveExecutionGraph| {
+        graph
+            .planner
+            .plan_id_generator
+            .as_ref()
+            .expect("the planner has a plan id generator")
+            .load(Ordering::Relaxed)
+    };
+    let plan_before = plan(&graph);
+    let stages_before = stages(&graph);
+    let plan_ids_before = plan_ids(&graph);
+    assert!(
+        !graph.planner.reusable_stages.is_empty(),
+        "the job shares a stage between the readers of its subquery"
+    );
+
+    let mut copy = graph.cloned();
+    while !copy.is_successful() {
+        revive_graph_and_complete_next_stage(copy.as_mut()).unwrap();
+    }
+
+    assert_eq!(
+        plan(&graph),
+        plan_before,
+        "the job's plan after its copy ran"
+    );
+    assert_eq!(
+        stages(&graph),
+        stages_before,
+        "the job's stages after its copy ran"
+    );
+    assert_eq!(
+        plan_ids(&graph),
+        plan_ids_before,
+        "the job's plan id generator after its copy ran"
+    );
+    run_to_completion(&mut graph);
+    assert_eq!(
+        stages(&graph),
+        stages(copy.as_ref()),
+        "the stages of the job and its copy"
+    );
+    assert_eq!(
+        output_partitions(&graph),
+        output_partitions(copy.as_ref()),
+        "the output partitions of the job and its copy"
+    );
+
+    assert!(
+        matches!(
+            graph.status().status,
+            Some(job_status::Status::Successful(_))
+        ),
+        "the job succeeded"
+    );
+    let finished_copy = graph.cloned();
+    assert_eq!(
+        finished_copy.status(),
+        graph.status(),
+        "the status of the finished job and its copy"
+    );
+    assert_eq!(
+        stages(finished_copy.as_ref()),
+        stages(&graph),
+        "the stages of the finished job and its copy"
+    );
+    assert_eq!(
+        output_partitions(finished_copy.as_ref()),
+        output_partitions(&graph),
+        "the output partitions of the finished job and its copy"
+    );
 }
 
 // AQE does not yet rerun a finished stage whose output was lost (#1986,

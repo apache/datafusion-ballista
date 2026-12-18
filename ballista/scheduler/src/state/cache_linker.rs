@@ -326,7 +326,9 @@ impl CacheLinker {
         self.inner.lock().reads.get(job).cloned()
     }
 
-    /// `job`'s `input` now reads the build made by `materializing_job`.
+    /// `job`'s `input` now reads the build made by `materializing_job`. The
+    /// build it read before, if dropped, is freed at the next job end, once no
+    /// running job reads it.
     pub(crate) fn input_rebuilt(
         &self,
         job: &JobId,
@@ -804,8 +806,11 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T,
         // holding it (`register`) has its claim given back and its build job
         // cancelled before that job is queued. The submission then submits the
         // build anyway, whose output is cleaned up as an unclaimed job's, and
-        // its query fails with a cache-miss error asking for a retry. A narrow
-        // race, left as is.
+        // its query fails with a cache-miss error asking for a retry. A query of
+        // this session being released from waiting on its builds, or recording
+        // its cache reads, at this moment is not marked above either: if it
+        // then builds a cache, that cache is left for a removed session. Narrow
+        // races, left as is: none gives a wrong result.
         while let Some((build, key)) = self.cache_linker.inflight_of(session_id) {
             match self.cache_linker.cancel(&build) {
                 Some(held) => self.fail_pending(&held, SESSION_CLOSED, sender).await,
@@ -935,6 +940,18 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T,
                     return Err(e.to_string());
                 }
             };
+            // Checked again now that the claims are in flight. A session removed
+            // since the check above found no claims to cancel, but marked this
+            // job first: give them back rather than build caches, nested ones
+            // included, for a removed session. A removal from now on cancels them.
+            if self
+                .cache_linker
+                .reads_of(job_id)
+                .is_some_and(|job_reads| job_reads.session_closed)
+            {
+                self.roll_back_claims(&claims, SESSION_CLOSED, sender).await;
+                return Err(session_closed_rebuild());
+            }
             for ready in self.cache_linker.register(claims) {
                 self.submit_released(ready, sender).await;
             }
@@ -1775,6 +1792,70 @@ mod tests {
             "its data is kept for the reader"
         );
         assert_eq!(state.cache_linker.job_ended(&reader).unread, vec![build]);
+    }
+
+    /// A rebuild finished for a query whose session was removed meanwhile is
+    /// dropped rather than given to the query, which fails naming the closed
+    /// session.
+    #[tokio::test]
+    async fn a_rebuild_for_a_closed_session_is_dropped_not_provided() {
+        let state: SchedulerState<LogicalPlanNode, PhysicalPlanNode> =
+            SchedulerState::new_with_default_scheduler_endpoint(
+                test_cluster_context(),
+                BallistaCodec::default(),
+            );
+        let key = CacheKey::new("session", "c1");
+        let rebuilt = JobId::new("rebuilt");
+        state
+            .cache_state
+            .begin_materialization(key.clone(), rebuilt.clone())
+            .await
+            .unwrap();
+        state
+            .cache_state
+            .complete_materialization(
+                key.clone(),
+                rebuilt,
+                Arc::new(Schema::empty()),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let reader = JobId::new("reader");
+        let read = ResolvedRead {
+            key: key.clone(),
+            materializing_job: JobId::new("lost"),
+            input_id: EXTERNAL_STAGE_ID_BASE,
+            cache: None,
+            written: Arc::new(Schema::empty()),
+        };
+        state.cache_linker.record_reads(
+            &reader,
+            JobReads {
+                queued_at: 0,
+                reads: vec![read],
+                session_closed: true,
+            },
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+
+        state
+            .provide_input(&reader, EXTERNAL_STAGE_ID_BASE, &EventSender::new(tx))
+            .await;
+
+        assert!(
+            state.cache_state.lookup(&key).await.unwrap().is_none(),
+            "the rebuild is dropped"
+        );
+        let Ok(QueryStageSchedulerEvent::JobRunningFailed { fail_message, .. }) =
+            rx.try_recv()
+        else {
+            panic!("the query is failed");
+        };
+        assert!(
+            fail_message.contains("session was closed"),
+            "{fail_message}"
+        );
     }
 
     /// Removing a session while its cache is being built cancels the build, and
