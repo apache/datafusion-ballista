@@ -69,7 +69,7 @@ datafusion-substrait = "56"
 ctor = { version = "1.0" }
 datasketches = { version = "0.6", default-features = false, features = ["hll"] }
 insta = "1.47"
-itertools = "0.15"
+itertools = "0.16"
 mimalloc = { version = "0.1" }
 object_store = "0.14.2"
 ordered-float = "5"
