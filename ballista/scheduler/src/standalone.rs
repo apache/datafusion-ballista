@@ -31,7 +31,7 @@ use ballista_core::{
     serde::protobuf::scheduler_grpc_server::SchedulerGrpcServer,
 };
 use datafusion::DATAFUSION_VERSION;
-use datafusion::execution::SessionState;
+use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::prelude::SessionConfig;
 use datafusion_proto::protobuf::LogicalPlanNode;
 use datafusion_proto::protobuf::PhysicalPlanNode;
@@ -65,7 +65,15 @@ pub async fn new_standalone_scheduler_from_state(
     let codec = BallistaCodec::new(logical, physical);
     let session_config = session_state.config().clone();
     let session_state = session_state.clone();
-    let session_builder = Arc::new(move |_: SessionConfig| Ok(session_state.clone()));
+    // Each job brings the session's settings at the time it was submitted, so
+    // keep everything else from the state but plan with the job's config.
+    let session_builder = Arc::new(move |config: SessionConfig| {
+        Ok(
+            SessionStateBuilder::new_from_existing(session_state.clone())
+                .with_config(config)
+                .build(),
+        )
+    });
     let config_producer = Arc::new(move || session_config.clone());
 
     new_standalone_scheduler_with_builder(session_builder, config_producer, codec).await
