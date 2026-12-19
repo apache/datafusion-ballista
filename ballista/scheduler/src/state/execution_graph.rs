@@ -413,6 +413,111 @@ pub(crate) fn reset_unlaunched_task_in_stages(
     true
 }
 
+/// The stages [`reset_stages_for_lost_executor`] touched, grouped by what the
+/// caller still has to do with them.
+#[derive(Debug, Default)]
+pub(crate) struct LostExecutorResets {
+    /// Running stages whose tasks on the lost executor went back to pending.
+    pub(crate) reset_running: HashSet<usize>,
+    /// Resolved stages that lost input on the executor and need to be rolled
+    /// back to unresolved.
+    pub(crate) rollback_resolved: HashSet<usize>,
+    /// Running stages that lost input on the executor and need to be rolled
+    /// back to unresolved.
+    pub(crate) rollback_running: HashSet<usize>,
+    /// Successful stages whose lost output is still needed. Their tasks on the
+    /// executor were reset, so the stage has to run again.
+    pub(crate) resubmit_successful: HashSet<usize>,
+}
+
+/// The part of [`ExecutionGraph::reset_stages_on_lost_executor`] that the
+/// graphs share: forget everything `executor_id` held.
+///
+/// Tasks of running stages on the executor go back to pending, and input
+/// locations on the executor are dropped, marking those inputs incomplete.
+/// Successful stages that produced a dropped input have their tasks on the
+/// executor reset. Stage transitions (rollback, rerun) are left to the caller.
+pub(crate) fn reset_stages_for_lost_executor(
+    job_id: &JobId,
+    stages: &mut HashMap<usize, ExecutionStage>,
+    executor_id: &str,
+) -> LostExecutorResets {
+    let mut resets = LostExecutorResets::default();
+    // collect the input stages that need to resubmit
+    let mut resubmit_inputs: HashSet<usize> = HashSet::new();
+
+    // check the unresolved, resolved and running stages
+    for (stage_id, stage) in stages.iter_mut() {
+        let stage_inputs = match stage {
+            ExecutionStage::UnResolved(stage) => &mut stage.inputs,
+            ExecutionStage::Resolved(stage) => &mut stage.inputs,
+            ExecutionStage::Running(stage) => {
+                let reset = stage.reset_tasks(executor_id);
+                if reset > 0 {
+                    warn!(
+                        "Reset {reset} tasks for running job/stage {job_id}/{stage_id} on lost Executor {executor_id}"
+                    );
+                    resets.reset_running.insert(*stage_id);
+                }
+                &mut stage.inputs
+            }
+            _ => continue,
+        };
+
+        // For each stage input, check whether there are input locations match that executor
+        // and calculate the resubmit input stages if the input stages are successful.
+        let mut rollback_stage = false;
+        for (input_stage_id, stage_output) in stage_inputs.iter_mut() {
+            let mut match_found = false;
+            for locs in stage_output.partition_locations.values_mut() {
+                let before_len = locs.len();
+                locs.retain(|loc| loc.executor_meta.id != executor_id);
+                if locs.len() < before_len {
+                    match_found = true;
+                }
+            }
+            if match_found {
+                stage_output.complete = false;
+                rollback_stage = true;
+                resubmit_inputs.insert(*input_stage_id);
+            }
+        }
+
+        if rollback_stage {
+            match stage {
+                ExecutionStage::Resolved(_) => {
+                    resets.rollback_resolved.insert(*stage_id);
+                    warn!(
+                        "Roll back resolved job/stage {job_id}/{stage_id} and change ShuffleReaderExec back to UnresolvedShuffleExec"
+                    );
+                }
+                ExecutionStage::Running(_) => {
+                    resets.rollback_running.insert(*stage_id);
+                    warn!(
+                        "Roll back running job/stage {job_id}/{stage_id} and change ShuffleReaderExec back to UnresolvedShuffleExec"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // check and reset the successful stages
+    for stage_id in &resubmit_inputs {
+        if let Some(ExecutionStage::Successful(stage)) = stages.get_mut(stage_id) {
+            let reset = stage.reset_tasks(executor_id);
+            if reset > 0 {
+                resets.resubmit_successful.insert(*stage_id);
+                warn!(
+                    "Reset {reset} tasks for successful job/stage {job_id}/{stage_id} on lost Executor {executor_id}"
+                );
+            }
+        }
+    }
+
+    resets
+}
+
 /// [ExecutionGraph] implementation which generates
 /// all stages on job submission time
 #[derive(Clone)]
@@ -665,108 +770,19 @@ impl StaticExecutionGraph {
         &mut self,
         executor_id: &str,
     ) -> Result<(HashSet<usize>, Vec<RunningTaskInfo>)> {
-        let job_id = self.job_id.clone();
-        // collect the input stages that need to resubmit
-        let mut resubmit_inputs: HashSet<usize> = HashSet::new();
+        let LostExecutorResets {
+            reset_running,
+            rollback_resolved,
+            rollback_running,
+            resubmit_successful,
+        } = reset_stages_for_lost_executor(&self.job_id, &mut self.stages, executor_id);
 
-        let mut reset_running_stage = HashSet::new();
-        let mut rollback_resolved_stages = HashSet::new();
-        let mut rollback_running_stages = HashSet::new();
-        let mut resubmit_successful_stages = HashSet::new();
-
-        let mut empty_inputs: HashMap<usize, StageOutput> = HashMap::new();
-        // check the unresolved, resolved and running stages
-        self.stages
-            .iter_mut()
-            .for_each(|(stage_id, stage)| {
-                let stage_inputs = match stage {
-                    ExecutionStage::UnResolved(stage) => {
-                        &mut stage.inputs
-                    }
-                    ExecutionStage::Resolved(stage) => {
-                        &mut stage.inputs
-                    }
-                    ExecutionStage::Running(stage) => {
-                        let reset = stage.reset_tasks(executor_id);
-                        if reset > 0 {
-                            warn!(
-                        "Reset {reset} tasks for running job/stage {job_id}/{stage_id} on lost Executor {executor_id}"
-                        );
-                            reset_running_stage.insert(*stage_id);
-                        }
-                        &mut stage.inputs
-                    }
-                    _ => &mut empty_inputs
-                };
-
-                // For each stage input, check whether there are input locations match that executor
-                // and calculate the resubmit input stages if the input stages are successful.
-                let mut rollback_stage = false;
-                stage_inputs.iter_mut().for_each(|(input_stage_id, stage_output)| {
-                    let mut match_found = false;
-                    stage_output.partition_locations.iter_mut().for_each(
-                        |(_partition, locs)| {
-                            let before_len = locs.len();
-                            locs.retain(|loc| loc.executor_meta.id != executor_id);
-                            if locs.len() < before_len {
-                                match_found = true;
-                            }
-                        },
-                    );
-                    if match_found {
-                        stage_output.complete = false;
-                        rollback_stage = true;
-                        resubmit_inputs.insert(*input_stage_id);
-                    }
-                });
-
-                if rollback_stage {
-                    match stage {
-                        ExecutionStage::Resolved(_) => {
-                            rollback_resolved_stages.insert(*stage_id);
-                            warn!(
-                            "Roll back resolved job/stage {job_id}/{stage_id} and change ShuffleReaderExec back to UnresolvedShuffleExec");
-                        }
-                        ExecutionStage::Running(_) => {
-                            rollback_running_stages.insert(*stage_id);
-                            warn!(
-                            "Roll back running job/stage {job_id}/{stage_id} and change ShuffleReaderExec back to UnresolvedShuffleExec");
-                        }
-                        _ => {}
-                    }
-                }
-            });
-
-        // check and reset the successful stages
-        if !resubmit_inputs.is_empty() {
-            self.stages
-                .iter_mut()
-                .filter(|(stage_id, _stage)| resubmit_inputs.contains(stage_id))
-                .filter_map(|(_stage_id, stage)| {
-                    if let ExecutionStage::Successful(success) = stage {
-                        Some(success)
-                    } else {
-                        None
-                    }
-                })
-                .for_each(|stage| {
-                    let reset = stage.reset_tasks(executor_id);
-                    if reset > 0 {
-                        resubmit_successful_stages.insert(stage.stage_id);
-                        warn!(
-                            "Reset {} tasks for successful job/stage {}/{} on lost Executor {}",
-                            reset, job_id, stage.stage_id, executor_id
-                        )
-                    }
-                });
-        }
-
-        for stage_id in rollback_resolved_stages.iter() {
+        for stage_id in rollback_resolved.iter() {
             self.rollback_resolved_stage(*stage_id)?;
         }
 
         let mut all_running_tasks = vec![];
-        for stage_id in rollback_running_stages.iter() {
+        for stage_id in rollback_running.iter() {
             let tasks = self.rollback_running_stage(
                 *stage_id,
                 HashSet::from([executor_id.to_owned()]),
@@ -774,7 +790,7 @@ impl StaticExecutionGraph {
             all_running_tasks.extend(tasks);
         }
 
-        for stage_id in resubmit_successful_stages.iter() {
+        for stage_id in resubmit_successful.iter() {
             self.rerun_successful_stage(*stage_id);
         }
 
@@ -783,14 +799,14 @@ impl StaticExecutionGraph {
         // outputs pruned from their inputs above.
         self.output_locations.retain(|loc| {
             loc.executor_meta.id != executor_id
-                || !reset_running_stage.contains(&loc.partition_id.stage_id)
+                || !reset_running.contains(&loc.partition_id.stage_id)
         });
 
         let mut reset_stage = HashSet::new();
-        reset_stage.extend(reset_running_stage);
-        reset_stage.extend(rollback_resolved_stages);
-        reset_stage.extend(rollback_running_stages);
-        reset_stage.extend(resubmit_successful_stages);
+        reset_stage.extend(reset_running);
+        reset_stage.extend(rollback_resolved);
+        reset_stage.extend(rollback_running);
+        reset_stage.extend(resubmit_successful);
         Ok((reset_stage, all_running_tasks))
     }
 
@@ -2158,6 +2174,7 @@ mod test {
     use crate::cache::{EXTERNAL_STAGE_ID_BASE, is_external_stage_id};
     use crate::state::execution_graph::ExecutionGraph;
     use crate::state::execution_graph::StaticExecutionGraph;
+    use crate::state::execution_graph::reset_stages_for_lost_executor;
     use crate::state::execution_stage::ExecutionStage;
     use crate::state::execution_stage::StageOutput;
     use crate::test_utils::{
@@ -2617,6 +2634,174 @@ mod test {
 
         drain_tasks(&mut agg_graph)?;
         assert!(agg_graph.is_successful(), "Failed to complete agg plan");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reset_stages_for_lost_executor() -> Result<()> {
+        let executor1 = mock_executor("executor-id1".to_string());
+        let executor2 = mock_executor("executor-id2".to_string());
+        let mut agg_graph = test_aggregation_plan(4).await;
+        agg_graph.revive();
+
+        // Stage 1 completes on executor1
+        revive_graph_and_complete_next_stage_with_executor(&mut agg_graph, &executor1)?;
+
+        // One task of stage 2 completes on executor2, another is running on executor1
+        let task = agg_graph.pop_next_task(&executor2.id)?.unwrap();
+        let task_status = mock_completed_task(task, &executor2.id);
+        agg_graph.update_task_status(&executor2, vec![task_status], 1, 1)?;
+        let _task = agg_graph.pop_next_task(&executor1.id)?.unwrap();
+
+        let job_id = agg_graph.job_id().clone();
+        let resets = reset_stages_for_lost_executor(
+            &job_id,
+            agg_graph.stages_mut(),
+            &executor1.id,
+        );
+
+        assert_eq!(resets.reset_running, HashSet::from([2]));
+        assert_eq!(resets.rollback_running, HashSet::from([2]));
+        assert!(resets.rollback_resolved.is_empty());
+        assert_eq!(resets.resubmit_successful, HashSet::from([1]));
+
+        // Stage 2 forgot the input it had on executor1 and waits for it again
+        let Some(ExecutionStage::Running(stage)) = agg_graph.stages().get(&2) else {
+            panic!("stage 2 should still be running");
+        };
+        let input = &stage.inputs[&1];
+        assert!(!input.complete);
+        assert!(
+            input
+                .partition_locations
+                .values()
+                .flatten()
+                .all(|loc| loc.executor_meta.id != executor1.id)
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reset_stages_for_lost_executor_resolved_stage() -> Result<()> {
+        let executor1 = mock_executor("executor-id1".to_string());
+        let executor2 = mock_executor("executor-id2".to_string());
+        let mut join_graph = test_join_plan(4).await;
+        join_graph.revive();
+
+        // One leaf stage completes on executor1, the other on executor2, so the
+        // join stage is resolved with an input on each executor.
+        revive_graph_and_complete_next_stage_with_executor(&mut join_graph, &executor1)?;
+        revive_graph_and_complete_next_stage_with_executor(&mut join_graph, &executor2)?;
+
+        let resolved: Vec<usize> = join_graph
+            .stages()
+            .iter()
+            .filter(|(_, stage)| matches!(stage, ExecutionStage::Resolved(_)))
+            .map(|(id, _)| *id)
+            .collect();
+        let [resolved_id] = resolved[..] else {
+            panic!("expected one resolved stage, got {resolved:?}");
+        };
+        let Some(ExecutionStage::Resolved(stage)) = join_graph.stages().get(&resolved_id)
+        else {
+            unreachable!();
+        };
+        let on_executor1 = |output: &StageOutput| {
+            output
+                .partition_locations
+                .values()
+                .flatten()
+                .any(|loc| loc.executor_meta.id == executor1.id)
+        };
+        let lost_inputs: HashSet<usize> = stage
+            .inputs
+            .iter()
+            .filter(|(_, output)| on_executor1(output))
+            .map(|(id, _)| *id)
+            .collect();
+        assert!(!lost_inputs.is_empty());
+
+        let job_id = join_graph.job_id().clone();
+        let resets = reset_stages_for_lost_executor(
+            &job_id,
+            join_graph.stages_mut(),
+            &executor1.id,
+        );
+
+        assert!(resets.reset_running.is_empty());
+        assert!(resets.rollback_running.is_empty());
+        assert_eq!(resets.rollback_resolved, HashSet::from([resolved_id]));
+        assert_eq!(resets.resubmit_successful, lost_inputs);
+
+        // The stage is left resolved for the caller to roll back. The inputs it
+        // had on executor1 are incomplete and forget those locations; an input
+        // only on executor2 stays complete.
+        let Some(ExecutionStage::Resolved(stage)) = join_graph.stages().get(&resolved_id)
+        else {
+            panic!("stage {resolved_id} should still be resolved");
+        };
+        for (input_id, output) in &stage.inputs {
+            assert!(!on_executor1(output));
+            assert_eq!(output.complete, !lost_inputs.contains(input_id));
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reset_stages_for_lost_executor_external_input() -> Result<()> {
+        let executor1 = mock_executor("executor-id1".to_string());
+        let executor2 = mock_executor("executor-id2".to_string());
+        let mut agg_graph = test_aggregation_plan(4).await;
+        agg_graph.revive();
+
+        // Stage 1 completes on executor2, and running stage 2 also reads a
+        // cache whose data is on executor1.
+        revive_graph_and_complete_next_stage_with_executor(&mut agg_graph, &executor2)?;
+        agg_graph.revive();
+        let Some(ExecutionStage::Running(stage)) = agg_graph.stages_mut().get_mut(&2)
+        else {
+            panic!("stage 2 should be running");
+        };
+        let mut output = StageOutput::new();
+        output
+            .partition_locations
+            .insert(0, vec![external_location(7, 0, &executor1.id)]);
+        output.complete = true;
+        stage.inputs.insert(EXTERNAL_STAGE_ID_BASE, output);
+
+        let job_id = agg_graph.job_id().clone();
+        let resets = reset_stages_for_lost_executor(
+            &job_id,
+            agg_graph.stages_mut(),
+            &executor1.id,
+        );
+
+        // Stage 2 rolls back to wait for the cache. The cache is another job's
+        // output, so no stage of this job is resubmitted for it.
+        assert!(resets.reset_running.is_empty());
+        assert!(resets.rollback_resolved.is_empty());
+        assert_eq!(resets.rollback_running, HashSet::from([2]));
+        assert!(resets.resubmit_successful.is_empty());
+        assert!(matches!(
+            agg_graph.stages().get(&1),
+            Some(ExecutionStage::Successful(_))
+        ));
+
+        let Some(ExecutionStage::Running(stage)) = agg_graph.stages().get(&2) else {
+            panic!("stage 2 should still be running");
+        };
+        let cache = &stage.inputs[&EXTERNAL_STAGE_ID_BASE];
+        assert!(!cache.complete);
+        assert!(
+            cache
+                .partition_locations
+                .values()
+                .all(|locs| locs.is_empty())
+        );
+        assert!(stage.inputs[&1].complete);
 
         Ok(())
     }

@@ -23,8 +23,8 @@ use crate::state::aqe::adaptive_rules::AdaptiveRules;
 use crate::state::aqe::execution_plan::{ExchangeExec, RangeRepartitionRouting};
 use crate::state::aqe::planner::{AdaptivePlanner, AdaptiveStageInfo};
 use crate::state::execution_graph::{
-    ExecutionGraph, ExecutionGraphBox, ExecutionStage, ResolvedStage, RunningTaskInfo,
-    StageOutput,
+    ExecutionGraph, ExecutionGraphBox, ExecutionStage, LostExecutorResets, ResolvedStage,
+    RunningTaskInfo, reset_stages_for_lost_executor,
 };
 use crate::state::execution_stage::{
     RunningStage, external_fetch_failures, external_inputs,
@@ -742,110 +742,22 @@ impl AdaptiveExecutionGraph {
         &mut self,
         executor_id: &str,
     ) -> ballista_core::error::Result<(HashSet<usize>, Vec<RunningTaskInfo>)> {
-        let job_id = self.job_id.clone();
-        // collect the input stages that need to resubmit
-        let mut resubmit_inputs: HashSet<usize> = HashSet::new();
+        let LostExecutorResets {
+            reset_running,
+            rollback_resolved,
+            rollback_running,
+            resubmit_successful,
+        } = reset_stages_for_lost_executor(&self.job_id, &mut self.stages, executor_id);
 
-        let mut reset_running_stage = HashSet::new();
-        let mut rollback_resolved_stages = HashSet::new();
-        let mut rollback_running_stages = HashSet::new();
-        let mut resubmit_successful_stages = HashSet::new();
-
-        let mut empty_inputs: HashMap<usize, StageOutput> = HashMap::new();
-        // check the unresolved, resolved and running stages
-        self.stages
-            .iter_mut()
-            .for_each(|(stage_id, stage)| {
-                let stage_inputs = match stage {
-                    ExecutionStage::UnResolved(stage) => {
-                        &mut stage.inputs
-                    }
-                    ExecutionStage::Resolved(stage) => {
-                        &mut stage.inputs
-                    }
-                    ExecutionStage::Running(stage) => {
-                        let reset = stage.reset_tasks(executor_id);
-                        if reset > 0 {
-                            warn!(
-                        "Reset {reset} tasks for running job/stage {job_id}/{stage_id} on lost Executor {executor_id}"
-                        );
-                            reset_running_stage.insert(*stage_id);
-                        }
-                        &mut stage.inputs
-                    }
-                    _ => &mut empty_inputs
-                };
-
-                // For each stage input, check whether there are input locations match that executor
-                // and calculate the resubmit input stages if the input stages are successful.
-                let mut rollback_stage = false;
-                stage_inputs.iter_mut().for_each(|(input_stage_id, stage_output)| {
-                    let mut match_found = false;
-                    stage_output.partition_locations.iter_mut().for_each(
-                        |(_partition, locs)| {
-                            let before_len = locs.len();
-                            locs.retain(|loc| loc.executor_meta.id != executor_id);
-                            if locs.len() < before_len {
-                                match_found = true;
-                            }
-                        },
-                    );
-                    if match_found {
-                        stage_output.complete = false;
-                        rollback_stage = true;
-                        resubmit_inputs.insert(*input_stage_id);
-                    }
-                });
-
-                if rollback_stage {
-                    match stage {
-                        ExecutionStage::Resolved(_) => {
-                            rollback_resolved_stages.insert(*stage_id);
-                            warn!(
-                            "Roll back resolved job/stage {job_id}/{stage_id} and change ShuffleReaderExec back to UnresolvedShuffleExec");
-                        }
-                        ExecutionStage::Running(_) => {
-                            rollback_running_stages.insert(*stage_id);
-                            warn!(
-                            "Roll back running job/stage {job_id}/{stage_id} and change ShuffleReaderExec back to UnresolvedShuffleExec");
-                        }
-                        _ => {}
-                    }
-                }
-            });
-
-        for stage_id in &reset_running_stage {
+        for stage_id in &reset_running {
             self.planner
                 .remove_exchange_locations(*stage_id, executor_id);
         }
 
-        // check and reset the successful stages
-        if !resubmit_inputs.is_empty() {
-            self.stages
-                .iter_mut()
-                .filter(|(stage_id, _stage)| resubmit_inputs.contains(stage_id))
-                .filter_map(|(_stage_id, stage)| {
-                    if let ExecutionStage::Successful(success) = stage {
-                        Some(success)
-                    } else {
-                        None
-                    }
-                })
-                .for_each(|stage| {
-                    let reset = stage.reset_tasks(executor_id);
-                    if reset > 0 {
-                        resubmit_successful_stages.insert(stage.stage_id);
-                        warn!(
-                            "Reset {} tasks for successful job/stage {}/{} on lost Executor {}",
-                            reset, job_id, stage.stage_id, executor_id
-                        )
-                    }
-                });
-        }
         // The lost executor held output of a finished stage that later stages
         // still need, and AQE cannot rerun a finished stage yet. The caller
         // fails the job on this error rather than leaving it to hang.
-        if let Some(stage_id) = resubmit_successful_stages.iter().min() {
+        if let Some(stage_id) = resubmit_successful.iter().min() {
             return Err(BallistaError::General(cannot_rerun_finished_stage(
                 *stage_id,
             )));
@@ -854,10 +766,7 @@ impl AdaptiveExecutionGraph {
         // back to unresolved, and nothing in the adaptive graph resolves a
         // stage again: stages only come resolved from the planner. Fail rather
         // than leave it to hang.
-        if let Some(stage_id) = rollback_resolved_stages
-            .union(&rollback_running_stages)
-            .min()
-        {
+        if let Some(stage_id) = rollback_resolved.union(&rollback_running).min() {
             return Err(BallistaError::General(format!(
                 "stage {stage_id} lost input on executor {executor_id}, and \
                  adaptive query execution cannot roll back a stage yet; retry \
@@ -868,7 +777,7 @@ impl AdaptiveExecutionGraph {
 
         // Only tasks of running stages were reset; they are rescheduled, and
         // none are left running to cancel.
-        Ok((reset_running_stage, vec![]))
+        Ok((reset_running, vec![]))
     }
 
     /// Clear the stage failure count for this stage if the stage is finally success
