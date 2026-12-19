@@ -36,7 +36,6 @@ from ._util import (
     EXPECTED_B,
     TEST_CSV,
     TEST_PARQUET,
-    XFAIL_COMPRESSED_READ,
     XFAIL_IN_MEMORY,
     sorted_pydict,
     to_table,
@@ -75,7 +74,6 @@ def test_read_csv_delimiter(ctx, tmp_path):
     assert sorted_pydict(result) == {"a": EXPECTED_A, "b": EXPECTED_B}
 
 
-@XFAIL_COMPRESSED_READ
 def test_read_csv_gzip(ctx, tmp_path):
     path = tmp_path / "test.csv.gz"
     with open(TEST_CSV, "rb") as src, gzip.open(path, "wb") as dst:
@@ -170,7 +168,6 @@ def test_read_json(ctx, ndjson_file, with_schema):
     assert sorted_pydict(result) == {"a": EXPECTED_A, "b": EXPECTED_B}
 
 
-@XFAIL_COMPRESSED_READ
 def test_read_json_gzip(ctx, ndjson_file, tmp_path):
     path = tmp_path / "test.json.gz"
     with open(ndjson_file, "rb") as src, gzip.open(path, "wb") as dst:
