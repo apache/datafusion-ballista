@@ -28,7 +28,7 @@ the executors.
 The crate is not published yet. It depends on unreleased revisions of
 iceberg-datafusion and iceberg-rust, and needs Rust 1.95. It is its own
 workspace, with its own `Cargo.lock` and CI, outside Ballista's, and depends
-on a pinned commit of Ballista rather than the crates beside it, so a
+on Ballista's published crates rather than the crates beside it, so a
 DataFusion upgrade in Ballista that iceberg-rust doesn't support yet doesn't
 block Ballista's build or release. Build and test it from
 `integrations/iceberg`.
@@ -54,15 +54,16 @@ let state = SessionStateBuilder::new()
     .build();
 let ctx = SessionContext::standalone_with_state(register_iceberg(state)).await?;
 
-ctx.register_catalog("rest", Arc::new(IcebergCatalogProvider::try_new(catalog).await?));
+let rest = IcebergCatalogProvider::catalog_builder(catalog).build().await?;
+ctx.register_catalog("rest", Arc::new(rest));
 ctx.sql("SELECT * FROM rest.ns.t").await?.show().await?;
 ```
 
-A single table registered as an `IcebergCatalogTableProvider` works the same
-way. Either kind reads the table's latest version in each query.
+A single table registered with `IcebergTableProvider::from_catalog` works the
+same way. Either kind reads the table's latest version in each query.
 
-For time travel, register an `IcebergStaticTableProvider`, which keeps one
-version: `IcebergStaticTableProvider::try_new_from_table_snapshot(table, snapshot_id)`.
+For time travel, register a static table, which keeps one version:
+`IcebergTableProvider::from_table(table, Some(snapshot_id))`.
 
 The example registers both on a table in a temporary local warehouse, and shows
 a commit reaching the live table but not the static one:
@@ -82,7 +83,7 @@ feature), which also adds the Iceberg codecs:
 ```rust
 use ballista_iceberg::SchedulerConfigExt;
 
-let rest = IcebergCatalogProvider::try_new(catalog).await?;
+let rest = IcebergCatalogProvider::catalog_builder(catalog).build().await?;
 let config = SchedulerConfig::default()
     .with_flight_sql(true)
     .with_iceberg([("rest", Arc::new(rest) as _)]);
@@ -97,8 +98,10 @@ use ballista_iceberg::ExecutorProcessConfigExt;
 let config = ExecutorProcessConfig::default().with_iceberg();
 ```
 
-Both keep any codecs the config already has, and the scheduler keeps its
-session builder, mounting the catalogs on each session it builds. Call each
+Both keep any codecs the config already has. The scheduler also keeps its
+session builder, mounting the catalogs on each session it builds, and its
+partition-sliceable resolver, asking it before Iceberg's (see
+[How it works](#how-it-works)). Call each
 once, passing the scheduler every catalog: a second call adds the codecs
 again, so the scheduler's would no longer match the executors'. A client can
 then run `SELECT * FROM rest.ns.t`. Tables are pinned the same way as on the
@@ -107,20 +110,35 @@ client, while the scheduler plans the query.
 ## How it works
 
 Ballista sends the client's plan to the scheduler, and each stage's plan to
-the executors, as bytes. The codecs replace each live Iceberg table with one
-version of it: the location of its metadata file and its serialized `FileIO`.
-Metadata files never change, so every node rebuilds exactly that version.
+the executors, as bytes.
+
+The client's plan carries each Iceberg table as one version of it: the
+location of its metadata file and its serialized `FileIO`. Metadata files never
+change, so the scheduler rebuilds exactly that version. Only the location is
+sent, not the metadata, so the plan's size doesn't grow with the table's
+history. The scheduler reads each table's metadata file when it receives the
+plan.
 
 - **A catalog-backed table** is pinned to the version its catalog serves when
   the client plans the query. DataFusion looks up each table a query names
   once, so every scan of it, such as each side of a self-join, reads that
   version, and each new query reads the latest one.
 - **A static table** is sent as the version it holds.
-- **A scan** is sent as the version the scheduler planned it against.
 
-Only the location is sent, not the metadata, so a plan's size doesn't grow
-with the table's history. Each node reads a version's metadata file when it
-first rebuilds it, and keeps up to 16 rebuilt versions.
+`register_iceberg` turns on `iceberg.execution.eager_file_planning`, so the
+scheduler lists each scan's data files when it plans the scan, and deals them
+into groups, one for each of the session's `target_partitions`: a scan has up
+to that many partitions. Each task's plan, sent with iceberg-datafusion's
+physical codec, carries only the file groups of the partitions that task runs,
+so executors never read the table's metadata or manifests. The scheduler packs
+a stage's partitions into tasks, each up to an executor's free task slots, so
+a scan's partitions can run as fewer tasks than partitions;
+`ballista.scheduler.max_partitions_per_task` caps how many a task takes.
+
+`target_partitions` is 16 by default in a Ballista session. Nothing derives it
+from the cluster's size or the table's, so to spread a scan over more task
+slots than that, raise it with `SessionConfig::with_target_partitions` or
+`SET datafusion.execution.target_partitions = 64`.
 
 Only the node that plans a query talks to a catalog: the client, or the
 scheduler for SQL clients. Executors never need catalog configuration.
@@ -129,7 +147,8 @@ scheduler for SQL clients. Executors never need catalog configuration.
 
 `register_iceberg` and `with_iceberg` add the Iceberg codecs after the codecs
 already set, with `ComposedLogicalExtensionCodec` and DataFusion's
-`ComposedPhysicalExtensionCodec` (see
+`ComposedPhysicalExtensionCodec`, and Iceberg's partition-sliceable resolver
+after any resolver already set (see
 [Combining Codecs](extending-components.md#combining-codecs)). To read tables
 of another format too, such as Delta, set its codecs first: on the session's
 `SessionConfig` before calling `register_iceberg`, and on `SchedulerConfig` and
@@ -138,18 +157,38 @@ and executors must all set the same codecs in the same order.
 
 ## Limitations
 
-- **Reads only.** `INSERT INTO` an Iceberg table fails with "isn't supported
-  on Ballista yet".
+- **Reads only.** `INSERT INTO` an Iceberg table fails with "Write operations
+  are not supported on a detached Iceberg table".
 - **No metadata tables.** Tables such as `t$snapshots` can't be sent to the
   scheduler yet.
-- **One task per scan.** Iceberg scans do not split into partitions yet, so one
-  executor reads the whole table. Operators after the first shuffle still run
-  in parallel. A scan reporting more than one partition fails to encode.
+- **Files are dealt to partitions by count, not size.** Each partition gets
+  every `target_partitions`-th file, so a table with a few large files and many
+  small ones can leave one task with most of the bytes. Large files aren't
+  split.
+- **A scan has at most `target_partitions` partitions.** That's 16 by default,
+  however many executors and task slots there are; see
+  [How it works](#how-it-works).
+- **Planning grows with the files a scan reads.** The scheduler lists every
+  file of every scan before any task starts, in one process, so planning time
+  and memory grow with the number of files. A `LIMIT` doesn't shorten the
+  listing: only filters that rule out files do. Each task's plan also lists its
+  files, and each file's entry repeats the table's schema, the scan's filter
+  and the file's delete files: about 400 bytes for a two-column table, more for
+  wider tables and for files with deletes.
+- **Iceberg reader options don't reach a separate scheduler and executors.**
+  Ballista sends a session's settings as key-value pairs, and DataFusion lists
+  options such as `iceberg.execution.data_file_concurrency_limit` without their
+  `iceberg.` prefix
+  ([apache/datafusion#28300](https://github.com/apache/datafusion/issues/28300)),
+  so the other side can't set them and executors read with Iceberg's defaults.
+  In standalone mode, the scheduler and executor start from a copy of the
+  client's config, so options set before the session starts apply, but later
+  `SET`s don't.
 - **No encrypted tables.** A table with `encryption.key-id` set fails to load
   on the scheduler and executors, which have no key management client.
-- **Storage credentials travel in plain text.** Each table's serialized
-  `FileIO` includes them, so the links between client, scheduler and executors
-  must be trusted.
+- **Storage credentials travel in plain text.** Each table's and scan's
+  serialized `FileIO` includes them, so the links between client, scheduler and
+  executors must be trusted.
 - **A view keeps the version from when it was created.** DataFusion stores a
   view as a planned query, and tables are pinned when a query is planned. The
   same goes for a `DataFrame` or a Flight SQL prepared statement run more than
@@ -157,11 +196,12 @@ and executors must all set the same codecs in the same order.
   commits, recreate the view or plan the query again.
 - **A separately deployed scheduler and executors** must link
   `ballista-iceberg` and be readied with `with_iceberg` (see
-  [SQL clients](#sql-clients)). The tests cover standalone mode and an
-  in-process scheduler serving Flight SQL.
+  [SQL clients](#sql-clients)). The tests cover standalone mode, a remote
+  client with a scheduler and two executors, and a scheduler serving Flight
+  SQL, each in one OS process: no test runs executors on separate machines.
 - **`ctx.catalog(name)` returns a wrapper.** `register_iceberg` wraps each
   catalog to pin its tables, so the result doesn't downcast to the type you
   registered. Keep the `Arc` you registered to reach it.
-- **A mounted catalog lists its tables once.** `IcebergCatalogProvider` reads
-  the table names when it is built, so a table created afterwards isn't
-  visible until the catalog is mounted again.
+- **A mounted catalog lists its namespaces once.** `IcebergCatalogProvider`
+  reads the namespaces when it is built, so a namespace created afterwards isn't
+  visible until the catalog is mounted again. Tables created afterwards are.
