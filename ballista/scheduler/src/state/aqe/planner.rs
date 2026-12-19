@@ -436,9 +436,11 @@ impl AdaptivePlanner {
                 self.replan_stages(Pass::StageFinished(stage_id))?;
                 Ok(())
             }
+            // The final stage has the job's output, so there is nothing left
+            // to replan. A replan here could still change the plan below it
+            // and add a stage, whose output would then replace the job's.
             Some((None, Some(stage))) => {
                 stage.resolve_shuffle_partitions(partitions);
-                self.replan_stages(Pass::StageFinished(stage_id))?;
                 Ok(())
             }
             _ => exec_err!(
