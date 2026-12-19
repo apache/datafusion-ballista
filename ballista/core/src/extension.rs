@@ -376,21 +376,28 @@ impl SessionStateExt for SessionState {
     }
 
     fn upgrade_for_ballista(
-        self,
+        mut self,
         scheduler_url: String,
     ) -> datafusion::error::Result<SessionState> {
         let codec_logical = self.config().ballista_logical_extension_codec();
         let planner_override = self.config().ballista_query_planner();
 
         let session_config = self.config().clone().upgrade_for_ballista();
-
         let ballista_config = session_config.ballista_config();
+        let create_default_catalog = session_config
+            .options()
+            .catalog
+            .create_default_catalog_and_schema;
+        *self.config_mut() = session_config;
 
         let optimizer_rules =
             crate::optimizer::with_ballista_optimizer_rules(self.optimizers());
 
+        // `new_from_existing` turns off `create_default_catalog_and_schema` when
+        // the default catalog already exists so `build()` does not overwrite it.
+        // Upgrading `self`'s config in place instead of calling `.with_config(...)`
+        // keeps that check intact.
         let builder = SessionStateBuilder::new_from_existing(self)
-            .with_config(session_config)
             .with_optimizer_rules(optimizer_rules)
             .with_cache_factory(Some(Arc::new(BallistaCacheFactory::new())));
 
@@ -406,11 +413,19 @@ impl SessionStateExt for SessionState {
             }
         };
 
-        let session_state = builder
+        let mut session_state = builder
             .with_scalar_functions(ballista_scalar_functions())
             .with_aggregate_functions(ballista_aggregate_functions())
             .with_window_functions(ballista_window_functions())
             .build();
+
+        // Restore the flag after `build()` so `execute_query_params` does not
+        // forward `false` to the scheduler and executors.
+        session_state
+            .config_mut()
+            .options_mut()
+            .catalog
+            .create_default_catalog_and_schema = create_default_catalog;
 
         Ok(session_state)
     }
@@ -1108,9 +1123,13 @@ impl UserDefinedLogicalNodeCore for BallistaCacheNode {
 }
 #[cfg(test)]
 mod test {
+    use std::sync::Arc;
+
     use datafusion::{
+        arrow::datatypes::Schema,
+        datasource::empty::EmptyTable,
         execution::{SessionState, SessionStateBuilder},
-        prelude::SessionConfig,
+        prelude::{SessionConfig, SessionContext},
     };
 
     use crate::{
@@ -1455,5 +1474,92 @@ mod test {
         assert!(state.scalar_functions().contains_key("abs"));
         assert!(state.aggregate_functions().contains_key("count"));
         assert!(state.window_functions().contains_key("row_number"));
+    }
+
+    // Regression test for issue 2960: `upgrade_for_ballista` must not overwrite
+    // the existing default catalog and drop tables registered beforehand.
+    #[test]
+    fn should_keep_registered_tables_on_upgrade() {
+        let ctx = SessionContext::new();
+        ctx.register_table("pre", Arc::new(EmptyTable::new(Arc::new(Schema::empty()))))
+            .unwrap();
+
+        let upgraded = ctx
+            .state()
+            .upgrade_for_ballista("http://localhost:50050".to_string())
+            .unwrap();
+
+        let tables = upgraded
+            .catalog_list()
+            .catalog("datafusion")
+            .expect("default catalog should exist")
+            .schema("public")
+            .expect("default schema should exist")
+            .table_names();
+        assert_eq!(tables, vec!["pre"]);
+    }
+
+    // The fix for issue 2960 must not go too far: when the configured default
+    // catalog is not registered yet, `create_default_catalog_and_schema` must
+    // stay on so `build()` creates it.
+    #[test]
+    fn should_create_missing_default_catalog_on_upgrade() {
+        let mut state = SessionStateBuilder::new().with_default_features().build();
+        let config = state
+            .config()
+            .clone()
+            .with_default_catalog_and_schema("custom", "public");
+        *state.config_mut() = config;
+        assert_eq!(state.catalog_list().catalog_names(), vec!["datafusion"]);
+
+        let upgraded = state
+            .upgrade_for_ballista("http://localhost:50050".to_string())
+            .unwrap();
+
+        let mut catalog_names = upgraded.catalog_list().catalog_names();
+        catalog_names.sort();
+        assert_eq!(catalog_names, vec!["custom", "datafusion"]);
+
+        let mut schema_names = upgraded
+            .catalog_list()
+            .catalog("custom")
+            .expect("expected the missing default catalog to be created")
+            .schema_names();
+        schema_names.sort();
+        assert_eq!(schema_names, vec!["public"]);
+    }
+
+    // `upgrade_for_ballista` must restore `create_default_catalog_and_schema`
+    // after `build()` so `execute_query_params` does not forward `false` to the
+    // scheduler and executors when the caller left it enabled.
+    #[test]
+    fn should_preserve_enabled_create_default_catalog_flag_on_upgrade() {
+        let state = SessionStateBuilder::new().with_default_features().build();
+        assert!(state.config().create_default_catalog_and_schema());
+
+        let upgraded = state
+            .upgrade_for_ballista("http://localhost:50050".to_string())
+            .unwrap();
+        assert!(upgraded.config().create_default_catalog_and_schema());
+    }
+
+    // `upgrade_for_ballista` must keep `create_default_catalog_and_schema`
+    // disabled and avoid creating a default catalog when the caller opted out.
+    #[test]
+    fn should_preserve_disabled_create_default_catalog_flag_on_upgrade() {
+        let state = SessionStateBuilder::new()
+            .with_config(
+                SessionConfig::new().with_create_default_catalog_and_schema(false),
+            )
+            .with_default_features()
+            .build();
+        assert!(!state.config().create_default_catalog_and_schema());
+        assert!(state.catalog_list().catalog_names().is_empty());
+
+        let upgraded = state
+            .upgrade_for_ballista("http://localhost:50050".to_string())
+            .unwrap();
+        assert!(!upgraded.config().create_default_catalog_and_schema());
+        assert!(upgraded.catalog_list().catalog_names().is_empty());
     }
 }
