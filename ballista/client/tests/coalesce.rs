@@ -63,6 +63,9 @@ mod coalesce {
         "select count(*) as n, sum(t1.v * t2.v) as s from t1 join t2 on t1.k = t2.k",
         // A sorted scan: the final merge reads sorted shuffle output.
         "select id, v from t1 order by v desc, id",
+        // A union sorted only because the sort key is a constant in each
+        // branch: the final merge reads the branches' partitions unsorted.
+        "select k from t1 where k = 2 union all select k from t1 where k = 1 order by k",
     ];
 
     /// Coalesce targets in bytes. At the default every shuffle here fits in
