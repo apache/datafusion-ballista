@@ -102,7 +102,13 @@ pub async fn new_standalone_scheduler_with_builder(
 
     let metrics_collector = default_metrics_collector()?;
 
-    let mut scheduler_config = SchedulerConfig::default().with_scheduler_policy(policy);
+    // The gRPC server below uses the session's message size, so the scheduler
+    // has to size its poll responses against the same limit.
+    let max_message_size = config.ballista_grpc_client_max_message_size() as u32;
+    let mut scheduler_config = SchedulerConfig::default()
+        .with_scheduler_policy(policy)
+        .with_grpc_server_max_decoding_message_size(max_message_size)
+        .with_grpc_server_max_encoding_message_size(max_message_size);
 
     if let Some(resolver) = config.ballista_partition_sliceable_resolver() {
         scheduler_config = scheduler_config.with_partition_sliceable_resolver(resolver);
