@@ -242,9 +242,10 @@ that ports any DataFusion API changes, refreshes affected golden files, and keep
 `cargo clippy --all-targets --workspace -- -D warnings` green.
 
 The Python client in `python/` is a separate Cargo workspace that also depends on
-[datafusion-python](https://github.com/apache/datafusion-python). It can only move to a new
+[datafusion-python](https://github.com/apache/datafusion-python). It can only be released on a new
 DataFusion major version once datafusion-python has published one, usually some weeks after
-DataFusion, so it is released separately from the Rust crates. See the
+DataFusion, so it is released separately from the Rust crates. Until then, `main` can build it
+against a release candidate or a commit of the datafusion-python `main` branch. See the
 [Python client release process](https://github.com/apache/datafusion-ballista/blob/main/python/dev/release/README.md).
 
 The remaining release steps are described in the
