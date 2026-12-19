@@ -24,8 +24,11 @@ mod common;
 #[cfg(test)]
 #[cfg(feature = "standalone")]
 mod basic {
-    use crate::common::{alltypes_context, assert_result_eq};
+    use crate::common::{
+        alltypes_context, assert_result_eq, ballista_state, register_alltypes,
+    };
     use ballista::prelude::SessionContextExt;
+    use ballista_core::config::BALLISTA_CLIENT_GRPC_MAX_MESSAGE_SIZE;
     use datafusion::arrow::util::pretty::pretty_format_batches;
     use datafusion::common::Result;
     use datafusion::config::TableParquetOptions;
@@ -33,6 +36,7 @@ mod basic {
     use datafusion::prelude::SessionContext;
     use std::fs::File;
     use std::io::Write;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -462,5 +466,40 @@ mod basic {
             );
         }
         Ok(())
+    }
+
+    /// Counts the rows of `test` with a filter on a literal of `literal_len`
+    /// bytes, which ends up in the scan's task definition. A task the executor
+    /// can't receive retries forever, hence the timeout.
+    async fn count_with_large_literal(context: &SessionContext, literal_len: usize) {
+        let literal = "x".repeat(literal_len);
+        let sql =
+            format!("SELECT count(*) AS n FROM test WHERE string_col <> '{literal}'");
+        let query = async { context.sql(&sql).await?.collect().await };
+        let res = tokio::time::timeout(Duration::from_secs(120), query)
+            .await
+            .expect("query with a large task timed out")
+            .unwrap();
+
+        let expected = vec!["+---+", "| n |", "+---+", "| 8 |", "+---+"];
+        assert_result_eq(expected, &res);
+    }
+
+    #[tokio::test]
+    async fn test_task_larger_than_tonic_default_message_size() {
+        // Over tonic's 4 MiB default, under the 16 MiB Ballista default.
+        let context = alltypes_context().await;
+        count_with_large_literal(&context, 5 * 1024 * 1024).await;
+    }
+
+    #[tokio::test]
+    async fn test_task_larger_than_default_with_raised_message_size() {
+        let state =
+            ballista_state(&[(BALLISTA_CLIENT_GRPC_MAX_MESSAGE_SIZE, "67108864")]);
+        let context = SessionContext::standalone_with_state(state).await.unwrap();
+        register_alltypes(&context, "test").await;
+        // Over the 16 MiB default the scheduler used to size its poll
+        // responses against, under the session's 64 MiB.
+        count_with_large_literal(&context, 17 * 1024 * 1024).await;
     }
 }
