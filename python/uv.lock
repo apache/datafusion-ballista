@@ -65,7 +65,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "datafusion", git = "https://github.com/apache/datafusion-python?rev=4a42fb05aff3e9fe579cf841b4a5e4d59f8939f5" },
+    { name = "datafusion", specifier = "==56" },
     { name = "grpcio", marker = "extra == 'python-client'", specifier = ">=1.85.1" },
     { name = "ipython", marker = "extra == 'jupyter'", specifier = ">=8.0.0" },
     { name = "protobuf", marker = "extra == 'python-client'", specifier = ">=7.35.1,<8" },
@@ -353,11 +353,24 @@ wheels = [
 [[package]]
 name = "datafusion"
 version = "56.0.0"
-source = { git = "https://github.com/apache/datafusion-python?rev=4a42fb05aff3e9fe579cf841b4a5e4d59f8939f5#4a42fb05aff3e9fe579cf841b4a5e4d59f8939f5" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cloudpickle" },
     { name = "pyarrow" },
     { name = "typing-extensions", marker = "python_full_version < '3.13'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b2/5c/a8097d1a6ace3497766e7a305c00ffe5812a6b8b6c6ff7f3da19fdb89ac4/datafusion-56.0.0.tar.gz", hash = "sha256:06c8ce25b8362f749cae268c5a215829017797a3602243ac7d917f157a69fbbd", size = 322984, upload-time = "2026-12-19T16:03:15.263Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c2/33/0c54335734d9d1f2333d242ecafa8d8b71590e905642ecf03ff63192bc06/datafusion-56.0.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:583fd10d077654caefe04914bf57266f7f3348f9e5622470e09c0607eae7634b", size = 46306738, upload-time = "2026-12-19T15:58:25.19Z" },
+    { url = "https://files.pythonhosted.org/packages/e6/e7/98ab004403ed1cee84aa7b5dd1a91ae7fd3b6b4aaac86996c495f4f182fd/datafusion-56.0.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:e24a05da441aee08770d9aa40abd39deaafc20fe44a6df6fc21c51e3f5f1694a", size = 43144214, upload-time = "2026-12-19T15:58:32.366Z" },
+    { url = "https://files.pythonhosted.org/packages/c6/51/be6daa0d0fc51adacf5d77f31ab41da666f65a45e7b8d78875e4c21ecdab/datafusion-56.0.0-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:013e31f444d3570530dd1a21408262934b23a292ad92531b2d6a7a1e3942d3d2", size = 45210631, upload-time = "2026-12-19T15:58:36.487Z" },
+    { url = "https://files.pythonhosted.org/packages/35/71/128a1897d942d4fcce9b61c04aa8214a01a18f852a203c488fd741ce0258/datafusion-56.0.0-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:323e5b8a2a17f995cccdf066675a5ac01ac4dc95bdc5969f64896b87f6a86a6f", size = 47768058, upload-time = "2026-12-19T15:58:41.56Z" },
+    { url = "https://files.pythonhosted.org/packages/ae/7b/286421bb48b1e816ce88ab5960946d311150ffcc6b76db075e4d0a3a8904/datafusion-56.0.0-cp310-abi3-win_amd64.whl", hash = "sha256:c1a9f795b00a3bfc6b9713647520066aefdc6a7d971f53bd006c7e6409285a6d", size = 50621540, upload-time = "2026-12-19T15:58:45.944Z" },
+    { url = "https://files.pythonhosted.org/packages/2f/45/c6089dca0185f51a10aba0dd33523a663b91799ba0e0f73c29af2216f5e5/datafusion-56.0.0-cp314-cp314t-macosx_10_12_x86_64.whl", hash = "sha256:9ca3eec10e487a0977ab22010c826cc5a072b3cf874af81c10c90bf09f36abb1", size = 46362831, upload-time = "2026-12-19T15:58:50.238Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/5a/d8b870eea1a32031d3acf2b5fa175a54cf72961c8f09a1a1776f22acd980/datafusion-56.0.0-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:fd1e7660024d399e55b3700731f1ba02d342666b832c42eab65fe3ed7c47e2db", size = 43102795, upload-time = "2026-12-19T15:58:54.172Z" },
+    { url = "https://files.pythonhosted.org/packages/45/f8/9b808a961ced7708c9bdc10422cd987b8366a7611631b87545d5f0e2f09c/datafusion-56.0.0-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:c2de62f908a74aa2162da7c3842bc3b298675660fce3caba5eb47dc67278ad9f", size = 45192184, upload-time = "2026-12-19T15:58:58.489Z" },
+    { url = "https://files.pythonhosted.org/packages/11/45/7dc4ff59f618956783d673ba13e95eb4755ef18427790e47176c4fa74abc/datafusion-56.0.0-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:3d44a153dc40c56455f5ff2274962a15c333e23263ae79ac3203eb24467629c5", size = 47747213, upload-time = "2026-12-19T15:59:02.798Z" },
+    { url = "https://files.pythonhosted.org/packages/87/9d/ac0307aac76e9939d52a5c13b07f56c30dc353a6dd8d3f16d1f00c8db0b1/datafusion-56.0.0-cp314-cp314t-win_amd64.whl", hash = "sha256:10c6ef7599029ef9bcaf786c61be225ffdae869a8808f1c6b000908d6a577d6d", size = 50649271, upload-time = "2026-12-19T15:59:07.133Z" },
 ]
 
 [[package]]

@@ -1895,7 +1895,8 @@ dependencies = [
 [[package]]
 name = "datafusion-python"
 version = "56.0.0"
-source = "git+https://github.com/apache/datafusion-python.git?rev=4a42fb05aff3e9fe579cf841b4a5e4d59f8939f5#4a42fb05aff3e9fe579cf841b4a5e4d59f8939f5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0e7d1de9174720eac3537d576971014a6eb06d9b83fc16608f8e5e8e99652a3"
 dependencies = [
  "arrow",
  "arrow-select",
@@ -1926,7 +1927,8 @@ dependencies = [
 [[package]]
 name = "datafusion-python-util"
 version = "56.0.0"
-source = "git+https://github.com/apache/datafusion-python.git?rev=4a42fb05aff3e9fe579cf841b4a5e4d59f8939f5#4a42fb05aff3e9fe579cf841b4a5e4d59f8939f5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "848fdc14a84d952b757a518dacf9cd937d591e75c0f4958c714f914d18b268f8"
 dependencies = [
  "arrow",
  "datafusion",
