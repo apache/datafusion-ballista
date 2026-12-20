@@ -28,7 +28,10 @@ mod basic {
         alltypes_context, assert_result_eq, ballista_state, register_alltypes,
     };
     use ballista::prelude::SessionContextExt;
-    use ballista_core::config::BALLISTA_CLIENT_GRPC_MAX_MESSAGE_SIZE;
+    use ballista_core::config::{
+        BALLISTA_CLIENT_GRPC_MAX_MESSAGE_SIZE, BALLISTA_CLIENT_GRPC_TIMEOUT_SECONDS,
+        BALLISTA_STANDALONE_TASK_SCHEDULING_POLICY,
+    };
     use datafusion::arrow::util::pretty::pretty_format_batches;
     use datafusion::common::Result;
     use datafusion::config::TableParquetOptions;
@@ -476,7 +479,7 @@ mod basic {
         let sql =
             format!("SELECT count(*) AS n FROM test WHERE string_col <> '{literal}'");
         let query = async { context.sql(&sql).await?.collect().await };
-        let res = tokio::time::timeout(Duration::from_secs(120), query)
+        let res = tokio::time::timeout(Duration::from_secs(300), query)
             .await
             .expect("query with a large task timed out")
             .unwrap();
@@ -492,14 +495,32 @@ mod basic {
         count_with_large_literal(&context, 5 * 1024 * 1024).await;
     }
 
-    #[tokio::test]
-    async fn test_task_larger_than_default_with_raised_message_size() {
-        let state =
-            ballista_state(&[(BALLISTA_CLIENT_GRPC_MAX_MESSAGE_SIZE, "67108864")]);
+    /// A standalone session with a 64 MiB gRPC message size and the given
+    /// task scheduling policy, with `alltypes_plain.parquet` registered as
+    /// `test`. The literal ends up in the task about twice, so 9 MiB puts the
+    /// task over the 16 MiB default the scheduler used to size its poll
+    /// responses and task launches against.
+    async fn raised_message_size_context(policy: &str) -> SessionContext {
+        let state = ballista_state(&[
+            (BALLISTA_CLIENT_GRPC_MAX_MESSAGE_SIZE, "67108864"),
+            // Large tasks are slow to encode in a debug build.
+            (BALLISTA_CLIENT_GRPC_TIMEOUT_SECONDS, "120"),
+            (BALLISTA_STANDALONE_TASK_SCHEDULING_POLICY, policy),
+        ]);
         let context = SessionContext::standalone_with_state(state).await.unwrap();
         register_alltypes(&context, "test").await;
-        // Over the 16 MiB default the scheduler used to size its poll
-        // responses against, under the session's 64 MiB.
-        count_with_large_literal(&context, 17 * 1024 * 1024).await;
+        context
+    }
+
+    #[tokio::test]
+    async fn test_task_larger_than_default_with_raised_message_size() {
+        let context = raised_message_size_context("pull-staged").await;
+        count_with_large_literal(&context, 9 * 1024 * 1024).await;
+    }
+
+    #[tokio::test]
+    async fn test_push_staged_task_larger_than_default_with_raised_message_size() {
+        let context = raised_message_size_context("push-staged").await;
+        count_with_large_literal(&context, 9 * 1024 * 1024).await;
     }
 }
