@@ -337,7 +337,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                 let physical_plan = BalanceAndPruneFileGroups::new()
                     .optimize(physical_plan, session_config.options())?;
                 let physical_plan =
-                    handle_explain_plan(job_id, &ctx, logical_plan, physical_plan)
+                    handle_explain_plan(job_id, &ctx, logical_plan, physical_plan, None)
                         .await?;
                 Box::new(PipelinedExecutionGraph::new(
                     &self.scheduler_id,
@@ -390,9 +390,14 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                         ctx.state().create_physical_plan(logical_plan).await?;
                     let physical_plan = BalanceAndPruneFileGroups::new()
                         .optimize(physical_plan, session_config.options())?;
-                    let physical_plan =
-                        handle_explain_plan(job_id, &ctx, logical_plan, physical_plan)
-                            .await?;
+                    let physical_plan = handle_explain_plan(
+                        job_id,
+                        &ctx,
+                        logical_plan,
+                        physical_plan,
+                        None,
+                    )
+                    .await?;
 
                     Box::new(StaticExecutionGraph::new(
                         &self.scheduler_id,

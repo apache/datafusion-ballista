@@ -20,6 +20,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use ballista_core::JobId;
+use ballista_core::config::BallistaConfig;
 use ballista_core::error::Result;
 use datafusion::arrow::array::{ListArray, ListBuilder, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -36,6 +37,8 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::unnest::{ListUnnest, UnnestExec};
 use datafusion::prelude::SessionContext;
 
+use crate::state::aqe::adaptive_rules::AdaptiveRules;
+use crate::state::aqe::planner::AdaptivePlanner;
 use crate::state::execution_graph::ExecutionStage;
 use crate::{
     planner::{DefaultDistributedPlanner, DistributedPlanner},
@@ -46,18 +49,40 @@ pub(crate) async fn generate_distributed_explain_plan(
     job_id: &JobId,
     session_ctx: &SessionContext,
     plan: Arc<LogicalPlan>,
+    rules: Option<Arc<dyn AdaptiveRules>>,
 ) -> Result<String> {
     let session_config = Arc::new(session_ctx.copied_config());
 
-    let plan = session_ctx.state().create_physical_plan(&plan).await?;
+    let spj = session_config
+        .options()
+        .extensions
+        .get::<BallistaConfig>()
+        .filter(|config| config.storage_partition_join_enabled());
+    let fallback = match spj {
+        Some(config) => config.storage_join_fallback()?,
+        None => None,
+    };
+    if spj.is_some() && fallback.is_none() {
+        // Break async recursion through the inner plan of EXPLAIN.
+        return Ok(Box::pin(AdaptivePlanner::explain(
+            session_ctx,
+            &plan,
+            job_id.clone(),
+            rules,
+        ))
+        .await?);
+    }
 
+    let plan = session_ctx.state().create_physical_plan(&plan).await?;
     let mut planner = DefaultDistributedPlanner::new();
     let shuffle_stages =
         planner.plan_query_stages(job_id, plan, session_config.options())?;
-    let builder = ExecutionStageBuilder::new(session_config.clone());
-    let stages = builder.build(shuffle_stages)?;
-
-    Ok(render_stages(stages))
+    let builder = ExecutionStageBuilder::new(session_config);
+    let mut explanation = render_stages(builder.build(shuffle_stages)?);
+    if let Some(reason) = fallback {
+        explanation.insert_str(0, &format!("StoragePartitionJoin: fallback: {reason}\n"));
+    }
+    Ok(explanation)
 }
 
 pub(crate) fn extract_logical_and_physical_plans(
@@ -198,6 +223,7 @@ pub(crate) async fn handle_explain_plan(
     ctx: &SessionContext,
     logical_plan: &LogicalPlan,
     plan: Arc<dyn ExecutionPlan>,
+    rules: Option<Arc<dyn AdaptiveRules>>,
 ) -> ballista_core::error::Result<Arc<dyn ExecutionPlan>> {
     if let LogicalPlan::Explain(explain_plan) = &logical_plan
         && let Some(explain) = plan.downcast_ref::<ExplainExec>()
@@ -206,7 +232,7 @@ pub(crate) async fn handle_explain_plan(
         let plans = explain.stringified_plans();
 
         let distributed_txt =
-            generate_distributed_explain_plan(job_id, ctx, inner_plan).await?;
+            generate_distributed_explain_plan(job_id, ctx, inner_plan, rules).await?;
         let (logical_txt, physical_txt) = extract_logical_and_physical_plans(plans);
 
         construct_distributed_explain_exec(logical_txt, physical_txt, distributed_txt)

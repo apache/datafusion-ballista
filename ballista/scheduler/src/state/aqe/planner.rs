@@ -27,7 +27,7 @@ use crate::state::aqe::optimizer_rule::{
     CoalescePartitionsRule, DelayJoinSelectionRule, DemoteUnsafeBroadcastJoinRule,
     DistributedExchangeRule, NormalizeInterleaveRule, OptimizeSkewedJoinRule,
     ParallelWindowRule, PinSubmittedShufflesRule, PrefixWindowRule,
-    PropagateEmptyExecRule, SelectJoinRule,
+    PropagateEmptyExecRule, SelectJoinRule, StorageJoinDiagnostics,
 };
 use crate::state::aqe::plan_change_log::{Pass, PlanChangeLog};
 use crate::state::aqe::reuse_exchange::{ReuseKey, reuse_key};
@@ -47,7 +47,7 @@ use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displayable};
 use datafusion::physical_planner::DefaultPhysicalPlanner;
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use log::debug;
@@ -192,6 +192,40 @@ impl AdaptivePlanner {
         job_id: JobId,
         rules: Option<Arc<dyn AdaptiveRules>>,
     ) -> common::Result<Self> {
+        Self::try_new_internal(ctx, logical_plan, job_id, rules, None).await
+    }
+
+    /// Explain the initial adaptive plan using the same rules as execution.
+    /// Later runtime statistics may change join selection during replanning.
+    pub(crate) async fn explain(
+        ctx: &SessionContext,
+        logical_plan: &LogicalPlan,
+        job_id: JobId,
+        rules: Option<Arc<dyn AdaptiveRules>>,
+    ) -> common::Result<String> {
+        let diagnostics = StorageJoinDiagnostics::default();
+        let planner = Self::try_new_internal(
+            ctx,
+            logical_plan,
+            job_id,
+            rules,
+            Some(diagnostics.clone()),
+        )
+        .await?;
+        let decisions = diagnostics.render();
+        Ok(format!(
+            "Initial adaptive plan:\n{decisions}\n{}",
+            displayable(planner.plan.as_ref()).indent(false)
+        ))
+    }
+
+    async fn try_new_internal(
+        ctx: &SessionContext,
+        logical_plan: &LogicalPlan,
+        job_id: JobId,
+        rules: Option<Arc<dyn AdaptiveRules>>,
+        diagnostics: Option<StorageJoinDiagnostics>,
+    ) -> common::Result<Self> {
         // session state with very limited set of optimizers.
         // this optimizer set will be executed only once, before
         // running standard set of optimizers, which will
@@ -224,7 +258,7 @@ impl AdaptivePlanner {
             .create_physical_plan(logical_plan)
             .await?;
 
-        let plan = handle_explain_plan(&job_id, ctx, logical_plan, plan)
+        let plan = handle_explain_plan(&job_id, ctx, logical_plan, plan, rules.clone())
             .await
             .map_err(|e| DataFusionError::Execution(e.to_string()))?;
 
@@ -233,7 +267,11 @@ impl AdaptivePlanner {
             state_builder,
             plan,
             job_id,
-            Self::default_optimizers_with(plan_id_generator.clone(), replan_optimizers),
+            Self::default_optimizers_with(
+                plan_id_generator.clone(),
+                replan_optimizers,
+                diagnostics,
+            ),
         )?;
         planner.adaptive_rules = rules;
         planner.plan_id_generator = Some(plan_id_generator);
@@ -297,7 +335,11 @@ impl AdaptivePlanner {
             SessionStateBuilder::from(ctx.state()),
             plan,
             job_id,
-            Self::default_optimizers_with(plan_id_generator.clone(), replan_optimizers),
+            Self::default_optimizers_with(
+                plan_id_generator.clone(),
+                replan_optimizers,
+                None,
+            ),
         )?;
         planner.adaptive_rules = rules;
         planner.plan_id_generator = Some(plan_id_generator);
@@ -347,7 +389,7 @@ impl AdaptivePlanner {
                 .unwrap_or_default();
             copy.session_state = Self::create_session_state(
                 SessionStateBuilder::from(self.session_state.clone()),
-                Self::default_optimizers_with(Arc::clone(&plan_ids), replan_rules),
+                Self::default_optimizers_with(Arc::clone(&plan_ids), replan_rules, None),
             );
             copy.plan_id_generator = Some(plan_ids);
         }
@@ -855,28 +897,26 @@ impl AdaptivePlanner {
     pub(super) fn default_optimizers(
         plan_id_generator: Arc<AtomicUsize>,
     ) -> Vec<PhysicalOptimizerRuleRef> {
-        Self::default_optimizers_with(plan_id_generator, vec![])
+        Self::default_optimizers_with(plan_id_generator, vec![], None)
     }
 
     /// The default rules, followed by an embedder's `replan_rules`.
     fn default_optimizers_with(
         plan_id_generator: Arc<AtomicUsize>,
         replan_rules: Vec<PhysicalOptimizerRuleRef>,
+        diagnostics: Option<StorageJoinDiagnostics>,
     ) -> Vec<PhysicalOptimizerRuleRef> {
-        let mut physical_optimizers: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> =
-            vec![];
-
-        // Must run first: the rules below rewrite union branches independently,
-        // which an InterleaveExec cannot survive. EnforceDistribution re-forms
-        // the interleave later in this same chain when it is still valid.
-        physical_optimizers.push(Arc::new(NormalizeInterleaveRule::default()));
-
-        // changing plan before other built in optimizers kick in
-        physical_optimizers.push(Arc::new(PropagateEmptyExecRule::default()));
-
-        // select actual join implementation based on current runtime information
-        physical_optimizers
-            .push(Arc::new(SelectJoinRule::new(plan_id_generator.clone())));
+        let mut physical_optimizers: Vec<PhysicalOptimizerRuleRef> = vec![
+            // Must run first: the rules below rewrite union branches independently,
+            // which an InterleaveExec cannot survive. EnforceDistribution re-forms
+            // the interleave later in this same chain when it is still valid.
+            Arc::new(NormalizeInterleaveRule::default()),
+            Arc::new(PropagateEmptyExecRule::default()),
+            Arc::new(
+                SelectJoinRule::new(plan_id_generator.clone())
+                    .with_diagnostics(diagnostics),
+            ),
+        ];
 
         // add default datafusion set of optimizers
         // physical_optimizers.extend(
