@@ -573,6 +573,14 @@ fn twin(plan_id: usize) -> ExchangeExec {
     )
 }
 
+fn reads_filter(stage: &Arc<dyn ExecutionPlan>) -> bool {
+    stage
+        .downcast_ref::<ExchangeExec>()
+        .unwrap()
+        .input()
+        .is::<FilterExec>()
+}
+
 // Per `reuse_exchange` module invariants (and issue 2939), matching at launch
 // keys each stage after every rule of the replan chain runs. When a repeat of
 // a finished stage triggers `Pass::StageReused`, twins about to launch must not
@@ -610,20 +618,7 @@ fn twins_found_while_sharing_a_finished_stage_match_after_the_replan(
 
     assert_eq!(stage_ids(&stages), expected_stage_ids);
     if rewrite_second {
-        assert!(
-            !stages[0]
-                .downcast_ref::<ExchangeExec>()
-                .unwrap()
-                .input()
-                .is::<FilterExec>()
-        );
-        assert!(
-            stages[1]
-                .downcast_ref::<ExchangeExec>()
-                .unwrap()
-                .input()
-                .is::<FilterExec>()
-        );
+        assert!(!reads_filter(&stages[0]) && reads_filter(&stages[1]));
     }
 }
 
@@ -666,19 +661,6 @@ fn a_repeat_of_a_running_stage_matches_after_the_replan(
 
     assert_eq!(stage_ids(&stages), expected_stage_ids);
     if rewrite_repeat {
-        assert!(
-            !stages[0]
-                .downcast_ref::<ExchangeExec>()
-                .unwrap()
-                .input()
-                .is::<FilterExec>()
-        );
-        assert!(
-            stages[1]
-                .downcast_ref::<ExchangeExec>()
-                .unwrap()
-                .input()
-                .is::<FilterExec>()
-        );
+        assert!(!reads_filter(&stages[0]) && reads_filter(&stages[1]));
     }
 }
