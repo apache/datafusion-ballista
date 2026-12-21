@@ -22,8 +22,9 @@ use crate::config::{
     BALLISTA_COALESCE_MERGED_PARTITION_FACTOR, BALLISTA_COALESCE_SMALL_PARTITION_FACTOR,
     BALLISTA_COALESCE_TARGET_PARTITION_BYTES, BALLISTA_EXECUTION_MODE,
     BALLISTA_HASH_JOIN_MAX_BUILD_PARTITION_BYTES, BALLISTA_JOB_NAME,
-    BALLISTA_REUSE_EXCHANGE_ENABLED, BALLISTA_SHUFFLE_READER_FORCE_REMOTE_READ,
-    BALLISTA_SHUFFLE_READER_MAX_REQUESTS, BALLISTA_SHUFFLE_READER_REMOTE_PREFER_FLIGHT,
+    BALLISTA_REDACTION_REGEX, BALLISTA_REUSE_EXCHANGE_ENABLED,
+    BALLISTA_SHUFFLE_READER_FORCE_REMOTE_READ, BALLISTA_SHUFFLE_READER_MAX_REQUESTS,
+    BALLISTA_SHUFFLE_READER_REMOTE_PREFER_FLIGHT,
     BALLISTA_SKEW_JOIN_ADVISORY_PARTITION_BYTES, BALLISTA_SKEW_JOIN_ENABLED,
     BALLISTA_SKEW_JOIN_PARTITION_THRESHOLD_BYTES,
     BALLISTA_SKEW_JOIN_SKEWED_PARTITION_FACTOR,
@@ -34,7 +35,7 @@ use crate::execution_plans::plan_algebra::PartitionSliceableResolver;
 use crate::planner::BallistaQueryPlanner;
 use crate::serde::protobuf::KeyValuePair;
 use crate::serde::{BallistaLogicalExtensionCodec, BallistaPhysicalExtensionCodec};
-use crate::utils::redact_config_value;
+use crate::utils::ConfigRedactor;
 use datafusion::common::DFSchemaRef;
 use datafusion::execution::context::{QueryPlanner, SessionConfig, SessionState};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -333,6 +334,22 @@ pub trait SessionConfigExt {
     ///
     /// [`ExecutionMode::Pipelined`] requires a push-staged scheduler.
     fn with_ballista_execution_mode(self, execution_mode: ExecutionMode) -> Self;
+
+    /// Returns the regular expression that marks a configuration key as naming
+    /// a secret, whose value is redacted in logs, the REST API and the event log.
+    fn ballista_redaction_regex(&self) -> String;
+    /// Sets the regular expression that marks a configuration key as naming a
+    /// secret. It replaces the default
+    /// ([`crate::config::DEFAULT_REDACTION_REGEX`]), so include the default's
+    /// alternatives to extend it rather than narrow it.
+    ///
+    /// Returns an error if `regex` is not a valid regular expression.
+    fn with_ballista_redaction_regex(
+        self,
+        regex: &str,
+    ) -> datafusion::error::Result<Self>
+    where
+        Self: Sized;
 }
 
 /// [SessionConfigHelperExt] is set of [SessionConfig] extension methods
@@ -630,6 +647,21 @@ impl SessionConfigExt for SessionConfig {
         self.ballista_config().execution_mode()
     }
 
+    fn ballista_redaction_regex(&self) -> String {
+        self.ballista_config().redaction_regex()
+    }
+
+    fn with_ballista_redaction_regex(
+        mut self,
+        regex: &str,
+    ) -> datafusion::error::Result<Self> {
+        if self.options().extensions.get::<BallistaConfig>().is_none() {
+            self = self.with_option_extension(BallistaConfig::default());
+        }
+        self.options_mut().set(BALLISTA_REDACTION_REGEX, regex)?;
+        Ok(self)
+    }
+
     fn with_ballista_execution_mode(self, execution_mode: ExecutionMode) -> Self {
         if self.options().extensions.get::<BallistaConfig>().is_some() {
             self.set_str(BALLISTA_EXECUTION_MODE, &execution_mode.to_string())
@@ -750,6 +782,8 @@ impl SessionConfigExt for SessionConfig {
 
 impl SessionConfigHelperExt for SessionConfig {
     fn to_key_value_pairs(&self) -> Vec<KeyValuePair> {
+        let redactor = log::log_enabled!(log::Level::Trace)
+            .then(|| ConfigRedactor::for_session(self));
         self.options()
             .entries()
             .iter()
@@ -761,10 +795,12 @@ impl SessionConfigHelperExt for SessionConfig {
                 c.key != "datafusion.sql_parser.enable_options_value_normalization"
             })
             .map(|datafusion::config::ConfigEntry { key, value, .. }| {
-                log::trace!(
-                    "sending configuration key: `{key}`, value`{:?}`",
-                    value.as_deref().map(|v| redact_config_value(key, v))
-                );
+                if let Some(redactor) = &redactor {
+                    log::trace!(
+                        "sending configuration key: `{key}`, value`{:?}`",
+                        value.as_deref().map(|v| redactor.redact_value(key, v))
+                    );
+                }
                 KeyValuePair {
                     key: key.to_owned(),
                     value: value.clone(),
@@ -780,12 +816,17 @@ impl SessionConfigHelperExt for SessionConfig {
     }
 
     fn update_from_key_value_pair_mut(&mut self, key_value_pairs: &[KeyValuePair]) {
+        // the incoming pairs carry the job's own redaction regex; it is only
+        // needed for the debug and trace lines below
+        let redactor = log::log_enabled!(log::Level::Debug)
+            .then(|| ConfigRedactor::for_key_value_pairs(key_value_pairs))
+            .unwrap_or_default();
         for KeyValuePair { key, value } in key_value_pairs {
             match value {
                 Some(value) => {
                     log::trace!(
                         "setting up configuration key: `{key}`, value: `{:?}`",
-                        redact_config_value(key, value)
+                        redactor.redact_value(key, value)
                     );
                     if let Err(e) = self.options_mut().set(key, value) {
                         // there is not much we can do about this error at the moment.
@@ -793,7 +834,7 @@ impl SessionConfigHelperExt for SessionConfig {
                         // as even datafusion properties can't be parsed
                         log::debug!(
                             "could not set configuration key: `{key}`, value: `{:?}`, reason: {e}",
-                            redact_config_value(key, value)
+                            redactor.redact_value(key, value)
                         )
                     }
                 }

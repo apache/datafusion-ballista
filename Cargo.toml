@@ -96,6 +96,7 @@ once_cell = { version = "1.21.4" }
 parking_lot = { version = "0.13" }
 prometheus = { version = "0.14", features = ["process"] }
 rand = { version = "0.10" }
+regex = { version = "1" }
 reqwest = { version = "0.13.4", default-features = false, features = ["json"] }
 serde = { version = "1.0" }
 serde_json = { version = "1" }
