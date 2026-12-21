@@ -28,6 +28,7 @@ on:
   pull_request:
     paths:
       - "python/**"
+      - ".github/workflows/build.yml"
       # the release tooling is not part of the build
       - "!python/dev/release/**"
   push:
@@ -95,19 +96,35 @@ jobs:
           python python/dev/release/check-cargo-lock.py "${version%-rc*}" python/Cargo.lock
 
   generate-license:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-python@v7
         with:
-          enable-cache: true
-      - name: Generate license file
-        run: uv run --no-project python ./dev/create_license.py
+          python-version: "3.12"
+      - name: Setup Rust toolchain
+        run: |
+          rustup toolchain install stable
+          rustup default stable
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-about@0.9.3
+      - name: Test license packaging
+        run: python python/dev/test_wheel_licenses.py
+      - name: Generate wheel license files
+        run: python python/dev/wheel_licenses.py generate --target ${{ matrix.target }} --output-dir wheel-licenses
       - uses: actions/upload-artifact@v7
         with:
-          name: python-wheel-license
-          path: LICENSE.txt
+          name: python-wheel-license-${{ matrix.target }}
+          path: wheel-licenses/
+          if-no-files-found: error
 
   build-python-mac:
     if: github.event_name != 'pull_request'
@@ -137,12 +154,11 @@ jobs:
           workspaces: |
             python -> target
 
-      - run: rm LICENSE.txt
-      - name: Download LICENSE.txt
+      - name: Download wheel license files
         uses: actions/download-artifact@v8
         with:
-          name: python-wheel-license
-          path: .
+          name: python-wheel-license-aarch64-apple-darwin
+          path: python
 
       - name: Install Protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
@@ -163,6 +179,9 @@ jobs:
       - name: List Mac wheels
         if: matrix.os == 'macos-latest'
         run: find python/target/wheels/
+
+      - name: Verify wheel license files
+        run: python3 python/dev/wheel_licenses.py verify --license-dir python python/target/wheels/*.whl
 
       - name: Archive wheels
         uses: actions/upload-artifact@v7
@@ -187,14 +206,11 @@ jobs:
           rustup default stable
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
 
-      - run: rm LICENSE.txt
-      - name: Download LICENSE.txt
+      - name: Download wheel license files
         uses: actions/download-artifact@v8
         with:
-          name: python-wheel-license
-          path: .
-
-      - run: cat LICENSE.txt
+          name: python-wheel-license-x86_64-unknown-linux-gnu
+          path: python
 
       - name: Install Protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
@@ -211,6 +227,9 @@ jobs:
           cd python
           uv sync --dev --no-install-package ballista
           uv run --no-project maturin build --release --strip
+
+      - name: Verify wheel license files
+        run: python3 python/dev/wheel_licenses.py verify --license-dir python python/target/wheels/*.whl
 
       - name: Archive wheels
         uses: actions/upload-artifact@v7
@@ -232,14 +251,11 @@ jobs:
           rustup default stable
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
 
-      - run: rm LICENSE.txt
-      - name: Download LICENSE.txt
+      - name: Download wheel license files
         uses: actions/download-artifact@v8
         with:
-          name: python-wheel-license
-          path: .
-
-      - run: cat LICENSE.txt
+          name: python-wheel-license-aarch64-unknown-linux-gnu
+          path: python
 
       - name: Install Protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
@@ -257,6 +273,9 @@ jobs:
           uv sync --dev --no-install-package ballista
           uv run --no-project maturin build --release --strip
 
+      - name: Verify wheel license files
+        run: python3 python/dev/wheel_licenses.py verify --license-dir python python/target/wheels/*.whl
+
       - name: Archive wheels
         uses: actions/upload-artifact@v7
         with:
@@ -265,7 +284,7 @@ jobs:
 
   build-sdist:
     if: github.event_name != 'pull_request'
-    needs: [ generate-license, build, test-release ]
+    needs: [ build, test-release ]
     name: Source distribution
     runs-on: ubuntu-latest
     steps:
@@ -276,15 +295,6 @@ jobs:
           rustup toolchain install stable
           rustup default stable
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
-
-      - run: rm LICENSE.txt
-      - name: Download LICENSE.txt
-        uses: actions/download-artifact@v8
-        with:
-          name: python-wheel-license
-          path: .
-
-      - run: cat LICENSE.txt
 
       - name: Install Protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
