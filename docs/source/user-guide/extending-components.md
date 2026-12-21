@@ -103,10 +103,14 @@ run in the order they were added.
 - For a client, add the hook to the configuration of the session state the
   context is built from. It runs in the client's query planner, after
   DataFusion has optimized the plan.
-- For Flight SQL clients, whose queries the scheduler plans, add the hook to the
-  scheduler's sessions with `SchedulerConfig::with_override_config_producer`
-  or `with_override_session_builder`. It runs before the scheduler optimizes
-  the plan. A plan sent by a client isn't hooked again on the scheduler.
+- For Flight SQL queries and Substrait plans, which the scheduler plans, add the
+  hook to the scheduler's sessions with
+  `SchedulerConfig::with_override_config_producer` or
+  `with_override_session_builder`. It runs before the scheduler optimizes the
+  plan. A logical plan sent by a client isn't hooked again on the scheduler.
+
+For `EXPLAIN` and `EXPLAIN ANALYZE`, a hook is given the query being explained,
+so the output describes the plan it returns.
 
 By default `DataFrame::cache()` does nothing, so a cached frame's subplan is
 part of the plan and hooked on every run. With `ballista.cache.noop` set to
@@ -119,7 +123,10 @@ inside a cache: in the plan a hook is given, each cache is a childless
 `HiddenCache` node with the cache's schema, which the hook should leave in
 place. If the hooks fail on a cache's subplan, that cache keeps nothing and the
 next run hooks it again. A cache whose subplan was hooked keeps it even if the
-run fails afterwards.
+run fails afterwards, or if a physical plan is created but never run. `EXPLAIN`
+doesn't build a cache, so it doesn't decide what one keeps: it shows the subplan
+a cache keeps, or if there is none yet, hooks the subplan for its own output
+only.
 
 A hook must return a plan with the same schema. A client's plan is already
 optimized, so a `TableScan` may hold pushed-down filters, a projection and a

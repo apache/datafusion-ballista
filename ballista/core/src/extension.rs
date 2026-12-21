@@ -1157,6 +1157,16 @@ impl BallistaCacheNode {
         })
     }
 
+    /// Returns a copy of this cache node that starts from what this one keeps.
+    /// Unlike a clone, it doesn't share what it keeps from then on.
+    pub(crate) fn detached(&self) -> Self {
+        let hooked_input = self.hooked_input.0.as_ref().clone();
+        Self {
+            hooked_input: HookedInput(Arc::new(hooked_input)),
+            ..self.clone()
+        }
+    }
+
     /// Returns cache id.
     pub fn cache_id(&self) -> &str {
         self.cache_id.as_str()

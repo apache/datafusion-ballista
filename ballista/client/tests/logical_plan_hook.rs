@@ -99,7 +99,7 @@ mod standalone {
     async fn should_fail_a_query_with_its_hooks_error() -> Result<()> {
         let ctx = context(AlwaysFail).await?;
 
-        for sql in ["SELECT 1", "EXPLAIN ANALYZE SELECT 1"] {
+        for sql in ["SELECT 1", "EXPLAIN SELECT 1", "EXPLAIN ANALYZE SELECT 1"] {
             let error = ctx.sql(sql).await?.collect().await.unwrap_err();
             assert_eq!(
                 error.to_string(),
@@ -107,6 +107,38 @@ mod standalone {
                 "{sql}"
             );
         }
+
+        Ok(())
+    }
+
+    /// `EXPLAIN` shows the plan its hooks return: the hook filters out every
+    /// row, so the plan reads nothing.
+    #[tokio::test]
+    async fn should_show_the_hooked_plan_under_explain() -> Result<()> {
+        let ctx = context(RemoveAllRows).await?;
+        let result = ctx
+            .sql("EXPLAIN SELECT column1 AS run FROM (VALUES (0))")
+            .await?
+            .collect()
+            .await?;
+
+        let expected = [
+            "+------------------+-------------------------------------------------------------+",
+            "| plan_type        | plan                                                        |",
+            "+------------------+-------------------------------------------------------------+",
+            "| logical_plan     | Filter: Boolean(false)                                      |",
+            "|                  |   Projection: column1 AS run                                |",
+            "|                  |     Values: (Int64(0))                                      |",
+            "| physical_plan    | EmptyExec                                                   |",
+            "|                  |                                                             |",
+            "| distributed_plan | =========ResolvedStage[stage_id=1.0, partitions=1]========= |",
+            "|                  | ShuffleWriterExec: partitioning: UnknownPartitioning(1)     |",
+            "|                  |   EmptyExec                                                 |",
+            "|                  |                                                             |",
+            "|                  |                                                             |",
+            "+------------------+-------------------------------------------------------------+",
+        ];
+        assert_batches_eq!(expected, &result);
 
         Ok(())
     }

@@ -17,6 +17,7 @@
 
 //! Hooks that rewrite a query's logical plan each time it's submitted.
 
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -51,8 +52,11 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 ///
 /// - On a client, in [`BallistaQueryPlanner`], after DataFusion has optimized
 ///   the plan.
-/// - On the scheduler, for a Flight SQL client, before the scheduler optimizes
-///   the plan.
+/// - On the scheduler, for a Flight SQL query or a Substrait plan, before the
+///   scheduler optimizes the plan.
+///
+/// For `EXPLAIN` and `EXPLAIN ANALYZE`, hooks are given the query being
+/// explained, so the output describes the plan they return.
 ///
 /// Hooks don't run for:
 ///
@@ -82,7 +86,12 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 /// subplan, that cache keeps nothing, so the next run hooks it again. A cache
 /// whose subplan was hooked keeps it even if the run fails afterwards, for
 /// example because the hooks fail on another cache or the job fails. Later
-/// runs then read the tables the failed run's hooks chose.
+/// runs then read the tables the failed run's hooks chose. The same goes for a
+/// physical plan that is created but never run.
+///
+/// `EXPLAIN` doesn't build a cache, so it doesn't decide what one keeps. It
+/// shows the subplan a cache keeps, or if there is none yet, hooks the subplan
+/// for its own output only.
 ///
 /// Hooks never see inside a cache. Where a plan holds one, a hook sees a
 /// childless `HiddenCache` node with the cache's schema, and the cache takes
@@ -121,12 +130,14 @@ pub trait LogicalPlanHook: Debug + Send + Sync {
 
 /// Runs the [`LogicalPlanHook`]s registered in `session`'s config on `plan`, in
 /// the order they were added. Each cache's subplan is hooked once, as described
-/// in [Caches](LogicalPlanHook#caches).
+/// in [Caches](LogicalPlanHook#caches). For `EXPLAIN` and `EXPLAIN ANALYZE`,
+/// the hooks run on the query being explained.
 ///
 /// [`BallistaQueryPlanner`](crate::planner::BallistaQueryPlanner) and the
-/// scheduler's Flight SQL backend call it on each plan they submit. A query
-/// planner that replaces `BallistaQueryPlanner` can call it the same way, so
-/// that the session's hooks still run.
+/// scheduler's Flight SQL backend call it on each plan they submit, and the
+/// scheduler on each Substrait plan it receives. A query planner that replaces
+/// `BallistaQueryPlanner` can call it the same way, so that the session's hooks
+/// still run.
 pub async fn run_logical_plan_hooks(
     plan: LogicalPlan,
     session: &dyn Session,
@@ -135,7 +146,19 @@ pub async fn run_logical_plan_hooks(
     if hooks.is_empty() {
         return Ok(plan);
     }
-    run_hooks(&hooks, plan, session).await
+    match plan {
+        LogicalPlan::Explain(mut explain) => {
+            let query = detach_caches(Arc::unwrap_or_clone(explain.plan))?;
+            explain.plan = Arc::new(run_hooks(&hooks, query, session).await?);
+            Ok(LogicalPlan::Explain(explain))
+        }
+        LogicalPlan::Analyze(mut analyze) => {
+            let query = Arc::unwrap_or_clone(analyze.input);
+            analyze.input = Arc::new(run_hooks(&hooks, query, session).await?);
+            Ok(LogicalPlan::Analyze(analyze))
+        }
+        plan => run_hooks(&hooks, plan, session).await,
+    }
 }
 
 /// Runs `hooks` on `plan` with each cache in it hidden. Then, for each cache
@@ -166,17 +189,32 @@ fn run_hooks<'a>(
     })
 }
 
+/// Detaches each cache in `plan`, subqueries and other caches' inputs included,
+/// so that hooking `plan` doesn't change what the original caches keep. Copies
+/// of one cache still share what they keep, so they read the same input.
+fn detach_caches(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let mut detached = HashMap::new();
+    let plan = plan.transform_down_with_subqueries(|node| {
+        let Some(cache) = extension_node::<BallistaCacheNode>(&node) else {
+            return Ok(Transformed::no(node));
+        };
+        let cache = detached
+            .entry(cache.cache_id().to_owned())
+            .or_insert_with(|| cache.detached());
+        Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+            node: Arc::new(cache.clone()),
+        })))
+    })?;
+    Ok(plan.data)
+}
+
 /// Replaces each outermost cache in `plan`, subqueries included, with a
 /// [`HiddenCache`]. The result is transformed if `plan` holds a cache. A
 /// `HiddenCache` has no children, so the caches inside a cache's input are
 /// left for when that input is hooked.
 fn hide_caches(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     plan.transform_down_with_subqueries(|node| {
-        let LogicalPlan::Extension(extension) = &node else {
-            return Ok(Transformed::no(node));
-        };
-        let Some(cache) = extension.node.as_any().downcast_ref::<BallistaCacheNode>()
-        else {
+        let Some(cache) = extension_node::<BallistaCacheNode>(&node) else {
             return Ok(Transformed::no(node));
         };
         Ok(Transformed::yes(LogicalPlan::Extension(Extension {
@@ -190,7 +228,7 @@ fn hide_caches(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
 fn hidden_caches(plan: &LogicalPlan) -> Result<Vec<BallistaCacheNode>> {
     let mut caches = vec![];
     plan.apply_with_subqueries(|node| {
-        if let Some(HiddenCache(cache)) = hidden_cache(node) {
+        if let Some(HiddenCache(cache)) = extension_node(node) {
             caches.push(cache.clone());
         }
         Ok(TreeNodeRecursion::Continue)
@@ -202,7 +240,7 @@ fn hidden_caches(plan: &LogicalPlan) -> Result<Vec<BallistaCacheNode>> {
 /// cache, reading its hooked input.
 fn restore_caches(plan: LogicalPlan) -> Result<LogicalPlan> {
     let plan = plan.transform_up_with_subqueries(|node| {
-        let Some(HiddenCache(cache)) = hidden_cache(&node) else {
+        let Some(HiddenCache(cache)) = extension_node(&node) else {
             return Ok(Transformed::no(node));
         };
         let cache = cache.with_hooked_input().ok_or_else(|| {
@@ -215,8 +253,8 @@ fn restore_caches(plan: LogicalPlan) -> Result<LogicalPlan> {
     Ok(plan.data)
 }
 
-/// `node` as a [`HiddenCache`], if it is one.
-fn hidden_cache(node: &LogicalPlan) -> Option<&HiddenCache> {
+/// `node` as an extension node of type `T`, if it is one.
+fn extension_node<T: 'static>(node: &LogicalPlan) -> Option<&T> {
     match node {
         LogicalPlan::Extension(extension) => extension.node.as_any().downcast_ref(),
         _ => None,
@@ -345,7 +383,7 @@ mod tests {
             _session: &dyn Session,
         ) -> Result<LogicalPlan> {
             let plan = plan.transform_up_with_subqueries(|node| {
-                if hidden_cache(&node).is_none() {
+                if extension_node::<HiddenCache>(&node).is_none() {
                     return Ok(Transformed::no(node));
                 }
                 Ok(Transformed::yes(LogicalPlan::EmptyRelation(
@@ -418,6 +456,24 @@ mod tests {
              Limit: skip=0, fetch=2\n    \
              EmptyRelation: rows=1"
         );
+        Ok(())
+    }
+
+    /// Hooks run on the query under `EXPLAIN` and `EXPLAIN ANALYZE`, which stay
+    /// at the root of the plan.
+    #[tokio::test]
+    async fn should_hook_the_query_being_explained() -> Result<()> {
+        let session = session(vec![Arc::new(Limit(1))]);
+
+        for (analyze, root) in [(false, "Explain"), (true, "Analyze")] {
+            let plan = LogicalPlanBuilder::empty(true)
+                .explain(false, analyze)?
+                .build()?;
+            assert_eq!(
+                hook(&plan, &session).await?,
+                format!("{root}\n  Limit: skip=0, fetch=1\n    EmptyRelation: rows=1")
+            );
+        }
         Ok(())
     }
 
@@ -498,6 +554,63 @@ mod tests {
                         \n    Values: (Int64(2))";
         assert_eq!(hook(&plan, &session).await?, expected);
         assert_eq!(hook(&plan, &session).await?, expected);
+        Ok(())
+    }
+
+    /// `EXPLAIN` hooks caches that keep nothing yet, nested ones included, for
+    /// its own output (1 to 3), so the first run hooks them again (4 to 6). It
+    /// then shows what they keep, and hooks only the plan (7).
+    #[tokio::test]
+    async fn should_not_keep_a_subplan_hooked_for_explain() -> Result<()> {
+        let session = session(vec![Arc::new(CountCalls::default())]);
+        let plan = cache("outer", cache("inner", values()?));
+        let explain = LogicalPlanBuilder::from(plan.clone())
+            .explain(false, false)?
+            .build()?;
+
+        assert_eq!(
+            hook(&explain, &session).await?,
+            "Explain\
+             \n  BallistaCacheNode\
+             \n    BallistaCacheNode\
+             \n      Values: (Int64(3))"
+        );
+        assert_eq!(
+            hook(&plan, &session).await?,
+            "BallistaCacheNode\
+             \n  BallistaCacheNode\
+             \n    Values: (Int64(6))"
+        );
+        assert_eq!(
+            hook(&explain, &session).await?,
+            "Explain\
+             \n  BallistaCacheNode\
+             \n    BallistaCacheNode\
+             \n      Values: (Int64(6))"
+        );
+        Ok(())
+    }
+
+    /// A cache the plan reads twice is hooked once under `EXPLAIN`, as in a run:
+    /// it hooks the plan (1), then the cache's subplan (2).
+    #[tokio::test]
+    async fn should_hook_a_cache_read_twice_once_for_explain() -> Result<()> {
+        let session = session(vec![Arc::new(CountCalls::default())]);
+        let cached = cache("c1", values()?);
+        let explain = LogicalPlanBuilder::from(cached.clone())
+            .union(cached)?
+            .explain(false, false)?
+            .build()?;
+
+        assert_eq!(
+            hook(&explain, &session).await?,
+            "Explain\
+             \n  Union\
+             \n    BallistaCacheNode\
+             \n      Values: (Int64(2))\
+             \n    BallistaCacheNode\
+             \n      Values: (Int64(2))"
+        );
         Ok(())
     }
 
