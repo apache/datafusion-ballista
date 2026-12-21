@@ -131,6 +131,10 @@ mod standalone {
         .await?;
         register_alltypes(&ctx, "test").await;
 
+        // A job before the SET must leave the session's tables in place.
+        let batches = ctx.sql(ALLTYPES_GROUP_BY_SQL).await?.collect().await?;
+        assert!(!batches.is_empty());
+
         // The standalone scheduler runs pull-staged, which rejects a pipelined
         // job, so the query only fails if the scheduler sees the setting.
         ctx.sql("SET ballista.execution.mode = pipelined")
