@@ -50,6 +50,8 @@ mod stage_build_side;
 mod stage_transitions;
 /// A table whose statistics are declared rather than measured
 pub(super) mod stats_table;
+/// A `rank() <= K` filter also runs below the window's shuffle
+mod window_group_limit;
 
 use crate::state::aqe::adaptive_rules::{AdaptiveRule, AdaptiveRules};
 use crate::state::aqe::execution_plan::ExchangeExec;
