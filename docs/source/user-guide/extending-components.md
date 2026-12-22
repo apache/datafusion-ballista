@@ -95,10 +95,9 @@ let config = SessionConfig::new_with_ballista()
 ```
 
 A hook runs once each time a query is submitted, on the node that planned it,
-before the plan is encoded or physically planned, plus once on a cache's
-subplan the first time a run reaches the cache (see below). A reused
-`DataFrame` or Flight SQL prepared statement runs it again on every run. Hooks
-run in the order they were added.
+before the plan is encoded or physically planned. A reused `DataFrame` or Flight
+SQL prepared statement runs it again on every run. Hooks run in the order they
+were added.
 
 - For a client, add the hook to the configuration of the session state the
   context is built from. It runs in the client's query planner, after
@@ -113,32 +112,23 @@ For `EXPLAIN` and `EXPLAIN ANALYZE`, a hook is given the query being explained,
 so the output describes the plan it returns.
 
 By default `DataFrame::cache()` does nothing, so a cached frame's subplan is
-part of the plan and hooked on every run. With `ballista.cache.noop` set to
-`false`, a cache is computed once and then reused, so its subplan is hooked
-once, not on every run. The first run that reaches a cache passes the cache's
-subplan to the hooks on its own, and the cache keeps what they return. That run
-and every later one submit the kept subplan, so a cache that is rebuilt after
-its data is lost reads the same tables as the first build. Hooks never see
-inside a cache: in the plan a hook is given, each cache is a childless
-`HiddenCache` node with the cache's schema, which the hook should leave in
-place. If the hooks fail on a cache's subplan, that cache keeps nothing and the
-next run hooks it again. A cache whose subplan was hooked keeps it even if the
-run fails afterwards, or if a physical plan is created but never run. `EXPLAIN`
-doesn't build a cache, so it doesn't decide what one keeps: it shows the subplan
-a cache keeps, or if there is none yet, hooks the subplan for its own output
-only.
+hooked on every run like the rest of the plan. With `ballista.cache.noop` set to
+`false`, a cache is computed once and then reused, so its subplan is hooked by
+the first run that reaches it, and kept. Later runs submit the kept subplan, so a
+cache rebuilt after its data is lost reads the same tables as the first build. In
+those runs a hook sees a childless `HiddenCache` node in the cache's place, which
+it should leave there. `EXPLAIN` doesn't build a cache, so it doesn't decide what
+one keeps.
 
-Because a cache's subplan is hooked apart from the rest of the plan, and only
-once, one query can read a table at two versions: if it reads the table both
-inside and outside a cache, or in two caches. The versions can differ from the
-first run on, and drift further apart as later runs hook only what is outside
-the caches.
+A later run hooks only what is outside its caches, so a table read both inside
+and outside a cache, or in caches first reached by different runs, can be read at
+different versions.
 
-A hook must return a plan with the same schema: the same columns in the same
-order, with the same qualifiers, names and types. Otherwise the query fails, and
-a cache doesn't keep the subplan. A table's schema may have changed since the
-query was planned, so a hook that moves a scan to a newer version must have it
-return the columns the scan was planned with, or return an error.
+A hook must keep the schema of the plan and of each cache's subplan: the same
+columns in the same order, with the same qualifiers, names and logical types.
+Otherwise the query fails. A table's schema may have changed since the query was
+planned, so a hook that moves a scan to a newer version must have it return the
+columns the scan was planned with, or return an error.
 
 A client's plan is already optimized, so a `TableScan` may hold pushed-down
 filters, a projection and a limit, and a filter its source accepted as `Exact`

@@ -52,7 +52,7 @@ use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use datafusion_proto::protobuf::LogicalPlanNode;
 use std::collections::HashMap;
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tonic::codegen::http::HeaderName;
 use tonic::metadata::MetadataMap;
 use tonic::service::Interceptor;
@@ -1078,14 +1078,14 @@ pub struct BallistaCacheNode {
     hooked_input: HookedInput,
 }
 
-/// The subplan the logical plan hooks returned for a cache. The first run that
-/// reaches the cache sets it, and every copy of the cache's node shares it, so
-/// later runs and rebuilds read the tables the cache was built from.
+/// The subplan the logical plan hooks returned for a cache on the first run that
+/// reached it. Every copy of the cache's node shares it, so later runs and
+/// rebuilds read the tables the cache was built from.
 ///
 /// It records which tables the cache reads, not which cache it is, so
 /// comparisons and hashing ignore it.
-#[derive(Clone, Default)]
-struct HookedInput(Arc<tokio::sync::OnceCell<LogicalPlan>>);
+#[derive(Clone, Debug, Default)]
+struct HookedInput(Arc<OnceLock<LogicalPlan>>);
 
 impl PartialEq for HookedInput {
     fn eq(&self, _other: &Self) -> bool {
@@ -1105,13 +1105,6 @@ impl std::hash::Hash for HookedInput {
     fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
 }
 
-impl std::fmt::Debug for HookedInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let state = if self.0.initialized() { "set" } else { "unset" };
-        write!(f, "HookedInput({state})")
-    }
-}
-
 impl BallistaCacheNode {
     /// Create a new cache node from provided logical input plan and cache infos.
     pub fn new(cache_id: String, session_id: String, input: LogicalPlan) -> Self {
@@ -1124,47 +1117,24 @@ impl BallistaCacheNode {
         }
     }
 
-    /// Passes this cache's input to `run_hooks` and keeps what it returns,
-    /// unless this node or a copy of it already has. Concurrent calls run it
-    /// once. If `run_hooks` fails, this cache keeps nothing, so the next call
-    /// runs it again. What it keeps is kept even if the run that called it
-    /// fails afterwards.
-    pub(crate) async fn hook_input<F, Fut>(
-        &self,
-        run_hooks: F,
-    ) -> datafusion::error::Result<()>
-    where
-        F: FnOnce(LogicalPlan) -> Fut,
-        Fut: Future<Output = datafusion::error::Result<LogicalPlan>>,
-    {
-        self.hooked_input
-            .0
-            .get_or_try_init(|| run_hooks(self.input.clone()))
-            .await?;
-        Ok(())
-    }
-
-    /// Returns this cache node reading the input [`Self::hook_input`] kept, or
-    /// `None` if it hasn't kept one.
-    pub(crate) fn with_hooked_input(&self) -> Option<Self> {
-        let input = self.hooked_input.0.get()?.clone();
-        Some(Self {
-            cache_id: self.cache_id.clone(),
-            session_id: self.session_id.clone(),
-            input,
-            exprs: self.exprs.clone(),
-            hooked_input: self.hooked_input.clone(),
-        })
-    }
-
-    /// Returns a copy of this cache node that starts from what this one keeps.
-    /// Unlike a clone, it doesn't share what it keeps from then on.
-    pub(crate) fn detached(&self) -> Self {
-        let hooked_input = self.hooked_input.0.as_ref().clone();
+    /// Keeps this node's input, which the logical plan hooks have run on, unless
+    /// a copy of this node already keeps one. Returns this node reading the kept
+    /// input.
+    pub(crate) fn keep_hooked_input(&self) -> Self {
+        let input = self.hooked_input.0.get_or_init(|| self.input.clone());
         Self {
-            hooked_input: HookedInput(Arc::new(hooked_input)),
+            input: input.clone(),
             ..self.clone()
         }
+    }
+
+    /// Returns this node reading the input kept by [`Self::keep_hooked_input`],
+    /// if there is one.
+    pub(crate) fn with_hooked_input(&self) -> Option<Self> {
+        self.hooked_input.0.get().map(|input| Self {
+            input: input.clone(),
+            ..self.clone()
+        })
     }
 
     /// Returns cache id.
@@ -1576,16 +1546,13 @@ mod test {
     /// What a cache node keeps when its input is hooked records which tables it
     /// reads, not which cache it is, so a hooked node compares and hashes the
     /// same as a node built for the same cache that hasn't been hooked.
-    #[tokio::test]
-    async fn should_compare_and_hash_a_hooked_cache_node_as_unhooked() {
+    #[test]
+    fn should_compare_and_hash_a_hooked_cache_node_as_unhooked() {
         let input = LogicalPlanBuilder::empty(true).build().unwrap();
         let node =
             || BallistaCacheNode::new("c1".into(), "session".into(), input.clone());
         let (hooked, unhooked) = (node(), node());
-        hooked
-            .hook_input(|input| async { Ok(input) })
-            .await
-            .unwrap();
+        hooked.keep_hooked_input();
 
         assert_eq!(hooked, unhooked);
         let hasher = RandomState::new();

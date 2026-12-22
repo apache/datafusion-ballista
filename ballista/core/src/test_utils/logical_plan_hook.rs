@@ -30,11 +30,10 @@ use crate::logical_plan_hook::LogicalPlanHook;
 /// Replaces every `VALUES` list in a plan with one row holding `n`, the number
 /// of times this hook has been called, starting at 1.
 ///
-/// A run of a query calls it once, plus once for each cache whose subplan the
-/// run hooks. Run on `SELECT column1 AS run FROM (VALUES (0))`, which holds no
-/// cache, a query returns which run it is, so a result of 1 and then 2 shows
-/// the hook ran exactly once per run, and that the plan it returned is the one
-/// that ran. A list in a cached frame shows which call hooked the cache.
+/// Run on `SELECT column1 AS run FROM (VALUES (0))`, a query returns which run it
+/// is, so a result of 1 and then 2 shows the hook ran exactly once per run, and
+/// that the plan it returned is the one that ran. A list in a cached frame shows
+/// which run hooked the cache.
 #[derive(Debug, Default)]
 pub struct CountCalls(AtomicI64);
 

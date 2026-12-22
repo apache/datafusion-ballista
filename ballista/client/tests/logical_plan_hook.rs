@@ -63,9 +63,8 @@ mod standalone {
         Ok(())
     }
 
-    /// A cached frame's subplan is hooked once, by the first run, and the
-    /// rest of the query on every run. Run 1 hooks the query (1), then the
-    /// cache (2). Runs 2 and 3 hook only the query (3, 4).
+    /// A cached frame's subplan is hooked by the first run only, and the rest of
+    /// the query on every run.
     #[tokio::test]
     async fn should_hook_a_cached_dataframe_once() -> Result<()> {
         let ctx = context(CountCalls::default()).await?;
@@ -78,7 +77,7 @@ mod standalone {
         let fresh = ctx.sql("SELECT column1 AS run FROM (VALUES (0))").await?;
         let df = cached.join(fresh, JoinType::Inner, &[], &[], None)?;
 
-        for row in ["| 2      | 1   |", "| 2      | 3   |", "| 2      | 4   |"] {
+        for row in ["| 1      | 1   |", "| 1      | 2   |", "| 1      | 3   |"] {
             let result = df.clone().collect().await?;
             assert_batches_eq!(
                 [
