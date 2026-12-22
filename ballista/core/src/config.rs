@@ -191,7 +191,8 @@ pub const BALLISTA_RUNTIME_FILTER_ENABLED: &str =
 /// downstream tasks more than from preserved parallelism.
 pub const BALLISTA_COALESCE_ENABLED: &str = "ballista.planner.coalesce.enabled";
 /// Configuration key to enable AQE propagate empty exec rule.
-/// This could benefit the workload by injecting EmptyExec in the plan (i.e during joins)
+/// Injects EmptyExec where an input is known to be empty, or where an inner or
+/// semi join can't match because the key ranges of its input shuffles don't overlap.
 pub const BALLISTA_PROPAGATE_EMPTY_ENABLED: &str =
     "ballista.planner.propagate_empty.enabled";
 /// Configuration key to enable the AQE `ParallelWindowRule`, which rewrites
@@ -237,6 +238,9 @@ pub const BALLISTA_SHUFFLE_COLLECT_DISTINCT_COUNTS: &str =
 /// [`BALLISTA_SHUFFLE_COLLECT_DISTINCT_COUNTS`] collects.
 pub const BALLISTA_SHUFFLE_COLLECT_DISTINCT_COUNTS_PRECISION: &str =
     "ballista.shuffle.collect_distinct_counts_precision";
+/// Configuration key controlling whether shuffle writers keep the minimum and
+/// maximum of their hash-partitioning key columns for the adaptive planner.
+pub const BALLISTA_SHUFFLE_COLLECT_MIN_MAX: &str = "ballista.shuffle.collect_min_max";
 
 /// Configuration key for the scheduler's per-task partition-slice cap.
 pub const BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK: &str =
@@ -525,7 +529,9 @@ static CONFIG_ENTRIES: LazyLock<HashMap<String, ConfigEntry>> = LazyLock::new(||
         ConfigEntry::new(BALLISTA_PROPAGATE_EMPTY_ENABLED.to_string(),
                         "Enables the AQE propagate-empty-relation rule. Injects EmptyExec \
                         into the plan where an input is known to be empty, such as one side \
-                        of a join, allowing downstream work to be skipped.".to_string(),
+                        of a join, or where an inner or semi join can't match because the \
+                        key ranges measured on its finished input shuffles don't overlap, \
+                        allowing downstream work to be skipped.".to_string(),
                         DataType::Boolean,
                         Some(true.to_string())),
         ConfigEntry::new(BALLISTA_PARALLEL_WINDOW_ENABLED.to_string(),
@@ -636,6 +642,15 @@ static CONFIG_ENTRIES: LazyLock<HashMap<String, ConfigEntry>> = LazyLock::new(||
              many thousands of tasks.".to_string(),
             DataType::UInt16,
             Some(crate::hll::DEFAULT_PRECISION.to_string()),
+        ),
+        ConfigEntry::new(
+            BALLISTA_SHUFFLE_COLLECT_MIN_MAX.to_string(),
+            "Keep the minimum and maximum of each hash-partitioning key column of an \
+             integer, decimal, boolean, date or timestamp type while writing shuffle \
+             output, so the adaptive planner can skip joins whose key ranges don't \
+             overlap. Only collected when `ballista.planner.adaptive.enabled` is on.".to_string(),
+            DataType::Boolean,
+            Some(true.to_string()),
         ),
         ConfigEntry::new(
             BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK.to_string(),
@@ -1056,6 +1071,12 @@ impl BallistaConfig {
             crate::hll::MIN_PRECISION as usize,
             crate::hll::MAX_PRECISION as usize,
         ) as u8
+    }
+
+    /// Returns whether shuffle writers keep the minimum and maximum of their
+    /// hash-partitioning key columns.
+    pub fn shuffle_collect_min_max(&self) -> bool {
+        self.get_bool_setting(BALLISTA_SHUFFLE_COLLECT_MIN_MAX)
     }
 
     /// Returns the bounded-channel capacity for the shuffle writer I/O bridge.

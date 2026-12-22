@@ -33,9 +33,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use super::super::shuffle_writer::{
-    ColumnStatsCollector, WriterState, handoff_stream, sketched_columns,
-};
+use super::super::shuffle_writer::{ColumnStatsCollector, WriterState, handoff_stream};
 use super::super::shuffle_writer_trait::ShuffleWriter;
 use super::buffer::BufferedBatches;
 use super::config::SortShuffleConfig;
@@ -1244,11 +1242,8 @@ async fn run_coordinator(
         .map_or(0, |schema| schema.fields().len());
     writer.column_stats.reset(
         written_columns,
-        &sketched_columns(
-            &writer.routing.output_partitioning(),
-            config.shuffle_collect_distinct_counts(),
-        ),
-        config.shuffle_collect_distinct_counts_precision(),
+        &writer.routing.output_partitioning(),
+        &config,
     );
 
     // Spawn per-input-partition write tasks concurrently — this matches the
@@ -2388,6 +2383,39 @@ mod tests {
         let distinct = hll.count();
         // 1500 distinct values at a standard error of 3.3%.
         assert!((1200..=1800).contains(&distinct), "estimated {distinct}");
+        Ok(())
+    }
+
+    // Only the hash key gets a range, covering every input partition the
+    // task drained.
+    #[tokio::test]
+    async fn column_stats_report_the_min_and_max_across_inputs() -> Result<()> {
+        use datafusion::common::ScalarValue;
+        let stats = collect_column_stats(SessionConfig::new_with_ballista()).await?;
+        let min = ScalarValue::try_from(stats[0].min_value.as_ref().unwrap())?;
+        let max = ScalarValue::try_from(stats[0].max_value.as_ref().unwrap())?;
+        assert_eq!(min, ScalarValue::UInt32(Some(0)));
+        assert_eq!(max, ScalarValue::UInt32(Some(1499)));
+        assert!(stats[1].min_value.is_none() && stats[1].max_value.is_none());
+        Ok(())
+    }
+
+    // Only the adaptive planner reads the ranges, and either switch turns them off.
+    #[tokio::test]
+    async fn column_stats_skip_min_max_when_disabled() -> Result<()> {
+        for (key, value) in [
+            (crate::config::BALLISTA_SHUFFLE_COLLECT_MIN_MAX, false),
+            (crate::config::BALLISTA_ADAPTIVE_PLANNER_ENABLED, false),
+        ] {
+            let config = SessionConfig::new_with_ballista().set_bool(key, value);
+            let stats = collect_column_stats(config).await?;
+            assert!(
+                stats
+                    .iter()
+                    .all(|s| s.min_value.is_none() && s.max_value.is_none()),
+                "{key}"
+            );
+        }
         Ok(())
     }
 
