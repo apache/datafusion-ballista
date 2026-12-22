@@ -17,17 +17,14 @@
 
 //! Hooks that rewrite a query's logical plan each time it's submitted.
 
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchema, DFSchemaRef, Result, plan_err};
-use datafusion::logical_expr::{
-    Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore,
-};
+use datafusion::common::{Result, plan_err};
+use datafusion::logical_expr::{Extension, LogicalPlan};
 
 use crate::extension::{BallistaCacheNode, SessionConfigExt};
 
@@ -80,8 +77,8 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 /// - The first run that reaches a cache hooks its subplan as part of the plan,
 ///   and the cache keeps the result. If the hooks fail, it keeps nothing.
 /// - Later runs submit the kept subplan, so a cache rebuilt after its data is
-///   lost reads the same tables as the first build. Hooks see a childless
-///   `HiddenCache` node in the cache's place, and should leave it there.
+///   lost reads the same tables as the first build. Hooks see the cache with an
+///   empty relation as its subplan.
 ///
 /// A cache keeps its subplan when the plan is hooked, even if the job then fails
 /// or the physical plan is never run. `EXPLAIN` doesn't build a cache, so it
@@ -93,12 +90,11 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 ///
 /// # Contract
 ///
-/// The returned plan, and each cache's subplan in it, must have the schema it had
-/// before: the same columns in the same order, with the same qualifiers, names
-/// and logical types. Otherwise the query fails, and the cache keeps nothing. A
-/// table's schema may have changed since the query was planned, so a hook that
-/// moves a scan to a newer version must have it return the columns the scan was
-/// planned with, or return an error.
+/// The returned plan must have the same schema as `plan`: the same columns in the
+/// same order, with the same qualifiers, names and logical types. Otherwise the
+/// query fails. A table's schema may have changed since the query was planned, so
+/// a hook that moves a scan to a newer version must have it return the columns
+/// the scan was planned with, or return an error.
 ///
 /// A client's plan is already optimized, so a `TableScan` may hold pushed-down
 /// filters, a projection and a fetch, and a filter its source accepted as
@@ -158,8 +154,8 @@ pub async fn run_logical_plan_hooks(
     }
 }
 
-/// Runs `hooks` on `plan`, hiding the caches that already keep a hooked subplan.
-/// The other caches keep the subplan the hooks return if `keep` is set.
+/// Runs `hooks` on `plan`, without the subplans that caches already keep. The
+/// other caches keep the subplan the hooks return if `keep` is set.
 async fn run_hooks(
     hooks: &[Arc<dyn LogicalPlanHook>],
     plan: LogicalPlan,
@@ -167,101 +163,56 @@ async fn run_hooks(
     keep: bool,
 ) -> Result<LogicalPlan> {
     let schema = Arc::clone(plan.schema());
-    let mut cache_schemas = HashMap::new();
     let mut plan = plan
         .transform_down_with_subqueries(|node| {
-            let Some(cache) = extension_node::<BallistaCacheNode>(&node) else {
+            let Some(cache) = cache_node(&node) else {
                 return Ok(Transformed::no(node));
             };
-            if let Some(cache) = cache.with_hooked_input() {
-                return Ok(Transformed::yes(extension(HiddenCache(cache))));
-            }
-            cache_schemas.insert(cache.cache_id().to_owned(), Arc::clone(node.schema()));
-            Ok(Transformed::no(node))
+            Ok(match cache.without_hooked_input() {
+                Some(cache) => Transformed::yes(cache_plan(cache)),
+                None => Transformed::no(node),
+            })
         })?
         .data;
 
     for hook in hooks {
         plan = hook.before_submit(plan, session).await?;
     }
-    check_schema(&schema, plan.schema())?;
+    // The rule DataFusion holds its optimizer to.
+    if !schema.logically_equivalent_names_and_types(plan.schema()) {
+        return plan_err!(
+            "a logical plan hook changed the schema from {schema:?} to {:?}",
+            plan.schema()
+        );
+    }
 
     // Bottom-up, so that a cache's subplan is kept with the caches in it
     // already restored.
     let plan = plan.transform_up_with_subqueries(|node| {
-        if let Some(HiddenCache(cache)) = extension_node(&node) {
-            return Ok(Transformed::yes(extension(cache.clone())));
-        }
-        let Some(cache) = extension_node::<BallistaCacheNode>(&node) else {
+        let Some(cache) = cache_node(&node) else {
             return Ok(Transformed::no(node));
         };
-        if let Some(schema) = cache_schemas.get(cache.cache_id()) {
-            check_schema(schema, node.schema())?;
-        }
-        if !keep {
-            return Ok(Transformed::no(node));
-        }
-        Ok(Transformed::yes(extension(cache.keep_hooked_input())))
+        Ok(Transformed::yes(cache_plan(if keep {
+            cache.keep_hooked_input()
+        } else {
+            cache.with_hooked_input()
+        })))
     })?;
     Ok(plan.data)
 }
 
-/// Fails if the hooks changed a schema's columns, by the same rule DataFusion
-/// holds its optimizer to.
-fn check_schema(before: &DFSchema, after: &DFSchema) -> Result<()> {
-    if before.logically_equivalent_names_and_types(after) {
-        return Ok(());
-    }
-    plan_err!("a logical plan hook changed the schema from {before:?} to {after:?}")
-}
-
-fn extension(node: impl UserDefinedLogicalNodeCore) -> LogicalPlan {
-    LogicalPlan::Extension(Extension {
-        node: Arc::new(node),
-    })
-}
-
-/// `node` as an extension node of type `T`, if it is one.
-fn extension_node<T: 'static>(node: &LogicalPlan) -> Option<&T> {
-    match node {
+/// `plan` as a `DataFrame::cache()` node, if it is one.
+fn cache_node(plan: &LogicalPlan) -> Option<&BallistaCacheNode> {
+    match plan {
         LogicalPlan::Extension(extension) => extension.node.as_any().downcast_ref(),
         _ => None,
     }
 }
 
-/// A cache that keeps a hooked subplan, standing in for it while hooks run so
-/// that they don't hook the subplan again.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Hash)]
-struct HiddenCache(BallistaCacheNode);
-
-impl UserDefinedLogicalNodeCore for HiddenCache {
-    fn name(&self) -> &str {
-        "HiddenCache"
-    }
-
-    fn inputs(&self) -> Vec<&LogicalPlan> {
-        vec![]
-    }
-
-    fn schema(&self) -> &DFSchemaRef {
-        self.0.schema()
-    }
-
-    fn expressions(&self) -> Vec<Expr> {
-        vec![]
-    }
-
-    fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "HiddenCache: {}", self.0.cache_id())
-    }
-
-    fn with_exprs_and_inputs(
-        &self,
-        _exprs: Vec<Expr>,
-        _inputs: Vec<LogicalPlan>,
-    ) -> Result<Self> {
-        Ok(Self(self.0.clone()))
-    }
+fn cache_plan(cache: BallistaCacheNode) -> LogicalPlan {
+    LogicalPlan::Extension(Extension {
+        node: Arc::new(cache),
+    })
 }
 
 #[cfg(test)]
@@ -271,8 +222,8 @@ mod tests {
 
     use datafusion::common::exec_err;
     use datafusion::execution::{SessionState, SessionStateBuilder};
-    use datafusion::logical_expr::{LogicalPlanBuilder, exists, lit};
-    use datafusion::prelude::{SessionConfig, col};
+    use datafusion::logical_expr::{Expr, LogicalPlanBuilder, exists, lit};
+    use datafusion::prelude::SessionConfig;
 
     use super::*;
     use crate::test_utils::logical_plan_hook::{AlwaysFail, CountCalls};
@@ -338,43 +289,18 @@ mod tests {
         }
     }
 
-    /// Returns `plan` from its `on_call`th call, counting from 1, and passes
-    /// every other plan through unchanged.
-    struct ReplaceCall {
-        on_call: usize,
-        plan: LogicalPlan,
-        calls: AtomicUsize,
-    }
-
-    impl ReplaceCall {
-        fn new(on_call: usize, plan: LogicalPlan) -> Self {
-            Self {
-                on_call,
-                plan,
-                calls: AtomicUsize::new(0),
-            }
-        }
-    }
-
-    impl Debug for ReplaceCall {
-        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            write!(f, "ReplaceCall")
-        }
-    }
+    /// Returns `self.0`, whatever plan it's given.
+    #[derive(Debug)]
+    struct Replace(LogicalPlan);
 
     #[async_trait]
-    impl LogicalPlanHook for ReplaceCall {
+    impl LogicalPlanHook for Replace {
         async fn before_submit(
             &self,
-            plan: LogicalPlan,
+            _plan: LogicalPlan,
             _session: &dyn Session,
         ) -> Result<LogicalPlan> {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-            Ok(if call == self.on_call {
-                self.plan.clone()
-            } else {
-                plan
-            })
+            Ok(self.0.clone())
         }
     }
 
@@ -433,10 +359,11 @@ mod tests {
 
     /// `input`, cached as `cache_id`.
     fn cache(cache_id: &str, input: LogicalPlan) -> LogicalPlan {
-        let node = BallistaCacheNode::new(cache_id.into(), "session".into(), input);
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(node),
-        })
+        cache_plan(BallistaCacheNode::new(
+            cache_id.into(),
+            "session".into(),
+            input,
+        ))
     }
 
     /// `VALUES (0)` cached, unioned with `VALUES (0)` uncached.
@@ -511,43 +438,12 @@ mod tests {
             select(vec![lit(0i64).alias_qualified(Some("t"), "a")])?,
         ] {
             let expected = schema_error(&plan, &returned);
-            let session = session(vec![Arc::new(ReplaceCall::new(1, returned))]);
+            let session = session(vec![Arc::new(Replace(returned))]);
             assert_eq!(
                 hook(&plan, &session).await.unwrap_err().to_string(),
                 expected
             );
         }
-        Ok(())
-    }
-
-    /// A cache doesn't keep a subplan whose schema a hook changed, even if the
-    /// whole plan's schema is the same: run 1 fails, and run 2 hooks it again.
-    #[tokio::test]
-    async fn should_not_keep_a_subplan_whose_schema_a_hook_changed() -> Result<()> {
-        let evolved =
-            LogicalPlanBuilder::values(vec![vec![lit(0i64), lit(0i64)]])?.build()?;
-        let expected = schema_error(&values()?, &evolved);
-        let first_column = |input| {
-            LogicalPlanBuilder::from(cache("c1", input))
-                .project(vec![col("column1")])?
-                .build()
-        };
-        let session = session(vec![
-            Arc::new(CountCalls::default()),
-            Arc::new(ReplaceCall::new(1, first_column(evolved)?)),
-        ]);
-        let plan = first_column(values()?)?;
-
-        assert_eq!(
-            hook(&plan, &session).await.unwrap_err().to_string(),
-            expected
-        );
-        assert_eq!(
-            hook(&plan, &session).await?,
-            "Projection: column1\
-             \n  BallistaCacheNode\
-             \n    Values: (Int64(2))"
-        );
         Ok(())
     }
 
@@ -598,10 +494,10 @@ mod tests {
         Ok(())
     }
 
-    /// A hook sees a cache's subplan on the first run, and a `HiddenCache` in its
-    /// place after that.
+    /// A hook sees a cache's subplan on the first run, and an empty relation in
+    /// its place after that.
     #[tokio::test]
-    async fn should_hide_a_cache_that_keeps_a_hooked_subplan() -> Result<()> {
+    async fn should_not_show_hooks_a_subplan_a_cache_keeps() -> Result<()> {
         let record = Arc::new(Record::default());
         let session = session(vec![record.clone()]);
         let plan = cached_union_uncached()?;
@@ -616,7 +512,10 @@ mod tests {
                  \n  BallistaCacheNode\
                  \n    Values: (Int64(0))\
                  \n  Values: (Int64(0))",
-                "Union\n  HiddenCache: c1\n  Values: (Int64(0))",
+                "Union\
+                 \n  BallistaCacheNode\
+                 \n    EmptyRelation: rows=0\
+                 \n  Values: (Int64(0))",
             ]
         );
         Ok(())

@@ -44,7 +44,7 @@ use datafusion::functions::all_default_functions;
 use datafusion::functions_aggregate::all_default_aggregate_functions;
 use datafusion::functions_nested::all_default_nested_functions;
 use datafusion::functions_window::all_default_window_functions;
-use datafusion::logical_expr::{AggregateUDF, ScalarUDF, WindowUDF};
+use datafusion::logical_expr::{AggregateUDF, EmptyRelation, ScalarUDF, WindowUDF};
 use datafusion::logical_expr::{Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion::prelude::Expr;
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
@@ -1117,24 +1117,37 @@ impl BallistaCacheNode {
         }
     }
 
+    /// Returns this node with an empty relation in place of the hooked input it
+    /// keeps, or `None` if it keeps none.
+    pub(crate) fn without_hooked_input(&self) -> Option<Self> {
+        self.hooked_input.0.get().map(|input| {
+            self.with_input(LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::clone(input.schema()),
+            }))
+        })
+    }
+
     /// Keeps this node's input, which the logical plan hooks have run on, unless
     /// a copy of this node already keeps one. Returns this node reading the kept
     /// input.
     pub(crate) fn keep_hooked_input(&self) -> Self {
         let input = self.hooked_input.0.get_or_init(|| self.input.clone());
-        Self {
-            input: input.clone(),
-            ..self.clone()
-        }
+        self.with_input(input.clone())
     }
 
-    /// Returns this node reading the input kept by [`Self::keep_hooked_input`],
-    /// if there is one.
-    pub(crate) fn with_hooked_input(&self) -> Option<Self> {
-        self.hooked_input.0.get().map(|input| Self {
-            input: input.clone(),
+    /// Returns this node reading the hooked input it keeps, or unchanged if it
+    /// keeps none.
+    pub(crate) fn with_hooked_input(&self) -> Self {
+        let input = self.hooked_input.0.get().unwrap_or(&self.input);
+        self.with_input(input.clone())
+    }
+
+    fn with_input(&self, input: LogicalPlan) -> Self {
+        Self {
+            input,
             ..self.clone()
-        })
+        }
     }
 
     /// Returns cache id.

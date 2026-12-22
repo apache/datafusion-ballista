@@ -116,19 +116,18 @@ hooked on every run like the rest of the plan. With `ballista.cache.noop` set to
 `false`, a cache is computed once and then reused, so its subplan is hooked by
 the first run that reaches it, and kept. Later runs submit the kept subplan, so a
 cache rebuilt after its data is lost reads the same tables as the first build. In
-those runs a hook sees a childless `HiddenCache` node in the cache's place, which
-it should leave there. `EXPLAIN` doesn't build a cache, so it doesn't decide what
+those runs a hook sees the cache with an empty relation as its subplan. `EXPLAIN` doesn't build a cache, so it doesn't decide what
 one keeps.
 
 A later run hooks only what is outside its caches, so a table read both inside
 and outside a cache, or in caches first reached by different runs, can be read at
 different versions.
 
-A hook must keep the schema of the plan and of each cache's subplan: the same
-columns in the same order, with the same qualifiers, names and logical types.
-Otherwise the query fails. A table's schema may have changed since the query was
-planned, so a hook that moves a scan to a newer version must have it return the
-columns the scan was planned with, or return an error.
+A hook must return a plan with the same schema: the same columns in the same
+order, with the same qualifiers, names and logical types. Otherwise the query
+fails. A table's schema may have changed since the query was planned, so a hook
+that moves a scan to a newer version must have it return the columns the scan was
+planned with, or return an error.
 
 A client's plan is already optimized, so a `TableScan` may hold pushed-down
 filters, a projection and a limit, and a filter its source accepted as `Exact`
