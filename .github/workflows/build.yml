@@ -174,7 +174,10 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: [ generate-license, build, test-release ]
     name: Manylinux x86_64
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: the wheel needs at least the glibc of the runner, and
+    # maturin falls back to a `linux_x86_64` tag, which PyPI rejects, when the
+    # glibc is newer than the manylinux policies it knows.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
 

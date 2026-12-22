@@ -76,7 +76,7 @@ futures = { workspace = true }
 log = { workspace = true }
 object_store = { workspace = true, features = ["aws"] }
 tempfile = { workspace = true }
-testcontainers = { version = "0.28", features = ["http_wait_plain"] }
+testcontainers = { version = "0.29", features = ["http_wait_plain"] }
 tokio = { workspace = true, features = [
     "macros",
     "rt",

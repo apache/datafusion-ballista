@@ -959,7 +959,8 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
             let msg = format!(
                 "Task {}/{}/{} encodes to more than the scheduler's gRPC message limit \
                  of {limit} bytes; raise --grpc-server-max-encoding-message-size on the \
-                 scheduler (and the executor's decoding limit to match)",
+                 scheduler (and the executor's decoding limit to match), or \
+                 ballista.client.grpc_max_message_size for a standalone session",
                 task.job_id, task.stage_id, task.task_id
             );
             error!("{msg}");

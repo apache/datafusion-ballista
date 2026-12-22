@@ -110,7 +110,7 @@ pub struct AdaptivePlanner {
     /// The codec stages are encoded with to ship to executors, which
     /// [`reuse_key`] encodes them with too. The session's codec unless
     /// [`Self::with_physical_codec`] sets the scheduler's.
-    physical_codec: Arc<dyn PhysicalExtensionCodec>,
+    pub(super) physical_codec: Arc<dyn PhysicalExtensionCodec>,
     /// The scheduler embedder's rules, if any, which partition coalescing
     /// asks about operators of their own.
     adaptive_rules: Option<Arc<dyn AdaptiveRules>>,
@@ -130,6 +130,17 @@ impl Debug for AdaptivePlanner {
 }
 
 impl AdaptivePlanner {
+    pub(super) fn probe_bindings(
+        &self,
+        stage: usize,
+        writer: &dyn ExecutionPlan,
+    ) -> Vec<super::runtime_filter_planner::ProbeBinding> {
+        self.runtime_filters
+            .as_ref()
+            .map(|planner| planner.probe_bindings(stage, writer))
+            .unwrap_or_default()
+    }
+
     /// Creates a new `AdaptivePlanner` with the specified physical optimizer rules.
     ///
     /// # Arguments:
@@ -406,7 +417,8 @@ impl AdaptivePlanner {
     }
 
     /// Resolves a finished stage's exchange with its partitions and, when
-    /// given, the per-column statistics of its output, then replans.
+    /// given, the per-column statistics of its output, then replans. The final
+    /// stage is only resolved: nothing is left to plan after it.
     pub(super) fn finalise_stage(
         &mut self,
         stage_id: usize,
@@ -436,9 +448,11 @@ impl AdaptivePlanner {
                 self.replan_stages(Pass::StageFinished(stage_id))?;
                 Ok(())
             }
+            // The final stage has the job's output, so there is nothing left
+            // to replan. A replan here could still change the plan below it
+            // and add a stage, whose output would then replace the job's.
             Some((None, Some(stage))) => {
                 stage.resolve_shuffle_partitions(partitions);
-                self.replan_stages(Pass::StageFinished(stage_id))?;
                 Ok(())
             }
             _ => exec_err!(
@@ -515,7 +529,8 @@ impl AdaptivePlanner {
     }
 
     /// Save the given partition list and the stage's per-column output
-    /// statistics on the stage's ExchangeExec, and trigger a replan.
+    /// statistics on the stage's ExchangeExec, and trigger a replan unless
+    /// it is the final stage.
     pub fn resolve_stage_partitions(
         &mut self,
         stage_id: usize,
@@ -578,6 +593,13 @@ impl AdaptivePlanner {
             Some(stages) => {
                 if let Some(filters) = &mut self.runtime_filters {
                     filters.discover(&self.plan)?;
+                    // Stages narrowed for a single probe cannot be reused by a
+                    // different consumer discovered in a later AQE pass.
+                    self.reusable_stages.retain(|_, exchange| {
+                        !as_exchange(exchange)
+                            .stage_id()
+                            .is_some_and(|id| filters.filters_shuffle_output(id))
+                    });
                 }
                 let config = self.session_state.config().options();
                 let coalesce = CoalescePartitionsRule::new(self.adaptive_rules.clone());

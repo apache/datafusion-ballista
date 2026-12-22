@@ -52,14 +52,11 @@ pub async fn exec_from_lines(
                 let line = line.trim_end();
                 query.push_str(line);
                 if line.ends_with(';') {
-                    match exec_and_print(ctx, print_options, query).await {
+                    match exec_and_print(ctx, print_options, std::mem::take(&mut query))
+                        .await
+                    {
                         Ok(_) => {}
                         Err(err) => println!("{err:?}"),
-                    }
-
-                    #[allow(clippy::assigning_clones)]
-                    {
-                        query = "".to_owned();
                     }
                 } else {
                     query.push('\n');

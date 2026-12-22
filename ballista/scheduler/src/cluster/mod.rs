@@ -25,7 +25,7 @@ use crate::state::cache_registry::{
 };
 use crate::state::execution_graph::{ExecutionGraphBox, TaskDescription};
 use crate::state::session_manager::share_file_statistics_cache;
-use crate::state::task_manager::JobInfoCache;
+use crate::state::task_manager::{JobInfoCache, JobOverview};
 use ballista_core::config::BallistaConfig;
 use ballista_core::error::Result;
 use ballista_core::execution_plans::{
@@ -55,7 +55,6 @@ pub mod memory;
 
 /// Test utilities for cluster state testing.
 #[cfg(test)]
-#[allow(clippy::uninlined_format_args)]
 pub mod test_util;
 
 /// Enum to configure the cluster state storage backend.
@@ -383,6 +382,17 @@ pub trait JobState: Send + Sync {
         &self,
         job_id: &JobId,
     ) -> Result<Option<ExecutionGraphBox>>;
+
+    /// Returns the overview of a job whose graph [`Self::get_execution_graph`]
+    /// would return. The default copies the graph; a store that holds graphs
+    /// should override it to avoid the copy.
+    async fn get_job_overview(&self, job_id: &JobId) -> Result<Option<JobOverview>> {
+        Ok(self
+            .get_execution_graph(job_id)
+            .await?
+            .as_ref()
+            .map(JobOverview::from))
+    }
 
     /// Persists the current state of an owned job.
     ///
