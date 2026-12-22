@@ -602,20 +602,13 @@ fn bind_one(
     session_id: &str,
     job_id: &JobId,
     budget: &mut AvailableVcores,
+    cap: usize,
 ) -> Option<BoundTask> {
     let is_collapse = stage_has_input_collapse(&running_stage.plan);
     // Cap non-collapse slices at the configured `max_partitions_per_task`.
     // Collapse stages must still pack their full pending queue into a single
     // task for correctness — a split collapse would produce partial results
     // downstream can't merge.
-    let cap = running_stage
-        .session_config
-        .options()
-        .extensions
-        .get::<BallistaConfig>()
-        .map(|bc| bc.max_partitions_per_task())
-        .filter(|&n| n > 0)
-        .unwrap_or(usize::MAX);
     let max_partitions = if is_collapse {
         usize::MAX
     } else {
@@ -711,6 +704,39 @@ fn next_with_capacity(budgets: &[&mut AvailableVcores], start: usize) -> Option<
         .find(|&i| budgets[i].vcores > 0)
 }
 
+/// When a storage join fits in one wave, spread its groups before filling
+/// an executor. A provider may reserve empty groups (e.g. for NULL), so
+/// filling the first executor can leave the others with no rows to process.
+fn storage_join_slice_limit(
+    stage: &crate::state::execution_stage::RunningStage,
+    budgets: &[&mut AvailableVcores],
+) -> Option<usize> {
+    use crate::state::aqe::optimizer_rule::propagate_empty::as_join;
+    use datafusion::common::tree_node::TreeNode;
+    use datafusion::physical_plan::{ExecutionPlanProperties, Partitioning};
+
+    if stage.pending.remaining() < 2 {
+        return None;
+    }
+    let available = budgets.iter().filter(|b| b.vcores > 0);
+    let executors = available.clone().count();
+    if executors < 2
+        || stage.partitions > available.map(|b| b.vcores as usize).sum::<usize>()
+    {
+        return None;
+    }
+    let storage_join = stage
+        .plan
+        .exists(|node| {
+            Ok(as_join(node).is_some_and(|join| {
+                matches!(join.left.output_partitioning(), Partitioning::Custom(_))
+                    && matches!(join.right.output_partitioning(), Partitioning::Custom(_))
+            }))
+        })
+        .unwrap_or(false);
+    storage_join.then(|| (stage.pending.remaining() / executors).max(1))
+}
+
 /// Shared driver behind [`bind_task_bias`] and [`bind_task_round_robin`].
 ///
 /// Walks the running jobs and their running stages, skipping stages for which
@@ -753,18 +779,42 @@ async fn bind_tasks_with(
                 black_list.push(running_stage.stage_id);
                 continue;
             }
+            let config = running_stage
+                .session_config
+                .options()
+                .extensions
+                .get::<BallistaConfig>();
+            let cap = config
+                .map(|bc| bc.max_partitions_per_task())
+                .filter(|&n| n > 0)
+                .unwrap_or(usize::MAX);
+            let spread = config
+                .filter(|bc| bc.storage_partition_join_enabled())
+                .and_then(|_| storage_join_slice_limit(running_stage, &budgets));
+            let (stage_strategy, cap) = match spread {
+                Some(limit) => (BindStrategy::RoundRobin, cap.min(limit)),
+                None => (strategy, cap),
+            };
+            let mut cursor = idx;
             loop {
-                let Some(picked) = strategy.pick(&budgets, idx) else {
+                let Some(picked) = stage_strategy.pick(&budgets, cursor) else {
                     return schedulable_tasks;
                 };
-                idx = picked;
-                match bind_one(running_stage, &session_id, job_id, &mut *budgets[idx]) {
-                    Some(bound) => {
-                        schedulable_tasks.push(bound);
-                        idx = strategy.advance(idx, budgets.len());
-                    }
-                    None => break, // stage's pending is drained
-                }
+                let Some(bound) = bind_one(
+                    running_stage,
+                    &session_id,
+                    job_id,
+                    &mut *budgets[picked],
+                    cap,
+                ) else {
+                    break;
+                };
+                schedulable_tasks.push(bound);
+                cursor = stage_strategy.advance(picked, budgets.len());
+            }
+            // A stage-local rotation must not skip free vcores for the next biased bind.
+            if stage_strategy == strategy {
+                idx = cursor;
             }
         }
     }
@@ -902,6 +952,74 @@ mod test {
             "The result {result:?} is not as expected {expected:?}"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_join_spreads_two_buckets_with_a_trailing_empty_group() -> Result<()>
+    {
+        use crate::test_utils::storage::{
+            BucketFile, BucketedParquetManifest, BucketedParquetTable,
+        };
+        use ballista_core::config::BALLISTA_STORAGE_PARTITION_JOIN;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::catalog::TableProvider;
+        use datafusion::common::JoinType;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
+        use datafusion::prelude::SessionContext;
+
+        let config = SessionConfig::new_with_ballista()
+            .set_bool(BALLISTA_STORAGE_PARTITION_JOIN, true);
+        let ctx = SessionContext::new_with_config(config.clone());
+        let scan = BucketedParquetTable::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            BucketedParquetManifest {
+                object_store_url: "file://".into(),
+                key: "id".into(),
+                buckets: 3,
+                files: (0..2)
+                    .map(|i| BucketFile {
+                        path: format!("{i}.parquet"),
+                        size: 1024,
+                        bucket: Some(i),
+                        num_rows: Some(32),
+                    })
+                    .collect(),
+            },
+        )?
+        .scan(&ctx.state(), None, &[], None)
+        .await?;
+        let key = Arc::new(Column::new("id", 0));
+        let join = HashJoinExecBuilder::new(
+            scan.clone(),
+            scan,
+            vec![(key.clone(), key)],
+            JoinType::Inner,
+        )
+        .with_partition_mode(PartitionMode::Partitioned)
+        .build()?;
+        let job: JobId = "spj".into();
+        let mut graph = mock_graph(&job, 3, 3).await?;
+        let stage = graph.fetch_running_stage(&[]).unwrap();
+        stage.replace_plan(Arc::new(join));
+        stage.session_config = Arc::new(config);
+        let jobs = HashMap::from([(job, JobInfoCache::new(Box::new(graph)))]);
+        let mut budgets = ["a", "b"].map(|id| AvailableVcores {
+            executor_id: id.into(),
+            vcores: 2,
+        });
+        let tasks =
+            bind_task_bias(budgets.iter_mut().collect(), Arc::new(jobs), |_| false).await;
+        let owner = |id| {
+            &tasks
+                .iter()
+                .find(|(_, task)| task.global_input_partition_ids.contains(&id))
+                .unwrap()
+                .0
+        };
+        assert_ne!(owner(0), owner(1));
+        assert_eq!(total_partitions_covered(&tasks), 3);
         Ok(())
     }
 

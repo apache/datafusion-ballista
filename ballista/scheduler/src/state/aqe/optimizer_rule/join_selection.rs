@@ -92,12 +92,24 @@ impl PhysicalOptimizerRule for DelayJoinSelectionRule {
 
 #[derive(Debug, Default)]
 pub struct SelectJoinRule {
+    diagnostics: Option<super::StorageJoinDiagnostics>,
     plan_id_generator: Arc<AtomicUsize>,
 }
 
 impl SelectJoinRule {
     pub(crate) fn new(plan_id_generator: Arc<AtomicUsize>) -> Self {
-        SelectJoinRule { plan_id_generator }
+        SelectJoinRule {
+            plan_id_generator,
+            diagnostics: None,
+        }
+    }
+
+    pub(crate) fn with_diagnostics(
+        mut self,
+        diagnostics: Option<super::StorageJoinDiagnostics>,
+    ) -> Self {
+        self.diagnostics = diagnostics;
+        self
     }
 
     fn plan_id(&self) -> usize {
@@ -236,10 +248,17 @@ impl SelectJoinRule {
             return Ok(Transformed::no(node));
         };
         if !dynamic_join.upstream_resolved() {
+            if let Some(diagnostics) = &self.diagnostics {
+                diagnostics.record(
+                    dynamic_join.plan_id,
+                    "deferred: upstream join selection or execution pending",
+                    None,
+                );
+            }
             return Ok(Transformed::no(node));
         }
 
-        let plan = match dynamic_join.to_actual_join(config)? {
+        let plan = match dynamic_join.to_actual_join(config, self.diagnostics.as_ref())? {
             JoinSelectionAction::LateCollectLeft(hash_join_exec) => {
                 self.late_collect_left(hash_join_exec)?
             }

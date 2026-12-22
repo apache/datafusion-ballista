@@ -16,8 +16,8 @@
 // under the License.
 
 use ballista_core::config::BallistaConfig;
-use datafusion::physical_plan::StatisticsArgs;
 use datafusion::physical_plan::statistics::StatisticsContext;
+use datafusion::physical_plan::{Partitioning, StatisticsArgs};
 use datafusion::{
     arrow::compute::SortOptions,
     arrow::datatypes::{DataType, Schema},
@@ -44,6 +44,7 @@ use std::sync::Arc;
 use crate::physical_optimizer::join_selection::collect_left_broadcast_safe;
 use crate::state::aqe::execution_plan::ExchangeExec;
 use crate::state::aqe::optimizer_rule::join_selection::SelectJoinRule;
+use crate::state::aqe::optimizer_rule::{StorageJoinDiagnostics, try_storage_join};
 
 /// has children of this join been
 /// repartitioned
@@ -253,6 +254,7 @@ impl DynamicJoinSelectionExec {
     pub(crate) fn to_actual_join(
         &self,
         config: &ConfigOptions,
+        diagnostics: Option<&StorageJoinDiagnostics>,
     ) -> Result<JoinSelectionAction> {
         // `datafusion.optimizer.prefer_hash_join` is deliberately NOT consulted
         // here. It is a *planner* flag: DataFusion applies it when it builds the
@@ -295,8 +297,6 @@ impl DynamicJoinSelectionExec {
                 self.right.as_ref(),
             )?;
         let build_side = if swap_inputs { &self.right } else { &self.left };
-
-        let build_max_partition_bytes = max_per_partition_build_bytes(build_side);
 
         // Broadcast eligibility is a property of the build side alone, since that
         // is the side replicated to every probe task. Testing both sides and
@@ -368,6 +368,17 @@ impl DynamicJoinSelectionExec {
         // the inputs are already co-partitioned there is nothing to wait for,
         // so resolve now instead of inserting an exchange that reshuffles data
         // already in the right place (TPC-H q18 moved 60M rows twice).
+        if partition_mode == PartitionMode::Partitioned
+            && bc.storage_partition_join_enabled()
+            && let Some(action) = try_storage_join(self, &bc, swap_inputs, diagnostics)?
+        {
+            return Ok(action);
+        }
+        let build_max_partition_bytes = if max_build_bytes == 0 {
+            None
+        } else {
+            max_per_partition_build_bytes(build_side)
+        };
         let selection_state = if self.selection_state == JoinInputState::Repartitioned
             || self.inputs_already_partitioned(config)
         {
@@ -448,6 +459,25 @@ impl DynamicJoinSelectionExec {
             // can't calculate it as PartitionMode::Auto
             (_, PartitionMode::Auto) => internal_err!("this case should not be possible"),
         }?;
+
+        if partition_mode == PartitionMode::CollectLeft
+            && let Some(diagnostics) = diagnostics
+        {
+            let reason = match action {
+                JoinSelectionAction::StageBuildSide { .. } => {
+                    "policy: measure build before deciding broadcast"
+                }
+                JoinSelectionAction::Repartition(_) => {
+                    "policy: unmeasured join output requires repartitioning"
+                }
+                JoinSelectionAction::CollectLeft(_)
+                | JoinSelectionAction::LateCollectLeft(_) => {
+                    "policy: broadcast selected; preserve probe parallelism"
+                }
+                _ => "policy: inputs already shuffled",
+            };
+            diagnostics.record(self.plan_id, reason, None);
+        }
 
         let action_label = match &action {
             JoinSelectionAction::StageBuildSide { .. } => "StageBuildSide",
@@ -562,6 +592,11 @@ impl DynamicJoinSelectionExec {
     /// key, so a downstream join on the other key is already co-partitioned.
     /// `satisfaction` consults equivalence classes and sees that.
     fn inputs_already_partitioned(&self, config: &ConfigOptions) -> bool {
+        if matches!(self.left.output_partitioning(), Partitioning::Custom(_))
+            || matches!(self.right.output_partitioning(), Partitioning::Custom(_))
+        {
+            return false;
+        }
         let partitions = config.execution.target_partitions;
         self._required_input_distribution()
             .iter()
@@ -1175,7 +1210,7 @@ mod tests {
         bc.set("optimizer.stage_build_side", &stage_build_side.to_string())
             .unwrap();
         config.extensions.insert(bc);
-        dj.to_actual_join(&config).unwrap()
+        dj.to_actual_join(&config, None).unwrap()
     }
 
     /// Run the resolver's join-strategy decision for `join_type` with `left_rows`
@@ -1917,7 +1952,7 @@ mod tests {
         let exec =
             repartitioned_join_between_exchanges(&[500 * MB], PROBE_PARTITION_BYTES);
         let action = exec
-            .to_actual_join(&config_with_max_build(200 * MB))
+            .to_actual_join(&config_with_max_build(200 * MB), None)
             .unwrap();
         let rendered = displayable(resolved_plan(&action).as_ref())
             .indent(false)
@@ -1934,7 +1969,7 @@ mod tests {
             ..repartitioned_join_between_exchanges(&[500 * MB], PROBE_PARTITION_BYTES)
         };
         let action = exec
-            .to_actual_join(&config_with_max_build(200 * MB))
+            .to_actual_join(&config_with_max_build(200 * MB), None)
             .unwrap();
         let plan = resolved_plan(&action);
         assert!(plan.is::<SortMergeJoinExec>(), "{}", plan.name());
@@ -1966,7 +2001,7 @@ mod tests {
         let exec =
             repartitioned_join_between_exchanges(&[50 * MB], PROBE_PARTITION_BYTES);
         let action = exec
-            .to_actual_join(&config_with_max_build(200 * MB))
+            .to_actual_join(&config_with_max_build(200 * MB), None)
             .unwrap();
         let rendered = displayable(resolved_plan(&action).as_ref())
             .indent(false)
@@ -2018,7 +2053,7 @@ mod tests {
         );
 
         let action = exec
-            .to_actual_join(&config_with_max_build(200 * MB))
+            .to_actual_join(&config_with_max_build(200 * MB), None)
             .unwrap();
         let rendered = displayable(resolved_plan(&action).as_ref())
             .indent(false)
@@ -2038,7 +2073,7 @@ mod tests {
         );
 
         let action = exec
-            .to_actual_join(&config_with_max_build(200 * MB))
+            .to_actual_join(&config_with_max_build(200 * MB), None)
             .unwrap();
         let rendered = displayable(resolved_plan(&action).as_ref())
             .indent(false)
@@ -2059,7 +2094,7 @@ mod tests {
             let mut config = config_with_max_build(200 * MB);
             config.optimizer.prefer_hash_join = prefer_hash_join;
 
-            let action = exec.to_actual_join(&config).unwrap();
+            let action = exec.to_actual_join(&config, None).unwrap();
             let rendered = displayable(resolved_plan(&action).as_ref())
                 .indent(false)
                 .to_string();
@@ -2078,7 +2113,9 @@ mod tests {
     fn zero_threshold_disables_the_check() {
         let exec =
             repartitioned_join_between_exchanges(&[500 * MB], PROBE_PARTITION_BYTES);
-        let action = exec.to_actual_join(&config_with_max_build(0)).unwrap();
+        let action = exec
+            .to_actual_join(&config_with_max_build(0), None)
+            .unwrap();
         let rendered = displayable(resolved_plan(&action).as_ref())
             .indent(false)
             .to_string();
