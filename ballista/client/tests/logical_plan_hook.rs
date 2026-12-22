@@ -41,15 +41,15 @@ mod standalone {
     /// The in-process scheduler's sessions start from the same state, so they
     /// share `hook`. A scheduler that hooked a plan the client sent would call
     /// it a second time on each run, which the counts below would show.
-    async fn context(hook: impl LogicalPlanHook + 'static) -> Result<SessionContext> {
-        let config = SessionConfig::new_with_ballista()
-            .with_ballista_logical_plan_hook(Arc::new(hook));
+    async fn context(hook: Arc<dyn LogicalPlanHook>) -> Result<SessionContext> {
+        let config =
+            SessionConfig::new_with_ballista().with_ballista_logical_plan_hook(hook);
         SessionContext::standalone_with_state(state_with_config(config)).await
     }
 
     #[tokio::test]
     async fn should_run_the_hook_once_on_each_run_of_a_dataframe() -> Result<()> {
-        let ctx = context(CountCalls::default()).await?;
+        let ctx = context(Arc::new(CountCalls::default())).await?;
         let df = ctx.sql("SELECT column1 AS run FROM (VALUES (0))").await?;
 
         for run in ["| 1   |", "| 2   |"] {
@@ -67,7 +67,7 @@ mod standalone {
     /// the query on every run.
     #[tokio::test]
     async fn should_hook_a_cached_dataframe_once() -> Result<()> {
-        let ctx = context(CountCalls::default()).await?;
+        let ctx = context(Arc::new(CountCalls::default())).await?;
         set_option(&ctx, "ballista.cache.noop", "false").await;
         let cached = ctx
             .sql("SELECT column1 AS cached FROM (VALUES (0))")
@@ -94,9 +94,41 @@ mod standalone {
         Ok(())
     }
 
+    /// A cache built again, here by a second cluster that doesn't hold its data,
+    /// reads what the first run's hooks chose, though the hooks have run again.
+    #[tokio::test]
+    async fn should_rebuild_a_cache_from_the_subplan_it_keeps() -> Result<()> {
+        let hook = Arc::new(CountCalls::default());
+        let first = context(hook.clone()).await?;
+        let second = context(hook).await?;
+        set_option(&first, "ballista.cache.noop", "false").await;
+        let cached = first
+            .sql("SELECT column1 AS cached FROM (VALUES (0))")
+            .await?
+            .cache()
+            .await?;
+
+        for ctx in [first, second] {
+            let plan = cached.logical_plan().clone();
+            let result = ctx.execute_logical_plan(plan).await?.collect().await?;
+            assert_batches_eq!(
+                [
+                    "+--------+",
+                    "| cached |",
+                    "+--------+",
+                    "| 1      |",
+                    "+--------+"
+                ],
+                &result
+            );
+        }
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn should_fail_a_query_with_its_hooks_error() -> Result<()> {
-        let ctx = context(AlwaysFail).await?;
+        let ctx = context(Arc::new(AlwaysFail)).await?;
 
         for sql in ["SELECT 1", "EXPLAIN SELECT 1", "EXPLAIN ANALYZE SELECT 1"] {
             let error = ctx.sql(sql).await?.collect().await.unwrap_err();
@@ -114,7 +146,7 @@ mod standalone {
     /// row, so the plan reads nothing.
     #[tokio::test]
     async fn should_show_the_hooked_plan_under_explain() -> Result<()> {
-        let ctx = context(RemoveAllRows).await?;
+        let ctx = context(Arc::new(RemoveAllRows)).await?;
         let result = ctx
             .sql("EXPLAIN SELECT column1 AS run FROM (VALUES (0))")
             .await?
@@ -146,7 +178,7 @@ mod standalone {
     /// every row, so the plan that ran reads nothing.
     #[tokio::test]
     async fn should_run_the_hooked_plan_under_explain_analyze() -> Result<()> {
-        let ctx = context(RemoveAllRows).await?;
+        let ctx = context(Arc::new(RemoveAllRows)).await?;
         let result = ctx
             .sql("EXPLAIN ANALYZE SELECT column1 AS run FROM (VALUES (0))")
             .await?
@@ -175,7 +207,7 @@ mod standalone {
 
     #[tokio::test]
     async fn should_not_run_hooks_for_a_query_the_client_runs_itself() -> Result<()> {
-        let ctx = context(AlwaysFail).await?;
+        let ctx = context(Arc::new(AlwaysFail)).await?;
 
         let sql = "SELECT table_name FROM information_schema.tables \
                    WHERE table_name = 'tables'";

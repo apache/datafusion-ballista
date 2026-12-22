@@ -1202,6 +1202,7 @@ impl UserDefinedLogicalNodeCore for BallistaCacheNode {
 }
 #[cfg(test)]
 mod test {
+    use std::cmp::Ordering;
     use std::hash::{BuildHasher, RandomState};
 
     use datafusion::{
@@ -1568,6 +1569,7 @@ mod test {
         hooked.keep_hooked_input();
 
         assert_eq!(hooked, unhooked);
+        assert_eq!(hooked.partial_cmp(&unhooked), Some(Ordering::Equal));
         let hasher = RandomState::new();
         assert_eq!(hasher.hash_one(&hooked), hasher.hash_one(&unhooked));
     }

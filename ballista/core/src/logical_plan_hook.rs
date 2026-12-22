@@ -218,11 +218,12 @@ fn cache_plan(cache: BallistaCacheNode) -> LogicalPlan {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    use datafusion::arrow::datatypes::DataType;
     use datafusion::common::exec_err;
     use datafusion::execution::{SessionState, SessionStateBuilder};
-    use datafusion::logical_expr::{Expr, LogicalPlanBuilder, exists, lit};
+    use datafusion::logical_expr::{Expr, LogicalPlanBuilder, cast, exists, lit};
     use datafusion::prelude::SessionConfig;
 
     use super::*;
@@ -263,29 +264,21 @@ mod tests {
         }
     }
 
-    /// Fails its `self.0`th call, counting from 1, and passes every other plan
-    /// through unchanged.
-    #[derive(Debug)]
-    struct FailCall(usize, AtomicUsize);
-
-    impl FailCall {
-        fn new(call: usize) -> Self {
-            Self(call, AtomicUsize::new(0))
-        }
-    }
+    /// Fails its first call, and passes every later plan through unchanged.
+    #[derive(Debug, Default)]
+    struct FailOnce(AtomicBool);
 
     #[async_trait]
-    impl LogicalPlanHook for FailCall {
+    impl LogicalPlanHook for FailOnce {
         async fn before_submit(
             &self,
             plan: LogicalPlan,
             _session: &dyn Session,
         ) -> Result<LogicalPlan> {
-            let call = self.1.fetch_add(1, Ordering::SeqCst) + 1;
-            if call == self.0 {
-                return exec_err!("rejected call {call}");
+            if self.0.swap(true, Ordering::SeqCst) {
+                return Ok(plan);
             }
-            Ok(plan)
+            exec_err!("rejected by FailOnce")
         }
     }
 
@@ -336,20 +329,9 @@ mod tests {
         Ok(plan.display_indent().to_string())
     }
 
-    /// Adds `hooks` to a session's config in order, then runs them on an empty
-    /// plan and returns the result.
-    async fn hook_empty_plan(hooks: Vec<Arc<dyn LogicalPlanHook>>) -> Result<String> {
-        let plan = LogicalPlanBuilder::empty(true).build()?;
-        hook(&plan, &session(hooks)).await
-    }
-
-    /// The error for hooks that change the schema of `before` to that of `after`.
-    fn schema_error(before: &LogicalPlan, after: &LogicalPlan) -> String {
-        format!(
-            "Error during planning: a logical plan hook changed the schema from {:?} to {:?}",
-            before.schema(),
-            after.schema()
-        )
+    /// A one-row plan with the columns `exprs`.
+    fn select(exprs: Vec<Expr>) -> Result<LogicalPlan> {
+        LogicalPlanBuilder::empty(true).project(exprs)?.build()
     }
 
     /// `VALUES (0)`.
@@ -374,20 +356,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_leave_the_plan_alone_without_hooks() -> Result<()> {
-        assert_eq!(hook_empty_plan(vec![]).await?, "EmptyRelation: rows=1");
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn should_run_hooks_in_the_order_they_were_added() -> Result<()> {
-        let hooks: Vec<Arc<dyn LogicalPlanHook>> =
-            vec![Arc::new(Limit(2)), Arc::new(Limit(1))];
+        let session = session(vec![Arc::new(Limit(2)), Arc::new(Limit(1))]);
         assert_eq!(
-            hook_empty_plan(hooks).await?,
-            "Limit: skip=0, fetch=1\n  \
-             Limit: skip=0, fetch=2\n    \
-             EmptyRelation: rows=1"
+            hook(&values()?, &session).await?,
+            "Limit: skip=0, fetch=1\
+             \n  Limit: skip=0, fetch=2\
+             \n    Values: (Int64(0))"
         );
         Ok(())
     }
@@ -399,12 +374,12 @@ mod tests {
         let session = session(vec![Arc::new(Limit(1))]);
 
         for (analyze, root) in [(false, "Explain"), (true, "Analyze")] {
-            let plan = LogicalPlanBuilder::empty(true)
+            let plan = LogicalPlanBuilder::from(values()?)
                 .explain(false, analyze)?
                 .build()?;
             assert_eq!(
                 hook(&plan, &session).await?,
-                format!("{root}\n  Limit: skip=0, fetch=1\n    EmptyRelation: rows=1")
+                format!("{root}\n  Limit: skip=0, fetch=1\n    Values: (Int64(0))")
             );
         }
         Ok(())
@@ -413,23 +388,22 @@ mod tests {
     /// A hook's error fails the run with that error, and the hooks after it
     /// don't run.
     #[tokio::test]
-    async fn should_fail_with_a_hooks_error() {
+    async fn should_fail_with_a_hooks_error() -> Result<()> {
         let record = Arc::new(Record::default());
-        let hooks: Vec<Arc<dyn LogicalPlanHook>> =
-            vec![Arc::new(AlwaysFail), record.clone()];
+        let session = session(vec![Arc::new(AlwaysFail), record.clone()]);
+
         assert_eq!(
-            hook_empty_plan(hooks).await.unwrap_err().to_string(),
+            hook(&values()?, &session).await.unwrap_err().to_string(),
             "Execution error: rejected by AlwaysFail"
         );
         assert_eq!(*record.0.lock().unwrap(), Vec::<String>::new());
+        Ok(())
     }
 
     /// A hook must return a plan with the same columns, so one that adds or
     /// renames a column, or changes its type or qualifier, fails the run.
     #[tokio::test]
     async fn should_fail_when_a_hook_changes_the_schema() -> Result<()> {
-        let select =
-            |exprs: Vec<Expr>| LogicalPlanBuilder::empty(true).project(exprs)?.build();
         let plan = select(vec![lit(0i64).alias("a")])?;
         for returned in [
             select(vec![lit(0i64).alias("a"), lit(0i64).alias("b")])?,
@@ -437,7 +411,12 @@ mod tests {
             select(vec![lit(0i32).alias("a")])?,
             select(vec![lit(0i64).alias_qualified(Some("t"), "a")])?,
         ] {
-            let expected = schema_error(&plan, &returned);
+            let expected = format!(
+                "Error during planning: a logical plan hook changed the schema \
+                 from {:?} to {:?}",
+                plan.schema(),
+                returned.schema()
+            );
             let session = session(vec![Arc::new(Replace(returned))]);
             assert_eq!(
                 hook(&plan, &session).await.unwrap_err().to_string(),
@@ -447,29 +426,16 @@ mod tests {
         Ok(())
     }
 
-    /// If two runs reach a cache at the same time, both hook its subplan, and
-    /// both read the one kept first.
+    /// Only a column's logical type must stay the same, so a hook may return
+    /// `Utf8View` for `Utf8`, as a newer version of a table's reader might.
     #[tokio::test]
-    async fn should_keep_one_subplan_for_concurrent_runs() -> Result<()> {
-        let session = session(vec![Arc::new(CountCalls::default()), Arc::new(Yield)]);
-        let plan = cached_union_uncached()?;
+    async fn should_accept_another_encoding_of_the_same_logical_type() -> Result<()> {
+        let plan = select(vec![lit("x").alias("a")])?;
+        let returned = select(vec![cast(lit("x"), DataType::Utf8View).alias("a")])?;
+        let expected = returned.display_indent().to_string();
+        let session = session(vec![Arc::new(Replace(returned))]);
 
-        let (first, second) =
-            tokio::join!(biased; hook(&plan, &session), hook(&plan, &session));
-
-        assert_eq!(
-            [first?, second?],
-            [
-                "Union\
-                 \n  BallistaCacheNode\
-                 \n    Values: (Int64(1))\
-                 \n  Values: (Int64(1))",
-                "Union\
-                 \n  BallistaCacheNode\
-                 \n    Values: (Int64(1))\
-                 \n  Values: (Int64(2))",
-            ]
-        );
+        assert_eq!(hook(&plan, &session).await?, expected);
         Ok(())
     }
 
@@ -569,6 +535,29 @@ mod tests {
         Ok(())
     }
 
+    /// A cache in a subquery is hooked once like any other.
+    #[tokio::test]
+    async fn should_hook_a_cache_in_a_subquery_once() -> Result<()> {
+        let session = session(vec![Arc::new(CountCalls::default())]);
+        let plan = LogicalPlanBuilder::from(values()?)
+            .filter(exists(Arc::new(cache("c1", values()?))))?
+            .build()?;
+
+        for run in [1, 2] {
+            assert_eq!(
+                hook(&plan, &session).await?,
+                format!(
+                    "Filter: EXISTS (<subquery>)\
+                     \n  Subquery:\
+                     \n    BallistaCacheNode\
+                     \n      Values: (Int64(1))\
+                     \n  Values: (Int64({run}))"
+                )
+            );
+        }
+        Ok(())
+    }
+
     /// `EXPLAIN` hooks a cache that keeps nothing yet for its own output only (1),
     /// so the first run hooks it again (2). `EXPLAIN` then shows what it keeps.
     #[tokio::test]
@@ -614,46 +603,66 @@ mod tests {
         Ok(())
     }
 
-    /// A cache in a subquery is hooked once like any other.
-    #[tokio::test]
-    async fn should_hook_a_cache_in_a_subquery_once() -> Result<()> {
-        let session = session(vec![Arc::new(CountCalls::default())]);
-        let plan = LogicalPlanBuilder::from(values()?)
-            .filter(exists(Arc::new(cache("c1", values()?))))?
-            .build()?;
-
-        for run in [1, 2] {
-            assert_eq!(
-                hook(&plan, &session).await?,
-                format!(
-                    "Filter: EXISTS (<subquery>)\
-                     \n  Subquery:\
-                     \n    BallistaCacheNode\
-                     \n      Values: (Int64(1))\
-                     \n  Values: (Int64({run}))"
-                )
-            );
-        }
-        Ok(())
-    }
-
     /// A run whose hooks fail keeps nothing, so the next run hooks the cache
     /// again (2), and the one after keeps that.
     #[tokio::test]
     async fn should_hook_a_cache_again_after_its_hooks_fail() -> Result<()> {
         let session = session(vec![
             Arc::new(CountCalls::default()),
-            Arc::new(FailCall::new(1)),
+            Arc::new(FailOnce::default()),
         ]);
         let plan = cache("c1", values()?);
 
         assert_eq!(
             hook(&plan, &session).await.unwrap_err().to_string(),
-            "Execution error: rejected call 1"
+            "Execution error: rejected by FailOnce"
         );
         let expected = "BallistaCacheNode\n  Values: (Int64(2))";
         assert_eq!(hook(&plan, &session).await?, expected);
         assert_eq!(hook(&plan, &session).await?, expected);
+        Ok(())
+    }
+
+    /// If two runs reach a cache at the same time, both hook its subplan, and
+    /// both read the one kept first.
+    #[tokio::test]
+    async fn should_keep_one_subplan_for_concurrent_runs() -> Result<()> {
+        let session = session(vec![Arc::new(CountCalls::default()), Arc::new(Yield)]);
+        let plan = cached_union_uncached()?;
+
+        let (first, second) =
+            tokio::join!(biased; hook(&plan, &session), hook(&plan, &session));
+
+        assert_eq!(
+            [first?, second?],
+            [
+                "Union\
+                 \n  BallistaCacheNode\
+                 \n    Values: (Int64(1))\
+                 \n  Values: (Int64(1))",
+                "Union\
+                 \n  BallistaCacheNode\
+                 \n    Values: (Int64(1))\
+                 \n  Values: (Int64(2))",
+            ]
+        );
+        Ok(())
+    }
+
+    /// A run without hooks doesn't decide what a cache keeps, so the first run
+    /// with hooks still hooks it.
+    #[tokio::test]
+    async fn should_not_keep_a_subplan_without_hooks() -> Result<()> {
+        let plan = cache("c1", values()?);
+
+        assert_eq!(
+            hook(&plan, &session(vec![])).await?,
+            "BallistaCacheNode\n  Values: (Int64(0))"
+        );
+        assert_eq!(
+            hook(&plan, &session(vec![Arc::new(CountCalls::default())])).await?,
+            "BallistaCacheNode\n  Values: (Int64(1))"
+        );
         Ok(())
     }
 }
