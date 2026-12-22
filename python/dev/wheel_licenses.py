@@ -53,6 +53,8 @@ def write_licenses(report, output_dir):
         for path in crate_dir.iterdir():
             if path.is_file():
                 filename = path.name.upper()
+                # Decode attribution as strict UTF-8: fail rather than omit or
+                # alter required NOTICE or COPYRIGHT text.
                 if filename.startswith("NOTICE"):
                     notices[path.read_text(encoding="utf-8")].add(name)
                 elif filename.startswith("COPYRIGHT"):
