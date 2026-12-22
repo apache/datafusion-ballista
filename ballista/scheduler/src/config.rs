@@ -22,6 +22,9 @@ use crate::SessionBuilder;
 use crate::cluster::DistributionPolicy;
 use crate::scheduler_server::JobIdGenerator;
 use crate::state::adaptive::AdaptiveRules;
+use crate::state::session_manager::{
+    DEFAULT_SHARED_LIST_FILES_CACHE_LIMIT, SharedCacheConfig,
+};
 use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
 use ballista_core::extension::EndpointOverrideFn;
 use ballista_core::{
@@ -32,6 +35,13 @@ use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use log::warn;
 use std::fmt::Display;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Default limit of the file statistics cache that the scheduler's sessions
+/// share: 1 GiB. DataFusion's default, 20 MiB, holds the statistics of only a
+/// few thousand Parquet files, and a table of tens of thousands of files then
+/// has every footer read again by every job that scans it.
+pub const DEFAULT_FILE_STATISTICS_CACHE_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Why the scheduler believes new work has become available for executors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +150,30 @@ pub struct Config {
         help = "Delayed interval for cleaning up finished job state."
     )]
     pub finished_job_state_clean_up_interval_seconds: u64,
+    /// Limit of the file statistics cache that all sessions share, in bytes.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_FILE_STATISTICS_CACHE_LIMIT_BYTES,
+        help = "Limit in bytes of the file statistics cache that the scheduler's sessions share. \
+                Planning reads the footer of every file a scan lists that is not in it."
+    )]
+    pub file_statistics_cache_limit_bytes: usize,
+    /// How long a file listing is shared across sessions, in seconds; 0 keeps a
+    /// listing cache per session.
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Seconds that the scheduler's sessions share a table's file listing. Files added \
+                or removed in that time are not seen. 0 (the default) keeps a listing per session."
+    )]
+    pub list_files_cache_ttl_seconds: u64,
+    /// Limit of the shared list files cache, in bytes.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_SHARED_LIST_FILES_CACHE_LIMIT,
+        help = "Limit in bytes of the file listing cache shared with --list-files-cache-ttl-seconds."
+    )]
+    pub list_files_cache_limit_bytes: usize,
     /// Task distribution policy (bias, round-robin).
     #[arg(
         long,
@@ -357,6 +391,10 @@ pub struct SchedulerConfig {
     pub finished_job_data_clean_up_interval_seconds: u64,
     /// The delayed interval for cleaning up finished job state stored in the backend, 0 means the cleaning up is disabled.
     pub finished_job_state_clean_up_interval_seconds: u64,
+    /// The runtime caches that the sessions of a scheduler built with
+    /// [`BallistaCluster::new_from_config`](crate::cluster::BallistaCluster::new_from_config)
+    /// share.
+    pub shared_caches: SharedCacheConfig,
     /// The address advertised to clients for fetching result partitions over
     /// Arrow Flight, for example a result service (`ballista-result-service`)
     /// or a load balancer in front of one.
@@ -494,6 +532,13 @@ impl Default for SchedulerConfig {
             task_distribution: Default::default(),
             finished_job_data_clean_up_interval_seconds: 300,
             finished_job_state_clean_up_interval_seconds: 3600,
+            shared_caches: SharedCacheConfig {
+                file_statistics_cache_limit: Some(
+                    DEFAULT_FILE_STATISTICS_CACHE_LIMIT_BYTES,
+                ),
+                list_files_cache_ttl: None,
+                list_files_cache_limit: DEFAULT_SHARED_LIST_FILES_CACHE_LIMIT,
+            },
             advertise_flight_endpoint: None,
             job_resubmit_interval_ms: None,
             executor_termination_grace_period: 0,
@@ -634,6 +679,12 @@ impl SchedulerConfig {
         interval_seconds: u64,
     ) -> Self {
         self.finished_job_data_clean_up_interval_seconds = interval_seconds;
+        self
+    }
+
+    /// Sets the runtime caches that the scheduler's sessions share.
+    pub fn with_shared_caches(mut self, shared_caches: SharedCacheConfig) -> Self {
+        self.shared_caches = shared_caches;
         self
     }
 
@@ -909,6 +960,12 @@ impl TryFrom<Config> for SchedulerConfig {
                 .finished_job_data_clean_up_interval_seconds,
             finished_job_state_clean_up_interval_seconds: opt
                 .finished_job_state_clean_up_interval_seconds,
+            shared_caches: SharedCacheConfig {
+                file_statistics_cache_limit: Some(opt.file_statistics_cache_limit_bytes),
+                list_files_cache_ttl: (opt.list_files_cache_ttl_seconds > 0)
+                    .then(|| Duration::from_secs(opt.list_files_cache_ttl_seconds)),
+                list_files_cache_limit: opt.list_files_cache_limit_bytes,
+            },
             advertise_flight_endpoint: opt.advertise_flight_endpoint,
             job_resubmit_interval_ms: (opt.job_resubmit_interval_ms > 0)
                 .then_some(opt.job_resubmit_interval_ms),
