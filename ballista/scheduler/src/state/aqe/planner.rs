@@ -406,7 +406,8 @@ impl AdaptivePlanner {
     }
 
     /// Resolves a finished stage's exchange with its partitions and, when
-    /// given, the per-column statistics of its output, then replans.
+    /// given, the per-column statistics of its output, then replans. The final
+    /// stage is only resolved: nothing is left to plan after it.
     pub(super) fn finalise_stage(
         &mut self,
         stage_id: usize,
@@ -517,7 +518,8 @@ impl AdaptivePlanner {
     }
 
     /// Save the given partition list and the stage's per-column output
-    /// statistics on the stage's ExchangeExec, and trigger a replan.
+    /// statistics on the stage's ExchangeExec, and trigger a replan unless
+    /// it is the final stage.
     pub fn resolve_stage_partitions(
         &mut self,
         stage_id: usize,
