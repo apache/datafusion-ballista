@@ -34,10 +34,12 @@
 //! [`apply_semi_join_reduction`](crate::optimizer::apply_semi_join_reduction)
 //! before physical planning.
 
+mod merge_scalar_subqueries;
 mod partition_pruning;
 mod semi_join_pushdown;
 mod semi_join_reduction;
 
+pub use merge_scalar_subqueries::MergeScalarSubqueries;
 pub use partition_pruning::apply_dynamic_partition_pruning;
 pub use semi_join_pushdown::SemiJoinPushdown;
 pub use semi_join_reduction::{SemiJoinReduction, apply_semi_join_reduction};
@@ -72,13 +74,22 @@ pub fn with_ballista_optimizer_rules(
 ) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let first: Arc<dyn OptimizerRule + Send + Sync> =
         Arc::new(NotInSubqueryRewrite::new());
+    // Before DataFusion's `ScalarSubqueryToJoin`, which turns each scalar
+    // subquery into a join of its own.
+    let merge: Arc<dyn OptimizerRule + Send + Sync> =
+        Arc::new(MergeScalarSubqueries::new());
     // Runs after DataFusion's rules in each pass, so it sees decorrelated
     // semi joins whose filters have already been pushed down.
     let last: Arc<dyn OptimizerRule + Send + Sync> = Arc::new(SemiJoinPushdown::new());
-    let names = [first.name().to_owned(), last.name().to_owned()];
+    let names = [
+        first.name().to_owned(),
+        merge.name().to_owned(),
+        last.name().to_owned(),
+    ];
     let mut rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
-        Vec::with_capacity(existing.len() + 2);
+        Vec::with_capacity(existing.len() + 3);
     rules.push(first);
+    rules.push(merge);
     rules.extend(
         existing
             .iter()

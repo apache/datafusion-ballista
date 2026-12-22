@@ -175,6 +175,11 @@ pub const BALLISTA_SEMI_JOIN_PUSHDOWN: &str = "ballista.optimizer.semi_join_push
 /// Enabled by default.
 pub const BALLISTA_SEMI_JOIN_REDUCTION: &str = "ballista.optimizer.semi_join_reduction";
 
+/// Configuration key controlling whether uncorrelated scalar subqueries that
+/// aggregate the same input are computed by one aggregate. Enabled by default.
+pub const BALLISTA_MERGE_SCALAR_SUBQUERIES: &str =
+    "ballista.optimizer.merge_scalar_subqueries";
+
 /// Configuration key controlling whether the scheduler prunes the partitions
 /// of a table joined on its partition column with a small filtered dimension,
 /// using the dimension's key values. Enabled by default.
@@ -491,6 +496,14 @@ static CONFIG_ENTRIES: LazyLock<HashMap<String, ConfigEntry>> = LazyLock::new(||
                          estimated at no more than ballista.optimizer.broadcast_join_threshold_rows \
                          rows are used (0 disables the reduction). Set to false to apply such \
                          filters only at the join that names them.".to_string(),
+                         DataType::Boolean,
+                         Some("true".to_string())),
+        ConfigEntry::new(BALLISTA_MERGE_SCALAR_SUBQUERIES.to_string(),
+                         "Computes the uncorrelated scalar subqueries of a SELECT list that \
+                         aggregate the same input without GROUP BY, such as TPC-DS q9's 15 \
+                         subqueries over store_sales, with one aggregate that applies each \
+                         subquery's WHERE clause as a FILTER on its aggregate, so the input is \
+                         read once (Spark's MergeScalarSubqueries).".to_string(),
                          DataType::Boolean,
                          Some("true".to_string())),
         ConfigEntry::new(BALLISTA_DYNAMIC_PARTITION_PRUNING.to_string(),
@@ -1140,6 +1153,12 @@ impl BallistaConfig {
     /// add a semi join below the joins between the dimension and its key's table.
     pub fn semi_join_reduction_enabled(&self) -> bool {
         self.get_bool_setting(BALLISTA_SEMI_JOIN_REDUCTION)
+    }
+
+    /// Whether uncorrelated scalar subqueries over the same input share one
+    /// aggregate.
+    pub fn merge_scalar_subqueries_enabled(&self) -> bool {
+        self.get_bool_setting(BALLISTA_MERGE_SCALAR_SUBQUERIES)
     }
 
     /// Whether joins of a partition column with a small filtered dimension
