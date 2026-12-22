@@ -22,6 +22,7 @@ mod common;
 mod null_aware {
     use std::fs;
     use std::path::Path;
+    use std::time::Duration;
 
     use crate::common::{
         ballista_state, check_matches, collect_text, datafusion_context,
@@ -138,6 +139,34 @@ mod null_aware {
             for ((name, sql), expected) in QUERIES.iter().zip(&expected) {
                 let label = format!("{case}/{variant}/{name}");
                 check_matches(&ctx, &label, sql, expected, &mut mismatches).await;
+            }
+        }
+
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n\n"));
+    }
+
+    /// `IN` and `NOT IN` over an empty subquery with a NULL on the left. With
+    /// the adaptive planner this never returned (#2955), so each run is
+    /// bounded by a timeout.
+    #[tokio::test]
+    async fn in_and_not_in_empty_subquery() {
+        let sql = "WITH empty AS (SELECT 10 WHERE false) \
+                   SELECT NULL IN (SELECT * FROM empty), NULL NOT IN (SELECT * FROM empty) \
+                   FROM (SELECT 1) t";
+        let expected = collect_text(&datafusion_context(), sql).await;
+
+        let mut mismatches = vec![];
+        for adaptive in ["true", "false"] {
+            let state =
+                ballista_state(&[("ballista.planner.adaptive.enabled", adaptive)]);
+            let ctx = SessionContext::standalone_with_state(state).await.unwrap();
+            let label = format!("adaptive={adaptive}");
+            let run = check_matches(&ctx, &label, sql, &expected, &mut mismatches);
+            if tokio::time::timeout(Duration::from_secs(60), run)
+                .await
+                .is_err()
+            {
+                mismatches.push(format!("[{label}] did not finish in 60 s"));
             }
         }
 
