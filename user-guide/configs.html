@@ -735,9 +735,16 @@ joins:</p>
 <p>Filters use the first join key when it is a supported column, including NULL-safe
 equality. Probe stages never wait: complete reports are used, otherwise bypassed.
 Broadcast joins (such as TPC-H Q19) and partitioned fallback joins can use
-filters from a completed build. Each successful build task retains about 8–9 KB
-per filter in scheduler <code class="docutils literal notranslate"><span class="pre">TaskInfo</span></code> for the life of the job.
-Filters do not cross LIMIT or aggregates. <code class="docutils literal notranslate"><span class="pre">EXPLAIN</span> <span class="pre">ANALYZE</span></code> shows <code class="docutils literal notranslate"><span class="pre">rows_pruned</span></code>.</p>
+filters from a completed build. Parquet can use exact IN sets to prune row groups
+even with row filtering disabled. Ballista retains up to 128 keys. Parquet
+MinMax pruning also respects <code class="docutils literal notranslate"><span class="pre">datafusion.execution.parquet.max_in_list_size</span></code>
+(default 20). Eligible scans can apply runtime filters
+inside the reader when <code class="docutils literal notranslate"><span class="pre">datafusion.execution.parquet.pushdown_filters</span></code> is enabled.
+With <code class="docutils literal notranslate"><span class="pre">datafusion.execution.parquet.reorder_filters</span></code> disabled, the reader evaluates
+small runtime IN sets first, ordinary scan predicates next, and join Blooms last.
+When reader pushdown is unavailable, <code class="docutils literal notranslate"><span class="pre">RuntimeFilterApplyExec</span></code> filters the scan
+output. <code class="docutils literal notranslate"><span class="pre">EXPLAIN</span> <span class="pre">ANALYZE</span></code> shows the scan predicate and <code class="docutils literal notranslate"><span class="pre">pushdown_rows_pruned</span></code>
+for reader pushdown. Filters do not cross LIMIT or aggregates.</p>
 </section>
 <section id="shuffle-settings">
 <h2>Shuffle Settings<a class="headerlink" href="#shuffle-settings" title="Link to this heading">#</a></h2>

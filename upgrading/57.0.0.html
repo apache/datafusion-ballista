@@ -470,6 +470,14 @@ the result service with <code class="docutils literal notranslate"><span class="
 connections to executors.</p>
 </section>
 </section>
+<section id="join-runtime-filters">
+<h3>Join runtime filters<a class="headerlink" href="#join-runtime-filters" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">RuntimeFilterPayload</span></code> now carries optional typed keys in <code class="docutils literal notranslate"><span class="pre">in_values</span></code>. Rust
+struct literals must initialize the field (an empty vector omits literals).
+The new Parquet join Bloom expression requires a matching scheduler and
+executor. Upgrade them together (wire protocol 5). Custom physical codecs
+can delegate runtime expressions to <code class="docutils literal notranslate"><span class="pre">BallistaPhysicalExtensionCodec</span></code>.</p>
+</section>
 </section>
 </section>
 
@@ -525,6 +533,7 @@ connections to executors.</p>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#the-scheduler-s-embedded-flight-proxy-is-removed">The scheduler’s embedded Flight proxy is removed</a></li>
 </ul>
 </li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#join-runtime-filters">Join runtime filters</a></li>
 </ul>
 </li>
 </ul>
