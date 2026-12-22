@@ -192,6 +192,12 @@ When reader pushdown is unavailable, `RuntimeFilterApplyExec` filters the scan
 output. `EXPLAIN ANALYZE` shows the scan predicate and `pushdown_rows_pruned`
 for reader pushdown. Filters do not cross LIMIT or aggregates.
 
+The Parquet reader and standalone Apply sample Bloom selectivity on the first
+nonempty batch after delivery and every 16 nonempty batches thereafter. If more
+than half the rows pass, that batch is forwarded unchanged and the next 15
+Bloom checks are skipped. Exact IN sets are always checked. Standalone Apply
+reports the number of skipped batches in `bloom_batches_skipped`.
+
 ## Shuffle Settings
 
 The following session-level keys control Ballista's shuffle behavior. See

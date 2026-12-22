@@ -39,7 +39,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::metrics::{
-    ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -54,6 +54,7 @@ use tokio::{sync::watch, task::JoinHandle};
 use crate::serde::protobuf::RuntimeFilterPayload;
 
 const BLOOM_BYTES: usize = 8192;
+const BLOOM_SAMPLE_INTERVAL: usize = 16;
 const MAX_VALUES: usize = 128;
 const MAX_BOUND_BYTES: usize = 128;
 const VERSION: u32 = 2;
@@ -185,6 +186,33 @@ fn bounded_key(keys: &ArrayRef, row: usize) -> Result<Option<ScalarValue>> {
     }
     let value = ScalarValue::try_from_array(keys, row)?;
     Ok((value.size() <= MAX_BOUND_BYTES).then_some(value))
+}
+
+// One window per probe stream. Skipped batches never evaluate the key.
+#[derive(Default)]
+struct BloomSampler {
+    batch_in_window: usize,
+    bypass: bool,
+    skipped: Count,
+}
+
+impl BloomSampler {
+    fn evaluate(
+        &mut self,
+        probe: impl FnOnce() -> Result<BooleanArray>,
+    ) -> Result<Option<BooleanArray>> {
+        let sample = self.batch_in_window == 0;
+        self.batch_in_window = (self.batch_in_window + 1) % BLOOM_SAMPLE_INTERVAL;
+        if !sample && self.bypass {
+            self.skipped.add(1);
+            return Ok(None);
+        }
+        let mask = probe()?;
+        if sample {
+            self.bypass = mask.true_count() > mask.len() / 2;
+        }
+        Ok((!self.bypass).then_some(mask))
+    }
 }
 
 impl RuntimeFilter {
@@ -736,6 +764,8 @@ impl ExecutionPlan for RuntimeFilterApplyExec {
         let input = self.input.execute(partition, ctx)?;
         let key = self.key.clone();
         let pruned = MetricBuilder::new(&self.metrics).counter("rows_pruned", partition);
+        let mut sampler = None;
+        let metrics = self.metrics.clone();
         let unfiltered = filter.delivery.as_ref().map(|_| {
             MetricBuilder::new(&self.metrics).counter("rows_before_filter", partition)
         });
@@ -747,8 +777,26 @@ impl ExecutionPlan for RuntimeFilterApplyExec {
                 }
                 return Ok(batch);
             };
-            let keys = key.evaluate(&batch)?.into_array(batch.num_rows())?;
-            let keep = probe_mask(&keys, |hash, is_null| filter.contains(hash, is_null))?;
+            if batch.num_rows() == 0 {
+                return Ok(batch);
+            }
+            let probe = || {
+                let keys = key.evaluate(&batch)?.into_array(batch.num_rows())?;
+                probe_mask(&keys, |hash, is_null| filter.contains(hash, is_null))
+            };
+            let keep = if filter.in_values.is_none() {
+                let sampler = sampler.get_or_insert_with(|| BloomSampler {
+                    skipped: MetricBuilder::new(&metrics)
+                        .counter("bloom_batches_skipped", partition),
+                    ..Default::default()
+                });
+                let Some(mask) = sampler.evaluate(probe)? else {
+                    return Ok(batch);
+                };
+                mask
+            } else {
+                probe()?
+            };
             let filtered = filter_record_batch(&batch, &keep)?;
             pruned.add(batch.num_rows() - filtered.num_rows());
             Ok(filtered)
@@ -761,12 +809,14 @@ impl ExecutionPlan for RuntimeFilterApplyExec {
 }
 
 /// A complete distributed Bloom predicate for evaluating decoded scan rows.
-#[derive(Eq)]
 pub struct RuntimeFilterBloomExpr {
     key: Arc<dyn PhysicalExpr>,
     filter_id: u64,
     bloom: Arc<[u8]>,
     has_null: bool,
+    // Parquet remaps the key for each file. Keep that reader's window local
+    // to its expression and out of serialization, hashing and equality.
+    sampler: Mutex<BloomSampler>,
 }
 
 impl RuntimeFilterBloomExpr {
@@ -783,6 +833,7 @@ impl RuntimeFilterBloomExpr {
             filter_id: payload.filter_id,
             bloom: payload.bloom.into(),
             has_null: payload.has_null,
+            sampler: Mutex::default(),
         })
     }
 
@@ -805,6 +856,8 @@ impl std::hash::Hash for RuntimeFilterBloomExpr {
         self.key.hash(state);
     }
 }
+
+impl Eq for RuntimeFilterBloomExpr {}
 
 impl PartialEq for RuntimeFilterBloomExpr {
     fn eq(&self, other: &Self) -> bool {
@@ -841,15 +894,23 @@ impl PhysicalExpr for RuntimeFilterBloomExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        let keys = self.key.evaluate(batch)?.into_array(batch.num_rows())?;
-        let keep = probe_mask(&keys, |hash, is_null| {
-            if is_null {
-                self.has_null
-            } else {
-                bloom_contains(&self.bloom, hash)
-            }
+        if batch.num_rows() == 0 {
+            return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))));
+        }
+        let mask = self.sampler.lock().evaluate(|| {
+            let keys = self.key.evaluate(batch)?.into_array(batch.num_rows())?;
+            probe_mask(&keys, |hash, is_null| {
+                if is_null {
+                    self.has_null
+                } else {
+                    bloom_contains(&self.bloom, hash)
+                }
+            })
         })?;
-        Ok(ColumnarValue::Array(Arc::new(keep)))
+        Ok(match mask {
+            Some(mask) => ColumnarValue::Array(Arc::new(mask)),
+            None => ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))),
+        })
     }
 
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
@@ -865,6 +926,7 @@ impl PhysicalExpr for RuntimeFilterBloomExpr {
             filter_id: self.filter_id,
             bloom: self.bloom.clone(),
             has_null: self.has_null,
+            sampler: Mutex::default(),
         }))
     }
 }
@@ -970,6 +1032,7 @@ impl PendingRuntimeFilterExpr {
                 filter_id: self.filter_id,
                 bloom: filter.bloom.clone().into(),
                 has_null: filter.has_null,
+                sampler: Mutex::default(),
             }))?;
         }
         Ok(())
@@ -1432,7 +1495,21 @@ mod tests {
                         .iter()
                 })
                 .collect();
-            if filter_rows {
+            if distinct_keys > MAX_VALUES {
+                // The late Bloom passes two of three sample rows. The reader must
+                // bypass the following disjoint batch instead of hashing it.
+                assert_eq!(
+                    keys,
+                    [
+                        Some(0),
+                        Some(absent),
+                        None,
+                        Some(absent),
+                        Some(absent),
+                        Some(absent)
+                    ]
+                );
+            } else if filter_rows {
                 assert_eq!(keys, [Some(0), None]);
             } else {
                 assert_eq!(keys, [Some(0), Some(absent), None]);
@@ -1514,6 +1591,60 @@ mod tests {
         assert_eq!(
             result.as_any().downcast_ref::<BooleanArray>().unwrap(),
             &expected
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_filter_bloom_resamples_after_skipping_batches() {
+        let mut filter = RuntimeFilter::default();
+        filter
+            .update(&(Arc::new(Int64Array::from_iter_values(0..256)) as ArrayRef))
+            .unwrap();
+        let payload = filter.to_proto(0).unwrap();
+        assert!(!payload.has_in_set);
+
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, true)]));
+        let batch = |keys: Vec<Option<i64>>| {
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(keys))])
+                .unwrap()
+        };
+        // A weak sample passes through intact. Empty batches do not advance the window.
+        let mut batches = vec![
+            batch(vec![Some(0), Some(1), None]),
+            RecordBatch::new_empty(schema.clone()),
+        ];
+        batches.extend(std::iter::repeat_n(
+            batch(vec![None]),
+            BLOOM_SAMPLE_INTERVAL - 1,
+        ));
+        // Exactly 50% must filter the sample and re-enable the next batch.
+        batches.extend([batch(vec![Some(0), None]), batch(vec![None])]);
+        let scan = MemorySourceConfig::try_new_exec(&[batches], schema, None).unwrap();
+        let apply = RuntimeFilterApplyExec::try_new(
+            scan,
+            0,
+            Arc::new(Column::new("key", 0)),
+            Some(payload),
+        )
+        .unwrap();
+        let result =
+            collect_stream(apply.execute(0, SessionContext::new().task_ctx()).unwrap())
+                .await
+                .unwrap();
+        let rows: Vec<_> = result.iter().map(RecordBatch::num_rows).collect();
+        let mut expected = vec![3, 0];
+        expected.extend(std::iter::repeat_n(1, BLOOM_SAMPLE_INTERVAL - 1));
+        expected.extend([1, 0]);
+        assert_eq!(rows, expected);
+        assert_eq!(
+            apply
+                .metrics()
+                .unwrap()
+                .sum_by_name("bloom_batches_skipped")
+                .unwrap()
+                .as_usize(),
+            BLOOM_SAMPLE_INTERVAL - 1
         );
     }
 
