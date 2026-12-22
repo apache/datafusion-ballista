@@ -24,7 +24,7 @@ use crate::state::cache_registry::{
     BeginOutcome, CacheKey, CompleteOutcome, MaterializedCache,
 };
 use crate::state::execution_graph::{ExecutionGraphBox, TaskDescription};
-use crate::state::session_manager::share_file_statistics_cache;
+use crate::state::session_manager::{share_file_statistics_cache, share_runtime_caches};
 use crate::state::task_manager::JobInfoCache;
 use ballista_core::config::BallistaConfig;
 use ballista_core::error::Result;
@@ -148,11 +148,15 @@ impl BallistaCluster {
             .clone()
             .unwrap_or_else(|| Arc::new(default_config_producer));
 
-        Ok(BallistaCluster::new_memory(
-            scheduler,
-            session_builder,
-            config_producer,
-        ))
+        Ok(Self {
+            cluster_state: Arc::new(InMemoryClusterState::default()),
+            job_state: Arc::new(InMemoryJobState::new(
+                scheduler,
+                share_runtime_caches(session_builder, config.shared_caches.clone()),
+                config_producer,
+            )),
+            cache_state: Arc::new(InMemoryCacheState::default()),
+        })
     }
 
     /// Returns the cluster state backend.
