@@ -153,4 +153,30 @@ mod null_aware {
     async fn not_in_without_null_in_subquery() {
         run_case("without_null", false).await;
     }
+
+    /// A constant on the left of `NOT IN` keeps the plan's schema and rows,
+    /// under both planners. The second case returns rows, so its batches are
+    /// checked even though the first case returns none.
+    #[tokio::test]
+    async fn constant_not_in_keeps_the_plan_schema() {
+        for (t2, expected_rows) in [("(1), (NULL)", 0), ("(3)", 2)] {
+            let sql = format!(
+                "WITH t1(id) AS (VALUES (1), (2)), t2(id) AS (VALUES {t2}) \
+                 SELECT id FROM t1 WHERE 1 NOT IN (SELECT id FROM t2) ORDER BY id"
+            );
+            for adaptive in ["true", "false"] {
+                let label = format!("t2 = {t2}, adaptive = {adaptive}");
+                let ctx = SessionContext::standalone().await.unwrap();
+                set_option(&ctx, "ballista.planner.adaptive.enabled", adaptive).await;
+                let df = ctx.sql(&sql).await.unwrap();
+                let schema = df.schema().inner().clone();
+                let batches = df.collect().await.unwrap();
+                for batch in &batches {
+                    assert_eq!(batch.schema(), schema, "{label}");
+                }
+                let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+                assert_eq!(rows, expected_rows, "{label}");
+            }
+        }
+    }
 }
