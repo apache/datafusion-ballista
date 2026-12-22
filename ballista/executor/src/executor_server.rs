@@ -222,7 +222,6 @@ pub(crate) async fn startup_with_incoming<
     Ok(server)
 }
 
-#[allow(clippy::clone_on_copy)]
 async fn register_executor(
     scheduler: &mut SchedulerGrpcClient<Channel>,
     executor: Arc<Executor>,

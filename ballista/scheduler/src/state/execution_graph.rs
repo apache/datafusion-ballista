@@ -905,12 +905,6 @@ impl ExecutionGraph for StaticExecutionGraph {
             .all(|s| matches!(s, ExecutionStage::Successful(_)))
     }
 
-    // pub fn is_complete(&self) -> bool {
-    //     self.stages
-    //         .values()
-    //         .all(|s| matches!(s, ExecutionStage::Successful(_)))
-    // }
-
     /// Revive the execution graph by converting the resolved stages to running stages
     /// If any stages are converted, return true; else false.
     fn revive(&mut self) -> bool {
@@ -3498,11 +3492,6 @@ mod test {
 
         Ok(())
     }
-
-    // #[tokio::test]
-    // async fn test_shuffle_files_should_cleaned_after_fetch_failure() -> Result<()> {
-    //     todo!()
-    // }
 
     fn wrapped_fetch_failed_task(
         executor_id: &str,
