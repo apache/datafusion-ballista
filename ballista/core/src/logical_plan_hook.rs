@@ -24,7 +24,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
-use datafusion::common::{DFSchemaRef, Result, internal_datafusion_err};
+use datafusion::common::{
+    DFSchema, DFSchemaRef, Result, internal_datafusion_err, plan_err,
+};
 use datafusion::logical_expr::{
     Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore,
 };
@@ -68,6 +70,8 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 ///   [`SessionConfigExt::with_ballista_query_planner`], unless that planner
 ///   delegates to [`BallistaQueryPlanner`] or calls
 ///   [`run_logical_plan_hooks`] itself.
+/// - A query from a Python client. Its planner doesn't run hooks, and the
+///   scheduler doesn't hook the logical plan it's sent.
 /// - A physical plan submitted with [`execute_physical_plan`].
 ///
 /// # Caches
@@ -89,6 +93,12 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 /// runs then read the tables the failed run's hooks chose. The same goes for a
 /// physical plan that is created but never run.
 ///
+/// Because a cache's subplan is hooked apart from the rest of the plan, and only
+/// once, one query can read a table at two versions: if it reads the table both
+/// inside and outside a cache, or in two caches. The versions can differ from
+/// the first run on, and drift further apart as later runs hook only what is
+/// outside the caches.
+///
 /// `EXPLAIN` doesn't build a cache, so it doesn't decide what one keeps. It
 /// shows the subplan a cache keeps, or if there is none yet, hooks the subplan
 /// for its own output only.
@@ -101,8 +111,14 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 ///
 /// # Contract
 ///
-/// The returned plan must have the same schema as `plan`. A client's plan is
-/// already optimized, so a `TableScan` may hold pushed-down filters, a
+/// The returned plan must have the same schema as `plan`: the same columns in
+/// the same order, with the same qualifiers, names and types. Nullability and
+/// metadata may differ. A query whose hook returns any other schema fails, and
+/// a cache doesn't keep such a subplan. A table's schema may have changed since
+/// the query was planned, so a hook that moves a scan to a newer version must
+/// have it return the columns the scan was planned with, or return an error.
+///
+/// A client's plan is already optimized, so a `TableScan` may hold pushed-down filters, a
 /// projection and a fetch, and a filter its source accepted as
 /// [`TableProviderFilterPushDown::Exact`] is applied nowhere else. A hook that
 /// replaces a scan's source must replace it with one that applies them the
@@ -174,7 +190,9 @@ fn run_hooks<'a>(
         let hidden = hide_caches(plan)?;
         let mut plan = hidden.data;
         for hook in hooks {
+            let schema = Arc::clone(plan.schema());
             plan = hook.before_submit(plan, session).await?;
+            check_schema(hook.as_ref(), &schema, plan.schema())?;
         }
         if !hidden.transformed {
             return Ok(plan);
@@ -187,6 +205,49 @@ fn run_hooks<'a>(
         }
         restore_caches(plan)
     })
+}
+
+/// Fails if `hook` returned a plan whose columns differ from those of the plan
+/// it was given in number, order, qualifier, name or type.
+fn check_schema(
+    hook: &dyn LogicalPlanHook,
+    given: &DFSchema,
+    returned: &DFSchema,
+) -> Result<()> {
+    let same = given.fields().len() == returned.fields().len()
+        && given.iter().zip(returned.iter()).all(
+            |((given_qualifier, given), (qualifier, returned))| {
+                given_qualifier == qualifier
+                    && given.name() == returned.name()
+                    && DFSchema::datatype_is_semantically_equal(
+                        given.data_type(),
+                        returned.data_type(),
+                    )
+            },
+        );
+    if same {
+        return Ok(());
+    }
+    plan_err!(
+        "logical plan hook {hook:?} changed the plan's schema from [{}] to [{}]",
+        describe_columns(given),
+        describe_columns(returned)
+    )
+}
+
+/// The qualified name and type of each column in `schema`.
+fn describe_columns(schema: &DFSchema) -> String {
+    schema
+        .iter()
+        .map(|(qualifier, field)| {
+            let name = match qualifier {
+                Some(qualifier) => format!("{qualifier}.{}", field.name()),
+                None => field.name().clone(),
+            };
+            format!("{name}: {}", field.data_type())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Detaches each cache in `plan`, subqueries and other caches' inputs included,
@@ -370,6 +431,62 @@ mod tests {
         }
     }
 
+    /// Returns `plan` from its `on_call`th call, counting from 1, and passes
+    /// every other plan through unchanged.
+    struct ReplaceCall {
+        on_call: usize,
+        plan: LogicalPlan,
+        calls: AtomicUsize,
+    }
+
+    impl ReplaceCall {
+        fn new(on_call: usize, plan: LogicalPlan) -> Self {
+            Self {
+                on_call,
+                plan,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Debug for ReplaceCall {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "ReplaceCall")
+        }
+    }
+
+    #[async_trait]
+    impl LogicalPlanHook for ReplaceCall {
+        async fn before_submit(
+            &self,
+            plan: LogicalPlan,
+            _session: &dyn Session,
+        ) -> Result<LogicalPlan> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(if call == self.on_call {
+                self.plan.clone()
+            } else {
+                plan
+            })
+        }
+    }
+
+    /// Yields once, so that runs polled together interleave.
+    #[derive(Debug)]
+    struct Yield;
+
+    #[async_trait]
+    impl LogicalPlanHook for Yield {
+        async fn before_submit(
+            &self,
+            plan: LogicalPlan,
+            _session: &dyn Session,
+        ) -> Result<LogicalPlan> {
+            tokio::task::yield_now().await;
+            Ok(plan)
+        }
+    }
+
     /// Replaces each `HiddenCache` with an empty relation of the same schema,
     /// so the plan no longer reads the cache.
     #[derive(Debug)]
@@ -489,6 +606,81 @@ mod tests {
             "Execution error: rejected by AlwaysFail"
         );
         assert_eq!(*record.0.lock().unwrap(), Vec::<String>::new());
+    }
+
+    /// A hook must return a plan with the same columns, so one that adds or
+    /// renames a column, or changes its type or qualifier, fails the run.
+    #[tokio::test]
+    async fn should_fail_when_a_hook_changes_the_schema() -> Result<()> {
+        let select =
+            |exprs: Vec<Expr>| LogicalPlanBuilder::empty(true).project(exprs)?.build();
+        for (returned, columns) in [
+            (
+                select(vec![lit(0i64).alias("a"), lit(0i64).alias("b")])?,
+                "a: Int64, b: Int64",
+            ),
+            (select(vec![lit(0i64).alias("b")])?, "b: Int64"),
+            (select(vec![lit(0i32).alias("a")])?, "a: Int32"),
+            (
+                select(vec![lit(0i64).alias_qualified(Some("t"), "a")])?,
+                "t.a: Int64",
+            ),
+        ] {
+            let session = session(vec![Arc::new(ReplaceCall::new(1, returned))]);
+            let plan = select(vec![lit(0i64).alias("a")])?;
+            assert_eq!(
+                hook(&plan, &session).await.unwrap_err().to_string(),
+                format!(
+                    "Error during planning: logical plan hook ReplaceCall changed \
+                     the plan's schema from [a: Int64] to [{columns}]"
+                )
+            );
+        }
+        Ok(())
+    }
+
+    /// A cache doesn't keep a subplan whose schema a hook changed: run 1 hooks
+    /// the plan (1), then fails on the cache's subplan (2). Run 2 hooks the plan
+    /// (3) and the cache's subplan again (4).
+    #[tokio::test]
+    async fn should_not_keep_a_subplan_whose_schema_a_hook_changed() -> Result<()> {
+        let evolved =
+            LogicalPlanBuilder::values(vec![vec![lit(0i64), lit(0i64)]])?.build()?;
+        let session = session(vec![
+            Arc::new(CountCalls::default()),
+            Arc::new(ReplaceCall::new(2, evolved)),
+        ]);
+        let plan = cache("c1", values()?);
+
+        assert_eq!(
+            hook(&plan, &session).await.unwrap_err().to_string(),
+            "Error during planning: logical plan hook ReplaceCall changed the \
+             plan's schema from [column1: Int64] to [column1: Int64, column2: Int64]"
+        );
+        assert_eq!(
+            hook(&plan, &session).await?,
+            "BallistaCacheNode\n  Values: (Int64(4))"
+        );
+        Ok(())
+    }
+
+    /// Two runs that reach a cache at the same time hook its subplan once: the
+    /// second waits for the first.
+    #[tokio::test]
+    async fn should_hook_a_cache_once_for_concurrent_runs() -> Result<()> {
+        let record = Arc::new(Record::default());
+        let session = session(vec![record.clone(), Arc::new(Yield)]);
+        let plan = cache("c1", values()?);
+
+        let (first, second) = tokio::join!(hook(&plan, &session), hook(&plan, &session));
+
+        let expected = "BallistaCacheNode\n  Values: (Int64(0))";
+        assert_eq!([first?, second?], [expected, expected]);
+        assert_eq!(
+            *record.0.lock().unwrap(),
+            ["HiddenCache: c1", "HiddenCache: c1", "Values: (Int64(0))"]
+        );
+        Ok(())
     }
 
     /// The plan is hooked on every run, but the cache's subplan only on the
@@ -638,6 +830,39 @@ mod tests {
              \n  Subquery:\
              \n    BallistaCacheNode\
              \n      Values: (Int64(2))\
+             \n  Values: (Int64(3))"
+        );
+        Ok(())
+    }
+
+    /// `EXPLAIN` doesn't decide what a cache in a subquery keeps either: it
+    /// hooks the plan (1) and the cache's subplan (2) for its own output, so the
+    /// first run hooks both again (3, 4).
+    #[tokio::test]
+    async fn should_not_keep_a_subquerys_cache_hooked_for_explain() -> Result<()> {
+        let session = session(vec![Arc::new(CountCalls::default())]);
+        let plan = LogicalPlanBuilder::from(values()?)
+            .filter(exists(Arc::new(cache("c1", values()?))))?
+            .build()?;
+        let explain = LogicalPlanBuilder::from(plan.clone())
+            .explain(false, false)?
+            .build()?;
+
+        assert_eq!(
+            hook(&explain, &session).await?,
+            "Explain\
+             \n  Filter: EXISTS (<subquery>)\
+             \n    Subquery:\
+             \n      BallistaCacheNode\
+             \n        Values: (Int64(2))\
+             \n    Values: (Int64(1))"
+        );
+        assert_eq!(
+            hook(&plan, &session).await?,
+            "Filter: EXISTS (<subquery>)\
+             \n  Subquery:\
+             \n    BallistaCacheNode\
+             \n      Values: (Int64(4))\
              \n  Values: (Int64(3))"
         );
         Ok(())

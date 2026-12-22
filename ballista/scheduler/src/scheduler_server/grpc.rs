@@ -903,7 +903,8 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
                 let state = session_ctx.state();
                 let plan = from_substrait_plan(&state, &plan).await?;
                 // The plan was planned here, so its hooks run here. A
-                // `Query::LogicalPlan` was hooked by the client that sent it.
+                // `Query::LogicalPlan` was planned by the client that sent it,
+                // so hooking it is left to that client. Python clients don't.
                 let plan = run_logical_plan_hooks(plan, &state).await?;
                 Ok(SubmitPlan::Logical(plan))
             }
@@ -1757,7 +1758,7 @@ mod test {
     }
 
     /// The scheduler hooks a Substrait plan, which it planned itself, but not a
-    /// logical plan, which the client that sent it already hooked.
+    /// logical plan, which is left to the client that planned it.
     #[tokio::test]
     #[cfg(feature = "substrait")]
     async fn should_hook_only_the_plans_the_scheduler_makes() -> Result<(), BallistaError>

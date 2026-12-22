@@ -128,12 +128,23 @@ doesn't build a cache, so it doesn't decide what one keeps: it shows the subplan
 a cache keeps, or if there is none yet, hooks the subplan for its own output
 only.
 
-A hook must return a plan with the same schema. A client's plan is already
-optimized, so a `TableScan` may hold pushed-down filters, a projection and a
-limit, and a filter its source accepted as `Exact` isn't applied anywhere else.
-A hook that swaps a scan's source must use one that applies them the same way,
-or the query returns wrong rows. An error from a hook fails the query with that
-error.
+Because a cache's subplan is hooked apart from the rest of the plan, and only
+once, one query can read a table at two versions: if it reads the table both
+inside and outside a cache, or in two caches. The versions can differ from the
+first run on, and drift further apart as later runs hook only what is outside
+the caches.
+
+A hook must return a plan with the same schema: the same columns in the same
+order, with the same qualifiers, names and types. Otherwise the query fails, and
+a cache doesn't keep the subplan. A table's schema may have changed since the
+query was planned, so a hook that moves a scan to a newer version must have it
+return the columns the scan was planned with, or return an error.
+
+A client's plan is already optimized, so a `TableScan` may hold pushed-down
+filters, a projection and a limit, and a filter its source accepted as `Exact`
+isn't applied anywhere else. A hook that swaps a scan's source must use one that
+applies them the same way, or the query returns wrong rows. An error from a hook
+fails the query with that error.
 
 A plan may hold subqueries in its expressions, such as `IN`, `EXISTS` or a
 scalar subquery. A Flight SQL plan isn't optimized yet, so it keeps every one,
@@ -146,7 +157,9 @@ Hooks don't run for plans the client or the scheduler runs itself, such as
 whose query planner is replaced with `with_ballista_query_planner` (unless that
 planner delegates to `BallistaQueryPlanner`, or calls
 `ballista_core::logical_plan_hook::run_logical_plan_hooks` on the plans it
-submits), or for a physical plan submitted with `execute_physical_plan`.
+submits), or for a physical plan submitted with `execute_physical_plan`. They
+don't run for queries from a Python client either: its planner doesn't run them,
+and the scheduler doesn't hook the logical plan it's sent.
 
 ## Example: Custom Object Store Integration
 
