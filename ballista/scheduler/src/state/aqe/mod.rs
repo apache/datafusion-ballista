@@ -1687,7 +1687,7 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
         let job_id = self.job_id.clone();
         let session_id = self.session_id.clone();
 
-        let ready_id = self.find_running_stage_id(&[]);
+        let ready_id = crate::state::execution_graph::lowest_ready_stage_id(&self.stages);
         if let Some(id) = ready_id {
             self.prepare_runtime_filters(id);
         }
