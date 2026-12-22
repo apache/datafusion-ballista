@@ -128,7 +128,7 @@ impl DistributedExchangeRule {
         {
             let input = sort_preserving_merge.input();
             if !is_stage_boundary(input)
-                && !matches!(nearest_exchange_status(input), ExchangeStatus::Unresolved)
+                && matches!(nearest_exchange_status(input), ExchangeStatus::Absent)
             {
                 let exchange_exec = ExchangeExec::new(
                     input.clone(),
