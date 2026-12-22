@@ -175,6 +175,12 @@ pub const BALLISTA_SEMI_JOIN_PUSHDOWN: &str = "ballista.optimizer.semi_join_push
 /// Enabled by default.
 pub const BALLISTA_SEMI_JOIN_REDUCTION: &str = "ballista.optimizer.semi_join_reduction";
 
+/// Configuration key controlling whether the scheduler prunes the partitions
+/// of a table joined on its partition column with a small filtered dimension,
+/// using the dimension's key values. Enabled by default.
+pub const BALLISTA_DYNAMIC_PARTITION_PRUNING: &str =
+    "ballista.optimizer.dynamic_partition_pruning";
+
 /// Configuration key controlling whether scan files are pruned by statistics
 /// during planning and the surviving files are spread evenly over the scan's
 /// file groups. Enabled by default; set to `false` to leave file groups as
@@ -485,6 +491,16 @@ static CONFIG_ENTRIES: LazyLock<HashMap<String, ConfigEntry>> = LazyLock::new(||
                          estimated at no more than ballista.optimizer.broadcast_join_threshold_rows \
                          rows are used (0 disables the reduction). Set to false to apply such \
                          filters only at the join that names them.".to_string(),
+                         DataType::Boolean,
+                         Some("true".to_string())),
+        ConfigEntry::new(BALLISTA_DYNAMIC_PARTITION_PRUNING.to_string(),
+                         "For a join of a table's Hive partition column with the key of a \
+                         filtered dimension table (such as date_dim filtered by year), reads the \
+                         dimension's key values while planning and filters the partition column \
+                         by them, so only the matching partitions are listed and scanned, like \
+                         Spark's dynamic partition pruning. Only dimensions estimated at no more \
+                         than ballista.optimizer.broadcast_join_threshold_rows rows are read, on \
+                         the scheduler.".to_string(),
                          DataType::Boolean,
                          Some("true".to_string())),
         ConfigEntry::new(BALLISTA_BALANCE_SCAN_FILE_GROUPS.to_string(),
@@ -1124,6 +1140,12 @@ impl BallistaConfig {
     /// add a semi join below the joins between the dimension and its key's table.
     pub fn semi_join_reduction_enabled(&self) -> bool {
         self.get_bool_setting(BALLISTA_SEMI_JOIN_REDUCTION)
+    }
+
+    /// Whether joins of a partition column with a small filtered dimension
+    /// prune the partitions by the dimension's key values while planning.
+    pub fn dynamic_partition_pruning_enabled(&self) -> bool {
+        self.get_bool_setting(BALLISTA_DYNAMIC_PARTITION_PRUNING)
     }
 
     /// Whether scan files are pruned by statistics during planning and the

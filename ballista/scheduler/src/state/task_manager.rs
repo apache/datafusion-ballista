@@ -308,15 +308,26 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         let pipelined = session_config.ballista_execution_mode()?
             == ballista_core::config::ExecutionMode::Pipelined;
 
-        // Semi join reduction needs the size of each candidate dimension, so it
-        // runs here, before planning, rather than as an optimizer rule.
+        // Dynamic partition pruning reads small dimensions, and semi join
+        // reduction needs the size of each candidate dimension, so they run
+        // here, before planning, rather than as optimizer rules.
         let reduced_plan;
         let plan = match plan {
             SubmitPlan::Logical(logical_plan) => {
+                let start = std::time::Instant::now();
+                let pruned = ballista_core::optimizer::apply_dynamic_partition_pruning(
+                    &session_state,
+                    logical_plan,
+                )
+                .await?;
+                debug!(
+                    "Job [{job_id}] dynamic partition pruning took {:?}",
+                    start.elapsed()
+                );
                 reduced_plan = SubmitPlan::Logical(
                     ballista_core::optimizer::apply_semi_join_reduction(
                         &session_state,
-                        logical_plan,
+                        &pruned,
                     )
                     .await?,
                 );
