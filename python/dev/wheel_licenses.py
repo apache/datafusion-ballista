@@ -58,39 +58,52 @@ def write_licenses(report, output_dir):
                 elif filename.startswith("COPYRIGHT"):
                     supplemental[path.read_text(encoding="utf-8")].add(name)
 
+    licenses = defaultdict(lambda: defaultdict(set))
+    for license in report["licenses"]:
+        crates = [
+            entry["crate"]
+            for entry in license["used_by"]
+            if entry["crate"]["source"] is not None
+        ]
+        if not crates:
+            continue
+        license_id = license["id"]
+        licenses[license["text"].rstrip()][license_id].update(
+            crate_name(crate) for crate in crates
+        )
+        # A generic SPDX text does not carry the crate's copyright. Include
+        # the original as supplemental attribution, not as a replacement:
+        # an unsuffixed LICENSE may cover a different license in a dual grant.
+        if not license.get("source_path") and license_id != "Apache-2.0":
+            for crate in crates:
+                crate_dir = Path(crate["manifest_path"]).parent
+                original = next(
+                    (
+                        crate_dir / filename
+                        for filename in ("LICENSE", "LICENSE.txt", "LICENSE.md")
+                        if (crate_dir / filename).is_file()
+                    ),
+                    None,
+                )
+                if original is None:
+                    raise ValueError(
+                        f"No original license found for {crate_name(crate)}"
+                    )
+                supplemental[original.read_text(encoding="utf-8").rstrip()].add(
+                    crate_name(crate)
+                )
+
+    for text, names in supplemental.items():
+        licenses[text.rstrip()]["Additional attribution"].update(names)
+
     with (output_dir / "LICENSE.txt").open("w", encoding="utf-8") as file:
         file.write((PYTHON_ROOT / "LICENSE.txt").read_text(encoding="utf-8"))
-        for license in report["licenses"]:
-            crates = [entry["crate"] for entry in license["used_by"]]
-            names = ", ".join(sorted(crate_name(crate) for crate in crates))
-            # cargo-about may synthesize a generic SPDX text when it cannot
-            # identify a composite license. Use the original file instead,
-            # so the copyright notices are not lost.
-            if not license.get("source_path") and license["id"] != "Apache-2.0":
-                for crate in crates:
-                    crate_dir = Path(crate["manifest_path"]).parent
-                    original = next(
-                        (
-                            crate_dir / filename
-                            for filename in ("LICENSE", "LICENSE.txt", "LICENSE.md")
-                            if (crate_dir / filename).is_file()
-                        ),
-                        None,
-                    )
-                    if original is None:
-                        raise ValueError(
-                            f"No original license found for {crate_name(crate)}"
-                        )
-                    supplemental[original.read_text(encoding="utf-8")].add(
-                        crate_name(crate)
-                    )
-            else:
-                append_text(file, f"{license['id']}: {names}", license["text"])
-
-        for text, names in sorted(supplemental.items()):
-            append_text(
-                file, "Additional attribution: " + ", ".join(sorted(names)), text
+        for text, attribution in sorted(licenses.items()):
+            title = "; ".join(
+                f"{label}: {', '.join(sorted(names))}"
+                for label, names in sorted(attribution.items())
             )
+            append_text(file, title, text)
 
     with (output_dir / "NOTICE.txt").open("w", encoding="utf-8") as file:
         file.write((PYTHON_ROOT / "NOTICE.txt").read_text(encoding="utf-8"))
