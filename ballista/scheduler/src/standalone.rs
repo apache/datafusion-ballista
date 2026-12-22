@@ -31,7 +31,7 @@ use ballista_core::{
     serde::protobuf::scheduler_grpc_server::SchedulerGrpcServer,
 };
 use datafusion::DATAFUSION_VERSION;
-use datafusion::execution::SessionState;
+use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::prelude::SessionConfig;
 use datafusion_proto::protobuf::LogicalPlanNode;
 use datafusion_proto::protobuf::PhysicalPlanNode;
@@ -57,6 +57,9 @@ pub async fn new_standalone_scheduler() -> Result<SocketAddr> {
 /// Creates a standalone scheduler from an existing session state.
 ///
 /// Uses the session state's configuration and codecs to create the scheduler.
+/// Each query gets a session built from this state with the query's
+/// configuration, so settings changed with `SET` reach the scheduler and
+/// executors.
 pub async fn new_standalone_scheduler_from_state(
     session_state: &SessionState,
 ) -> Result<SocketAddr> {
@@ -65,7 +68,23 @@ pub async fn new_standalone_scheduler_from_state(
     let codec = BallistaCodec::new(logical, physical);
     let session_config = session_state.config().clone();
     let session_state = session_state.clone();
-    let session_builder = Arc::new(move |_: SessionConfig| Ok(session_state.clone()));
+    let session_builder = Arc::new(move |config: SessionConfig| {
+        // The state already has its catalogs. Creating the default one again
+        // would replace it in the shared catalog list and drop its tables.
+        let create_default = config.options().catalog.create_default_catalog_and_schema;
+        let mut state = SessionStateBuilder::new_from_existing(session_state.clone())
+            .with_config(config.set_bool(
+                "datafusion.catalog.create_default_catalog_and_schema",
+                false,
+            ))
+            .build();
+        state
+            .config_mut()
+            .options_mut()
+            .catalog
+            .create_default_catalog_and_schema = create_default;
+        Ok(state)
+    });
     let config_producer = Arc::new(move || session_config.clone());
 
     new_standalone_scheduler_with_builder(session_builder, config_producer, codec).await
