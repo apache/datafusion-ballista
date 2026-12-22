@@ -1045,14 +1045,18 @@ class FailedTask(_message.Message):
     def __init__(self, error: _Optional[str] = ..., retryable: _Optional[bool] = ..., count_to_failures: _Optional[bool] = ..., execution_error: _Optional[_Union[ExecutionError, _Mapping]] = ..., fetch_partition_error: _Optional[_Union[FetchPartitionError, _Mapping]] = ..., io_error: _Optional[_Union[IOError, _Mapping]] = ..., executor_lost: _Optional[_Union[ExecutorLost, _Mapping]] = ..., result_lost: _Optional[_Union[ResultLost, _Mapping]] = ..., task_killed: _Optional[_Union[TaskKilled, _Mapping]] = ...) -> None: ...
 
 class TaskColumnStats(_message.Message):
-    __slots__ = ("column", "null_count", "sketches")
+    __slots__ = ("column", "null_count", "sketches", "min_value", "max_value")
     COLUMN_FIELD_NUMBER: _ClassVar[int]
     NULL_COUNT_FIELD_NUMBER: _ClassVar[int]
     SKETCHES_FIELD_NUMBER: _ClassVar[int]
+    MIN_VALUE_FIELD_NUMBER: _ClassVar[int]
+    MAX_VALUE_FIELD_NUMBER: _ClassVar[int]
     column: int
     null_count: int
     sketches: _containers.RepeatedCompositeFieldContainer[ColumnSketch]
-    def __init__(self, column: _Optional[int] = ..., null_count: _Optional[int] = ..., sketches: _Optional[_Iterable[_Union[ColumnSketch, _Mapping]]] = ...) -> None: ...
+    min_value: _datafusion_common_pb2.ScalarValue
+    max_value: _datafusion_common_pb2.ScalarValue
+    def __init__(self, column: _Optional[int] = ..., null_count: _Optional[int] = ..., sketches: _Optional[_Iterable[_Union[ColumnSketch, _Mapping]]] = ..., min_value: _Optional[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]] = ..., max_value: _Optional[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]] = ...) -> None: ...
 
 class ColumnSketch(_message.Message):
     __slots__ = ("type", "data")

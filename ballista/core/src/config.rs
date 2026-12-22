@@ -191,7 +191,8 @@ pub const BALLISTA_RUNTIME_FILTER_ENABLED: &str =
 /// downstream tasks more than from preserved parallelism.
 pub const BALLISTA_COALESCE_ENABLED: &str = "ballista.planner.coalesce.enabled";
 /// Configuration key to enable AQE propagate empty exec rule.
-/// This could benefit the workload by injecting EmptyExec in the plan (i.e during joins)
+/// Injects EmptyExec where an input is known to be empty, or where an inner or
+/// semi join can't match because the key ranges of its input shuffles don't overlap.
 pub const BALLISTA_PROPAGATE_EMPTY_ENABLED: &str =
     "ballista.planner.propagate_empty.enabled";
 /// Configuration key to enable the AQE `ParallelWindowRule`, which rewrites
