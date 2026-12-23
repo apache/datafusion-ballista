@@ -49,6 +49,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 #[cfg(feature = "substrait")]
 use {
+    ballista_core::logical_plan_hook::run_logical_plan_hooks,
     datafusion_substrait::logical_plan::consumer::from_substrait_plan,
     datafusion_substrait::serializer::deserialize_bytes,
 };
@@ -899,11 +900,13 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
             Query::SubstraitPlan(bytes) => {
                 let plan = deserialize_bytes(&bytes).map_err(|e| BallistaError::DataFusionError(e.into()))?;
 
-                let ctx = session_ctx.clone();
-                from_substrait_plan(&ctx.state(), &plan)
-                    .await
-                    .map(SubmitPlan::Logical)
-                    .map_err(|e| e.into())
+                let state = session_ctx.state();
+                let plan = from_substrait_plan(&state, &plan).await?;
+                // The plan was planned here, so its hooks run here. A
+                // `Query::LogicalPlan` was planned by the client that sent it,
+                // so hooking it is left to that client. Python clients don't.
+                let plan = run_logical_plan_hooks(plan, &state).await?;
+                Ok(SubmitPlan::Logical(plan))
             }
         }
     }
@@ -1040,9 +1043,15 @@ mod test {
 
     #[cfg(feature = "substrait")]
     use {
+        crate::cluster::BallistaCluster,
+        crate::scheduler_server::event::SubmitPlan,
+        ballista_core::extension::SessionConfigExt,
+        ballista_core::test_utils::logical_plan_hook::RemoveAllRows,
+        ballista_core::utils::{default_config_producer, default_session_builder},
         ballista_core::version::insert_version_header,
         datafusion::prelude::SessionConfig,
         datafusion_substrait::serializer::serialize_bytes,
+        std::sync::Arc,
     };
 
     use crate::config::SchedulerConfig;
@@ -1746,6 +1755,45 @@ mod test {
             .result
             .expect("Received error response");
 
+        Ok(())
+    }
+
+    /// The scheduler hooks a Substrait plan, which it planned itself, but not a
+    /// logical plan, which is left to the client that planned it.
+    #[tokio::test]
+    #[cfg(feature = "substrait")]
+    async fn should_hook_only_the_plans_the_scheduler_makes() -> Result<(), BallistaError>
+    {
+        let config = default_config_producer()
+            .with_ballista_logical_plan_hook(Arc::new(RemoveAllRows));
+        let cluster = BallistaCluster::new_memory(
+            "localhost:50050",
+            Arc::new(default_session_builder),
+            Arc::new(move || config.clone()),
+        );
+        let scheduler =
+            test_scheduler_server(cluster, SchedulerConfig::default()).await?;
+        let (_, ctx) = scheduler.create_context(&[], "session".to_string()).await?;
+
+        let substrait = serialize_bytes("SELECT 1", &SessionContext::new()).await?;
+        for (query, expected) in [
+            (
+                Query::SubstraitPlan(substrait),
+                "Filter: Boolean(false)\
+                 \n  Projection: Int64(1)\
+                 \n    EmptyRelation: rows=1",
+            ),
+            (
+                Query::LogicalPlan(select_one().await),
+                "Projection: Int64(1)\n  EmptyRelation: rows=1",
+            ),
+        ] {
+            let SubmitPlan::Logical(plan) = scheduler.parse_plan(query, &ctx).await?
+            else {
+                panic!("expected a logical plan");
+            };
+            assert_eq!(plan.display_indent().to_string(), expected);
+        }
         Ok(())
     }
 }

@@ -30,6 +30,7 @@ new configuration extensions, object stores, logical and physical codecs ...
 - `logical codec` - overrides `LogicalCodec`
 - `physical codec` - overrides `PhysicalCodec`
 - `partition sliceable resolver` - lets the scheduler restrict `ExecutionPlan` nodes of your own to the partitions of a task, see [Custom Physical Plan Nodes](#custom-physical-plan-nodes)
+- `logical plan hook` - rewrites a query's logical plan each time it's submitted, see [Rewriting the Logical Plan When a Query Runs](#rewriting-the-logical-plan-when-a-query-runs)
 
 Ballista executor can be configured using `ExecutorProcessConfig` which supports overriding `function registry`,`runtime producer`, `config producer`, `logical codec`, `physical codec`.
 
@@ -63,6 +64,121 @@ name, so only the first codec can encode a function. DataFusion's
 `ComposedPhysicalExtensionCodec` also doesn't route custom physical expressions,
 window functions or higher-order functions to its codecs. Table scans, such as
 Iceberg's, need neither.
+
+## Rewriting the Logical Plan When a Query Runs
+
+Some decisions belong to each run of a query rather than to its planning, such
+as which version of a table to read. DataFusion makes that one in
+`TableProvider::scan`, but a Ballista client never calls `scan`, and the scheduler
+may physically plan a job more than once. A `LogicalPlanHook` from
+`ballista_core::logical_plan_hook` is the place for it. This one makes each run
+read the version of a table that its catalog serves at that time:
+
+```rust
+#[derive(Debug)]
+struct ReadLatest {
+    schema: Arc<dyn SchemaProvider>,
+    table: String,
+}
+
+#[async_trait]
+impl LogicalPlanHook for ReadLatest {
+    async fn before_submit(
+        &self,
+        plan: LogicalPlan,
+        _session: &dyn Session,
+    ) -> Result<LogicalPlan> {
+        let Some(latest) = self.schema.table(&self.table).await? else {
+            return plan_err!("table {} no longer exists", self.table);
+        };
+        let latest = provider_as_source(latest);
+        let schema = latest.schema();
+        let plan = plan.transform_up_with_subqueries(|node| {
+            Ok(match node {
+                LogicalPlan::TableScan(mut scan)
+                    if scan.table_name.table() == self.table =>
+                {
+                    // The projection holds positions in the old source's schema,
+                    // so look its columns up by name in the new one.
+                    let columns = scan.projected_schema.fields().iter();
+                    scan.projection = Some(
+                        columns
+                            .map(|field| schema.index_of(field.name()))
+                            .collect::<Result<_, _>>()?,
+                    );
+                    scan.source = Arc::clone(&latest);
+                    Transformed::yes(LogicalPlan::TableScan(scan))
+                }
+                node => Transformed::no(node),
+            })
+        })?;
+        Ok(plan.data)
+    }
+}
+```
+
+### When Hooks Run
+
+A hook runs once each time a query is submitted, on the node that planned it. A
+reused `DataFrame` or Flight SQL prepared statement runs it again on every run.
+Hooks run in the order they were added.
+
+- For a client, add the hook to the configuration of the session state the
+  context is built from, with `SessionConfig::with_ballista_logical_plan_hook`. It
+  runs after DataFusion has optimized the plan.
+- For Flight SQL queries and Substrait plans, which the scheduler plans, add the
+  hook to the scheduler's sessions with
+  `SchedulerConfig::with_override_config_producer` or
+  `with_override_session_builder`. It runs before the scheduler optimizes the
+  plan.
+
+For `EXPLAIN` and `EXPLAIN ANALYZE`, a hook is given the query being explained,
+so the output describes the plan it returns.
+
+Hooks don't run for:
+
+- Statements the client or the scheduler runs itself, such as `SHOW`, `SET`, DDL
+  or a query of `information_schema` alone. The query in a client's
+  `CREATE TABLE AS` is hooked, as it runs on the cluster.
+- Queries from a Python client.
+- A session whose query planner is replaced with `with_ballista_query_planner`,
+  unless that planner delegates to `BallistaQueryPlanner` or calls
+  `run_logical_plan_hooks` itself.
+- A physical plan submitted with `execute_physical_plan`.
+
+### What a Hook Must Return
+
+- **The same schema.** The plan must have the same columns in the same order, with
+  the same qualifiers, names and logical types, and each scan must read the
+  columns it was planned with. Otherwise the query fails. If a newer version of a
+  table no longer has those columns, return an error.
+- **The same rows from a scan's filters and limit.** A client's plan is already
+  optimized, so a scan may hold pushed-down filters and a limit, and a filter its
+  source accepted as `Exact` isn't applied anywhere else. A new source must apply
+  them the same way, or the query returns wrong rows without an error.
+- **Rewritten subqueries.** A plan may hold subqueries in its expressions, such as
+  `IN`, `EXISTS` or a scalar subquery. `transform` and `apply` don't look inside
+  them, so use methods such as `transform_up_with_subqueries`.
+
+An error from a hook fails the query. An error about the plan a hook returned shows
+the hook with `Debug`, so keep its `Debug` output short and free of secrets.
+
+### Hooks and Cached DataFrames
+
+By default `DataFrame::cache()` does nothing, so a cached frame is hooked on every
+run like any other. With `ballista.cache.noop` set to `false`, a cache is computed
+once and then reused, so it is hooked once too: the first run that reaches it hooks
+its subplan, and the cache keeps the result. If the cache's data is lost, it is
+rebuilt from the kept subplan, so it reads the same tables as before.
+
+- Later runs hook only what is outside the cache, and see an empty relation in place
+  of its subplan. A table read both inside and outside a cache, or in caches first
+  reached by different runs, can be read at different versions.
+- The subplan is kept as soon as the hooks succeed, even if the run then fails or
+  never reaches the scheduler. A retry builds the cache from the versions the first
+  attempt chose, however much later it runs.
+- To read newer versions, call `cache()` on the original `DataFrame` again.
+- `EXPLAIN` doesn't build a cache, so it doesn't decide what one keeps.
 
 ## Example: Custom Object Store Integration
 

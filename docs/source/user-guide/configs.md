@@ -72,9 +72,21 @@ fn with_ballista_query_planner(
     self,
     planner: Arc<dyn QueryPlanner + Send + Sync + 'static>,
 ) -> SessionConfig;
+
+/// Adds a hook that rewrites each query's logical plan when it's submitted,
+/// after the hooks already added. See [LogicalPlanHook].
+fn with_ballista_logical_plan_hook(
+    self,
+    hook: Arc<dyn LogicalPlanHook>,
+) -> SessionConfig;
 ```
 
 which could be used to change default ballista behavior.
+
+See
+[Rewriting the Logical Plan When a Query Runs](extending-components.md#rewriting-the-logical-plan-when-a-query-runs)
+for how to write a `LogicalPlanHook`, and where to add it for Flight SQL and
+Substrait.
 
 If information schema is enabled all configuration parameters could be retrieved or set using SQL;
 
