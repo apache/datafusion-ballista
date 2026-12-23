@@ -241,6 +241,8 @@ pub struct RunningStage {
     pub task_failure_numbers: Vec<usize>,
     /// Combined metrics of the already finished tasks in the stage, If it is None, no task is finished yet.
     pub stage_metrics: Option<Vec<MetricsSet>>,
+    /// The partitions that `stage_metrics` may hold metrics for.
+    stage_metrics_partitions: HashSet<usize>,
     /// How many operator metrics sets `plan` has, which is how many a task
     /// of this stage reports. A task that reports a different number ran a
     /// plan of a different shape and its metrics can't be merged.
@@ -709,6 +711,7 @@ impl RunningStage {
             task_infos: Vec::new(),
             task_failure_numbers: vec![0; partitions],
             stage_metrics: None,
+            stage_metrics_partitions: HashSet::new(),
             plan_metrics_len: collect_plan_metrics(plan.as_ref()).len(),
             skipped_metrics_warned: false,
             plan,
@@ -1079,6 +1082,11 @@ impl RunningStage {
     /// skipped with an error. The check is against the stage plan, not
     /// against the first task to report, so the tasks that match the plan
     /// always merge.
+    ///
+    /// A report for partitions the stage has no metrics for only adds the
+    /// task's metrics, so an update costs the same however many tasks reported
+    /// before it. A report for partitions that have some, as a retried task's
+    /// does, replaces them.
     pub fn update_task_metrics(
         &mut self,
         task_id: usize,
@@ -1103,13 +1111,25 @@ impl RunningStage {
         let global_partitions =
             self.task_infos[task_id].global_input_partition_ids.clone();
 
-        let new_metrics_set = if let Some(combined_metrics) = &mut self.stage_metrics {
-            let metrics_values_array = metrics
-                .into_iter()
-                .map(|ms| Self::metrics_set_from_task_metrics(ms, &global_partitions))
-                .collect::<Result<Vec<_>>>()?;
+        let metrics_values_array = metrics
+            .into_iter()
+            .map(|ms| Self::metrics_set_from_task_metrics(ms, &global_partitions))
+            .collect::<Result<Vec<_>>>()?;
 
-            combined_metrics
+        let replaces_nothing = !global_partitions
+            .iter()
+            .any(|p| self.stage_metrics_partitions.contains(p));
+        let combined_metrics = self
+            .stage_metrics
+            .get_or_insert_with(|| vec![MetricsSet::new(); metrics_values_array.len()]);
+        if replaces_nothing {
+            for (existing, new_task_metrics) in
+                combined_metrics.iter_mut().zip(metrics_values_array)
+            {
+                existing.extend(new_task_metrics);
+            }
+        } else {
+            *combined_metrics = combined_metrics
                 .iter_mut()
                 .zip(metrics_values_array)
                 .map(|(existing_metrics, new_task_metrics)| {
@@ -1119,14 +1139,9 @@ impl RunningStage {
                         &global_partitions,
                     )
                 })
-                .collect()
-        } else {
-            metrics
-                .into_iter()
-                .map(|ms| Self::metrics_set_from_task_metrics(ms, &global_partitions))
-                .collect::<Result<Vec<_>>>()?
-        };
-        self.stage_metrics = Some(new_metrics_set);
+                .collect();
+        }
+        self.stage_metrics_partitions.extend(global_partitions);
 
         Ok(())
     }
@@ -1427,6 +1442,7 @@ impl SuccessfulStage {
             // It is Ok to forget the previous task failure attempts
             task_failure_numbers: vec![0; self.partitions],
             stage_metrics,
+            stage_metrics_partitions: (0..self.partitions).collect(),
             plan_metrics_len: collect_plan_metrics(self.plan.as_ref()).len(),
             skipped_metrics_warned: false,
             session_config: self.session_config.clone(),
@@ -1788,6 +1804,7 @@ mod tests {
         ColumnSketch, OperatorMetric, SuccessfulTask, TaskColumnStats, TaskStatus,
         operator_metric, task_status,
     };
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::prelude::SessionConfig;
     use std::collections::HashMap;
@@ -1796,14 +1813,17 @@ mod tests {
     /// one operator with metrics, like the stage plans the planner builds.
     fn make_running_stage(partitions: usize) -> RunningStage {
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
+        make_running_stage_over(Arc::new(EmptyExec::new(schema)), partitions)
+    }
+
+    /// A stage whose plan is a shuffle writer over `input`.
+    fn make_running_stage_over(
+        input: Arc<dyn ExecutionPlan>,
+        partitions: usize,
+    ) -> RunningStage {
         let plan: Arc<dyn ExecutionPlan> = Arc::new(
-            ShuffleWriterExec::try_new(
-                JobId::new("test-job"),
-                1,
-                Arc::new(EmptyExec::new(schema)),
-                String::new(),
-            )
-            .unwrap(),
+            ShuffleWriterExec::try_new(JobId::new("test-job"), 1, input, String::new())
+                .unwrap(),
         );
         RunningStage::new(
             1,
@@ -1865,6 +1885,48 @@ mod tests {
                 },
             ],
         }
+    }
+
+    /// An `OperatorMetricsSet` with an `OutputRows` metric for each
+    /// `(local partition, rows)` pair.
+    fn make_output_rows_metrics(rows: &[(u32, u64)]) -> OperatorMetricsSet {
+        OperatorMetricsSet {
+            metrics: rows
+                .iter()
+                .map(|&(local_partition, output_rows)| OperatorMetric {
+                    metric: Some(operator_metric::Metric::OutputRows(output_rows)),
+                    partition: Some(local_partition),
+                })
+                .collect(),
+        }
+    }
+
+    /// The `OutputRows` metrics of `metrics` as `(partition, rows)` pairs, in
+    /// partition order.
+    fn output_rows_by_partition(metrics: &MetricsSet) -> Vec<(Option<usize>, usize)> {
+        let mut output_rows: Vec<_> = metrics
+            .iter()
+            .filter_map(|metric| match metric.value() {
+                MetricValue::OutputRows(value) => {
+                    Some((metric.partition(), value.value()))
+                }
+                _ => None,
+            })
+            .collect();
+        output_rows.sort();
+        output_rows
+    }
+
+    /// Reports `sets` for the first operators of the stage's plan and empty
+    /// sets for the rest, so a test only gives the metrics it looks at.
+    fn report_task_metrics(
+        stage: &mut RunningStage,
+        task_id: usize,
+        mut sets: Vec<OperatorMetricsSet>,
+    ) {
+        assert!(sets.len() <= stage.plan_metrics_len);
+        sets.resize_with(stage.plan_metrics_len, OperatorMetricsSet::default);
+        stage.update_task_metrics(task_id, sets).unwrap();
     }
 
     /// Push one Running task_info covering the given partitions onto the
@@ -2461,6 +2523,126 @@ mod tests {
         // per-partition lie called out in the TODO.
         let aggregated = operator_metrics.aggregate_by_name();
         assert_eq!(aggregated.output_rows(), Some(2000));
+    }
+
+    /// A first report is added to the merged sets, one set per operator.
+    /// Rebuilding them allocates a new `Vec`, so an unchanged address shows
+    /// they were extended in place.
+    #[test]
+    fn test_update_task_metrics_adds_first_reports_without_rebuilding() {
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
+        let input = Arc::new(CoalescePartitionsExec::new(Arc::new(EmptyExec::new(
+            schema,
+        ))));
+        let mut stage = make_running_stage_over(input, 3);
+        for task_id in 0..3 {
+            append_running_task(&mut stage, task_id, "executor-1", vec![task_id]);
+        }
+
+        report_task_metrics(
+            &mut stage,
+            0,
+            vec![
+                make_output_rows_metrics(&[(0, 10)]),
+                make_output_rows_metrics(&[(0, 100)]),
+            ],
+        );
+        let merged_sets = stage.stage_metrics.as_ref().unwrap().as_ptr();
+
+        for (task_id, writer_rows, coalesce_rows) in [(1, 20, 200), (2, 30, 300)] {
+            report_task_metrics(
+                &mut stage,
+                task_id,
+                vec![
+                    make_output_rows_metrics(&[(0, writer_rows)]),
+                    make_output_rows_metrics(&[(0, coalesce_rows)]),
+                ],
+            );
+        }
+
+        let metrics = stage.stage_metrics.as_ref().unwrap();
+        assert_eq!(
+            metrics.as_ptr(),
+            merged_sets,
+            "the merged sets were rebuilt"
+        );
+        assert_eq!(
+            output_rows_by_partition(&metrics[0]),
+            vec![(Some(0), 10), (Some(1), 20), (Some(2), 30)]
+        );
+        assert_eq!(
+            output_rows_by_partition(&metrics[1]),
+            vec![(Some(0), 100), (Some(1), 200), (Some(2), 300)]
+        );
+    }
+
+    /// A retry can cover partitions that reported before and ones that did not.
+    /// Only the first kind are replaced.
+    #[test]
+    fn test_update_task_metrics_replaces_the_partitions_a_retry_reports_again() {
+        let mut stage = make_running_stage(4);
+        // Each task after the first covers the last partition of the one before.
+        append_running_task(&mut stage, 0, "executor-1", vec![0, 1]);
+        append_running_task(&mut stage, 1, "executor-1", vec![1, 2]);
+        append_running_task(&mut stage, 2, "executor-1", vec![2, 3]);
+        append_running_task(&mut stage, 3, "executor-1", vec![3]);
+
+        for (task_id, rows) in [
+            (0, vec![(0, 10), (1, 11)]),
+            (1, vec![(0, 21), (1, 22)]),
+            (2, vec![(0, 32), (1, 33)]),
+            (3, vec![(0, 43)]),
+        ] {
+            report_task_metrics(
+                &mut stage,
+                task_id,
+                vec![make_output_rows_metrics(&rows)],
+            );
+        }
+
+        assert_eq!(
+            output_rows_by_partition(&stage.stage_metrics.as_ref().unwrap()[0]),
+            vec![(Some(0), 10), (Some(1), 21), (Some(2), 32), (Some(3), 43)]
+        );
+    }
+
+    /// After a rollback from successful, a task that runs a lost partition
+    /// again replaces that partition's metrics.
+    #[test]
+    fn test_update_task_metrics_after_a_rollback_replaces_the_earlier_metrics() {
+        let mut stage = make_running_stage(2);
+        append_running_task(&mut stage, 0, "executor-1", vec![0]);
+        append_running_task(&mut stage, 1, "executor-2", vec![1]);
+        report_task_metrics(&mut stage, 0, vec![make_output_rows_metrics(&[(0, 100)])]);
+        report_task_metrics(&mut stage, 1, vec![make_output_rows_metrics(&[(0, 200)])]);
+        for (task, executor) in stage
+            .task_infos
+            .iter_mut()
+            .zip(["executor-1", "executor-2"])
+        {
+            task.task_status = task_status::Status::Successful(SuccessfulTask {
+                executor_id: executor.to_string(),
+                ..Default::default()
+            });
+        }
+
+        // Executor 2 is lost, so the partition of its task runs again.
+        let mut successful = stage.to_successful();
+        assert_eq!(successful.reset_tasks("executor-2"), 1);
+        let mut rerun = successful.to_running();
+        assert_eq!(rerun.pending.remaining(), 1);
+        let task_id = rerun.task_infos.len();
+        append_running_task(&mut rerun, task_id, "executor-1", vec![1]);
+        report_task_metrics(
+            &mut rerun,
+            task_id,
+            vec![make_output_rows_metrics(&[(0, 250)])],
+        );
+
+        assert_eq!(
+            output_rows_by_partition(&rerun.stage_metrics.as_ref().unwrap()[0]),
+            vec![(Some(0), 100), (Some(1), 250)]
+        );
     }
 
     /// Build a bare-bones report tagged with a `partition_id` we can look
