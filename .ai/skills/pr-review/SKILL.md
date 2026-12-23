@@ -143,6 +143,32 @@ cannot construct that scenario, it is a question for the author, not a finding.
   case, or only the happy path on one partition?
 - Does it assert results, not just that the query ran? Prefer checking rows or the plan.
 - Are there sleeps, fixed ports, or ordering assumptions that will make it flaky in CI?
+- When planning behavior changed (stage splitting, a planner or optimizer rule, join
+  selection, an AQE replan), is the resulting plan asserted with `assert_plan!`? See below.
+
+**Plan assertions.** `ballista_core::assert_plan!` (`ballista/core/src/lib.rs`) compares the
+whole indented physical plan with an inline `insta` snapshot, so a reviewer sees the new plan
+shape in the diff. If a PR changes planning behavior and no test pins the plan that way,
+suggest one, and draft it for the case the PR changes:
+
+```rust
+assert_plan!(stages[0].as_ref(), @"
+ShuffleWriterExec: partitioning: ...
+  ...
+");
+```
+
+- Suggest it in place of new assertions that see only part of the plan, such as
+  `plan_string.contains("HashJoinExec")`, operator counts, or a chain of downcasts. Those
+  still pass when the rest of the plan is wrong. Keep a targeted assertion for a property
+  the plan text does not show.
+- For a multi-stage plan, assert every stage the change affects, not only the last one.
+- Do not invent snapshot text. Take it from a real run, or leave a placeholder and tell the
+  author to fill it with `cargo insta test --accept` and review the result.
+- An updated snapshot is a behavior change. Read it as closely as the code, and question a
+  snapshot that moved without an explanation in the PR.
+- The TPC-H golden files complement these tests but do not replace a focused one for the
+  changed rule.
 
 Suggest missing tests rather than stating that they are missing.
 
