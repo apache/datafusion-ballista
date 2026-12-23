@@ -525,7 +525,10 @@ pub fn create_grpc_server_incoming(
         TcpSocket::new_v6()?
     };
     // The standard library's bind sets this too, so a restarted server can
-    // rebind its port while old connections linger in TIME_WAIT.
+    // rebind its port while old connections linger in TIME_WAIT. Like the
+    // standard library, skip it on Windows, where it lets a second socket
+    // bind a port that is still in use.
+    #[cfg(not(windows))]
     socket.set_reuseaddr(true)?;
     socket.bind(addr)?;
     let listener = socket.listen(config.listen_backlog)?;
