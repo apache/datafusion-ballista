@@ -253,6 +253,7 @@ fn to_sort_merge_join(join: &HashJoinExec) -> Result<Arc<dyn ExecutionPlan>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ballista_core::assert_plan;
     use ballista_core::config::BALLISTA_HASH_JOIN_MAX_BUILD_PARTITION_BYTES;
     use ballista_core::extension::SessionConfigExt;
     use datafusion::arrow::array::{Int64Array, RecordBatch};
@@ -432,10 +433,13 @@ mod tests {
         let plan = hash_join(large_build(), PartitionMode::Partitioned, Some(vec![3, 0]));
         let schema = plan.schema();
         let optimized = optimize(plan, SessionConfig::new_with_ballista());
-        let projection = optimized
-            .downcast_ref::<ProjectionExec>()
-            .expect("the hash join's projection must be kept");
-        assert_sort_merge_join_over_inputs(projection.input());
+        // The hash join's projection is kept above the sort-merge join.
+        assert_plan!(optimized.as_ref(), @r"
+        ProjectionExec: expr=[probe_value@3 as probe_value, build_key@0 as build_key]
+          SortMergeJoinExec: join_type=Inner, on=[(build_key@0, probe_key@0)]
+            StatisticsExec: col_count=2, row_count=Exact(268435456)
+            StatisticsExec: col_count=2, row_count=Exact(1073741824)
+        ");
         assert_eq!(optimized.schema(), schema);
     }
 

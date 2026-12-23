@@ -971,23 +971,17 @@ mod test {
         UnresolvedShuffleExec,
     };
     use ballista_core::serde::BallistaCodec;
-    use datafusion::arrow::compute::SortOptions;
 
     use datafusion::execution::TaskContext;
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 
-    use datafusion::physical_plan::filter::FilterExec;
-
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::joins::HashJoinExec;
     use datafusion::physical_plan::projection::ProjectionExec;
-    use datafusion::physical_plan::sorts::sort::SortExec;
-    use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
     use datafusion::physical_plan::union::UnionExec;
-    use datafusion::physical_plan::windows::BoundedWindowAggExec;
-    use datafusion::physical_plan::{ExecutionPlan, displayable};
-    use datafusion::physical_plan::{InputOrderMode, Partitioning};
     use datafusion_proto::physical_plan::AsExecutionPlan;
     use datafusion_proto::protobuf::LogicalPlanNode;
     use datafusion_proto::protobuf::PhysicalPlanNode;
@@ -1181,27 +1175,6 @@ mod test {
             plan,
             ctx.state().config().options(),
         )?;
-        for (i, stage) in stages.iter().enumerate() {
-            println!("Stage {i}:\n{}", displayable(stage.as_ref()).indent(false));
-        }
-
-        /* Expected result:
-
-        ShuffleWriterExec: partitioning: Hash([l_returnflag@0], 2)
-          AggregateExec: mode=Partial, gby=[l_returnflag@1 as l_returnflag], aggr=[sum(lineitem.l_extendedprice * Int64(1))]
-            DataSourceExec: file_groups={2 groups: [[ballista/scheduler/testdata/lineitem/partition0.tbl], [ballista/scheduler/testdata/lineitem/partition1.tbl]]}, projection=[l_extendedprice, l_returnflag], file_type=csv, has_header=false
-
-        ShuffleWriterExec: partitioning: Hash([l_returnflag@0], 2)
-          SortExec: expr=[l_returnflag@0 ASC NULLS LAST], preserve_partitioning=[true]
-            ProjectionExec: expr=[l_returnflag@0 as l_returnflag, sum(lineitem.l_extendedprice * Int64(1))@1 as sum_disc_price]
-              AggregateExec: mode=FinalPartitioned, gby=[l_returnflag@0 as l_returnflag], aggr=[sum(lineitem.l_extendedprice * Int64(1))]
-                UnresolvedShuffleExec: stage=1, partitioning: Hash([l_returnflag@0], 2)
-
-        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
-          SortPreservingMergeExec: [l_returnflag@0 ASC NULLS LAST]
-            UnresolvedShuffleExec: stage=2, partitioning: Hash([l_returnflag@0], 2)
-        */
-
         assert_eq!(3, stages.len());
 
         // verify stage 0
@@ -1209,36 +1182,20 @@ mod test {
         let partial_hash = downcast_exec!(stage0, AggregateExec);
         assert!(*partial_hash.mode() == AggregateMode::Partial);
 
-        // verify stage 1
-        let stage1 = stages[1].children()[0].clone();
-        let projection = downcast_exec!(stage1, ProjectionExec);
-        let sort = projection.children()[0].clone();
-        let sort = downcast_exec!(sort, SortExec);
-        let final_hash = sort.children()[0].clone();
-        let final_hash = downcast_exec!(final_hash, AggregateExec);
-        assert!(*final_hash.mode() == AggregateMode::FinalPartitioned);
-        let unresolved_shuffle = final_hash.children()[0].clone();
-        let unresolved_shuffle =
-            downcast_exec!(unresolved_shuffle, UnresolvedShuffleExec);
-        assert_eq!(unresolved_shuffle.stage_id, 1);
-        assert_eq!(unresolved_shuffle.output_partition_count, 2);
-        assert_eq!(
-            unresolved_shuffle.properties().partitioning,
-            Partitioning::Hash(vec![Arc::new(Column::new("l_returnflag", 0))], 2)
-        );
-
-        // verify stage 2
-        let stage2 = stages[2].children()[0].clone();
-        let merge = downcast_exec!(stage2, SortPreservingMergeExec);
-        let unresolved_shuffle = merge.children()[0].clone();
-        let unresolved_shuffle =
-            downcast_exec!(unresolved_shuffle, UnresolvedShuffleExec);
-        assert_eq!(unresolved_shuffle.stage_id, 2);
-        assert_eq!(unresolved_shuffle.output_partition_count, 2);
-        assert_eq!(
-            unresolved_shuffle.properties().partitioning,
-            Partitioning::Hash(vec![Arc::new(Column::new("l_returnflag", 0))], 2)
-        );
+        // Stage 0 is checked above rather than as a snapshot: its scan prints
+        // absolute file paths.
+        assert_plan!(stages[1].as_ref(), @r"
+        ShuffleWriterExec: partitioning: Hash([l_returnflag@0], 2)
+          ProjectionExec: expr=[l_returnflag@0 as l_returnflag, sum(lineitem.l_extendedprice * Int64(1))@1 as sum_disc_price]
+            SortExec: expr=[l_returnflag@0 ASC NULLS LAST], preserve_partitioning=[true]
+              AggregateExec: mode=FinalPartitioned, gby=[l_returnflag@0 as l_returnflag], aggr=[sum(lineitem.l_extendedprice) as sum(lineitem.l_extendedprice * Int64(1))]
+                UnresolvedShuffleExec: stage=1, partitioning: Hash([l_returnflag@0], 2)
+        ");
+        assert_plan!(stages[2].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          SortPreservingMergeExec: [l_returnflag@0 ASC NULLS LAST]
+            UnresolvedShuffleExec: stage=2, partitioning: Hash([l_returnflag@0], 2)
+        ");
 
         Ok(())
     }
@@ -1297,36 +1254,6 @@ order by
         let job_uuid = Uuid::new_v4();
         let stages =
             planner.plan_query_stages(&job_uuid.to_string().into(), plan, &options)?;
-        for (i, stage) in stages.iter().enumerate() {
-            println!("Stage {i}:\n{}", displayable(stage.as_ref()).indent(false));
-        }
-
-        /* Expected result:
-
-        ShuffleWriterExec: partitioning: Hash([l_orderkey@0], 2)
-          FilterExec: (l_shipmode@4 = MAIL OR l_shipmode@4 = SHIP) AND l_receiptdate@3 > l_commitdate@2 AND l_shipdate@1 < l_commitdate@2 AND l_receiptdate@3 >= 1994-01-01 AND l_receiptdate@3 < 1995-01-01, projection=[l_orderkey@0, l_shipmode@4]
-            DataSourceExec: file_groups={2 groups: [[ballista/scheduler/testdata/lineitem/partition0.tbl], [ballista/scheduler/testdata/lineitem/partition1.tbl]]}, projection=[l_orderkey, l_shipdate, l_commitdate, l_receiptdate, l_shipmode], file_type=csv, has_header=false
-
-        ShuffleWriterExec: partitioning: Hash([o_orderkey@0], 2)
-          DataSourceExec: file_groups={1 group: [[ballista/scheduler/testdata/orders/orders.tbl]]}, projection=[o_orderkey, o_orderpriority], file_type=csv, has_header=false
-
-        ShuffleWriterExec: partitioning: Hash([l_shipmode@0], 2)
-          AggregateExec: mode=Partial, gby=[l_shipmode@0 as l_shipmode], aggr=[sum(CASE WHEN orders.o_orderpriority = Utf8("1-URGENT") OR orders.o_orderpriority = Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END), sum(CASE WHEN orders.o_orderpriority != Utf8("1-URGENT") AND orders.o_orderpriority != Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END)]
-            HashJoinExec: mode=Partitioned, join_type=Inner, on=[(l_orderkey@0, o_orderkey@0)], projection=[l_shipmode@1, o_orderpriority@3]
-              UnresolvedShuffleExec: stage=1, partitioning: Hash([l_orderkey@0], 2)
-              UnresolvedShuffleExec: stage=2, partitioning: Hash([o_orderkey@0], 2)
-
-        ShuffleWriterExec: partitioning: Hash([l_shipmode@0], 2)
-          SortExec: expr=[l_shipmode@0 ASC NULLS LAST], preserve_partitioning=[true]
-            ProjectionExec: expr=[l_shipmode@0 as l_shipmode, sum(CASE WHEN orders.o_orderpriority = Utf8("1-URGENT") OR orders.o_orderpriority = Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END)@1 as high_line_count, sum(CASE WHEN orders.o_orderpriority != Utf8("1-URGENT") AND orders.o_orderpriority != Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END)@2 as low_line_count]
-            AggregateExec: mode=FinalPartitioned, gby=[l_shipmode@0 as l_shipmode], aggr=[sum(CASE WHEN orders.o_orderpriority = Utf8("1-URGENT") OR orders.o_orderpriority = Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END), sum(CASE WHEN orders.o_orderpriority != Utf8("1-URGENT") AND orders.o_orderpriority != Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END)]
-              UnresolvedShuffleExec: stage=3, partitioning: Hash([l_shipmode@0], 2)
-
-        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
-          SortPreservingMergeExec: [l_shipmode@0 ASC NULLS LAST]
-            UnresolvedShuffleExec: stage=4, partitioning: Hash([l_shipmode@0], 2)
-        */
-
         assert_eq!(5, stages.len());
 
         // verify partitioning for each stage
@@ -1363,63 +1290,31 @@ order by
                 .partition_count()
         );
 
+        // The scan stages are checked above rather than as snapshots: they print
+        // absolute file paths.
         // join and partial hash aggregate
-        let input = stages[2].children()[0].clone();
-        assert_eq!(
-            2,
-            input.properties().output_partitioning().partition_count()
-        );
-        assert_eq!(
-            2,
-            stages[2]
-                .shuffle_output_partitioning()
-                .expect("stage 2")
-                .partition_count()
-        );
-
-        let hash_agg = downcast_exec!(input, AggregateExec);
-
-        let join = hash_agg.children()[0].clone();
-        let join = downcast_exec!(join, HashJoinExec);
-        assert!(join.contains_projection());
-
-        let join_input_1 = join.children()[0].clone();
-        let unresolved_shuffle_reader_1 =
-            downcast_exec!(join_input_1, UnresolvedShuffleExec);
-        assert_eq!(unresolved_shuffle_reader_1.output_partition_count, 2);
-        assert_eq!(
-            unresolved_shuffle_reader_1.properties().partitioning,
-            Partitioning::Hash(vec![Arc::new(Column::new("l_orderkey", 0))], 2)
-        );
-
-        let join_input_2 = join.children()[1].clone();
-        let unresolved_shuffle_reader_2 =
-            downcast_exec!(join_input_2, UnresolvedShuffleExec);
-        assert_eq!(unresolved_shuffle_reader_2.output_partition_count, 2);
-        assert_eq!(
-            unresolved_shuffle_reader_2.properties().partitioning,
-            Partitioning::Hash(vec![Arc::new(Column::new("o_orderkey", 0))], 2)
-        );
-
-        // final partitioned hash aggregate
-        assert_eq!(
-            2,
-            stages[3].children()[0]
-                .properties()
-                .output_partitioning()
-                .partition_count()
-        );
+        assert_plan!(stages[2].as_ref(), @r#"
+        SortShuffleWriterExec: partitioning=Hash([l_shipmode@0], 2)
+          AggregateExec: mode=Partial, gby=[l_shipmode@0 as l_shipmode], aggr=[sum(CASE WHEN orders.o_orderpriority = Utf8("1-URGENT") OR orders.o_orderpriority = Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END), sum(CASE WHEN orders.o_orderpriority != Utf8("1-URGENT") AND orders.o_orderpriority != Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END)]
+            HashJoinExec: mode=Partitioned, join_type=Inner, on=[(l_orderkey@0, o_orderkey@0)], projection=[l_shipmode@1, o_orderpriority@3]
+              UnresolvedShuffleExec: stage=1, partitioning: Hash([l_orderkey@0], 2)
+              UnresolvedShuffleExec: stage=2, partitioning: Hash([o_orderkey@0], 2)
+        "#);
+        // final partitioned hash aggregate and sort
+        assert_plan!(stages[3].as_ref(), @r#"
+        ShuffleWriterExec: partitioning: Hash([l_shipmode@0], 2)
+          ProjectionExec: expr=[l_shipmode@0 as l_shipmode, sum(CASE WHEN orders.o_orderpriority = Utf8("1-URGENT") OR orders.o_orderpriority = Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END)@1 as high_line_count, sum(CASE WHEN orders.o_orderpriority != Utf8("1-URGENT") AND orders.o_orderpriority != Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END)@2 as low_line_count]
+            SortExec: expr=[l_shipmode@0 ASC NULLS LAST], preserve_partitioning=[true]
+              AggregateExec: mode=FinalPartitioned, gby=[l_shipmode@0 as l_shipmode], aggr=[sum(CASE WHEN orders.o_orderpriority = Utf8("1-URGENT") OR orders.o_orderpriority = Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END), sum(CASE WHEN orders.o_orderpriority != Utf8("1-URGENT") AND orders.o_orderpriority != Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END)]
+                UnresolvedShuffleExec: stage=3, partitioning: Hash([l_shipmode@0], 2)
+        "#);
         assert!(stages[3].shuffle_output_partitioning().is_none());
-
-        // coalesce partitions and sort
-        assert_eq!(
-            1,
-            stages[4].children()[0]
-                .properties()
-                .output_partitioning()
-                .partition_count()
-        );
-        assert!(stages[4].shuffle_output_partitioning().is_none());
+        // merge into one partition
+        assert_plan!(stages[4].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          SortPreservingMergeExec: [l_shipmode@0 ASC NULLS LAST]
+            UnresolvedShuffleExec: stage=4, partitioning: Hash([l_shipmode@0], 2)
+        ");
 
         Ok(())
     }
@@ -1559,8 +1454,6 @@ order by
 
     #[tokio::test]
     async fn distributed_broadcast_join_plan() -> Result<(), BallistaError> {
-        use datafusion::physical_plan::joins::PartitionMode;
-
         let (ctx, options) = make_broadcast_test_ctx(10 * 1024 * 1024, 1, true)?;
 
         let stages = stages_for_sql(
@@ -1569,32 +1462,30 @@ order by
             "select count(*) from big join small on big.k = small.k",
         )
         .await?;
-        for (i, stage) in stages.iter().enumerate() {
-            println!("Stage {i}:\n{}", displayable(stage.as_ref()).indent(false));
-        }
-
-        let mut found_broadcast_join = false;
-        for stage in &stages {
-            let mut walker: Vec<Arc<dyn ExecutionPlan>> =
-                vec![stage.clone() as Arc<dyn ExecutionPlan>];
-            while let Some(node) = walker.pop() {
-                if let Some(hj) = node.downcast_ref::<HashJoinExec>() {
-                    assert_eq!(*hj.partition_mode(), PartitionMode::CollectLeft);
-                    let left = hj.children()[0].clone();
-                    let unresolved = left
-                        .downcast_ref::<UnresolvedShuffleExec>()
-                        .expect("left input should be UnresolvedShuffleExec");
-                    assert!(unresolved.broadcast, "left input should be broadcast");
-                    assert_eq!(unresolved.output_partition_count, 1);
-                    found_broadcast_join = true;
-                }
-                walker.extend(node.children().iter().map(|c| (*c).clone()));
-            }
-        }
-        assert!(
-            found_broadcast_join,
-            "expected a broadcast HashJoinExec in stages"
-        );
+        assert_eq!(3, stages.len());
+        assert_plan!(stages[0].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
+        assert_plan!(stages[1].as_ref(), @r"
+        ShuffleWriterExec: partitioning: RoundRobinBatch(2)
+          AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+            RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1
+              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0)], projection=[]
+                UnresolvedShuffleExec: stage=1, broadcast=true, upstream_partitions: 1
+                DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
+        assert_plan!(stages[2].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+            AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+              CoalescePartitionsExec
+                UnresolvedShuffleExec: stage=2, partitioning: RoundRobinBatch(2)
+        ");
+        // The broadcast reader's own partition count is not part of the plan text.
+        let join = stages[1].children()[0].children()[0].children()[0];
+        let broadcast = downcast_exec!(join.children()[0], UnresolvedShuffleExec);
+        assert_eq!(broadcast.output_partition_count, 1);
 
         Ok(())
     }
@@ -1614,6 +1505,7 @@ order by
         )
         .await?;
 
+        assert_eq!(2, stages.len());
         // Stage 0 holds the join, still a SortMergeJoinExec over sorted inputs
         // (no HashJoinExec, no broadcast UnresolvedShuffleExec).
         assert_plan!(stages[0].as_ref(), @"
@@ -1626,6 +1518,13 @@ order by
                 SortExec: expr=[k@0 ASC], preserve_partitioning=[false]
                   DataSourceExec: partitions=1, partition_sizes=[1]
         ");
+        assert_plan!(stages[1].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+            AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+              CoalescePartitionsExec
+                UnresolvedShuffleExec: stage=1, partitioning: RoundRobinBatch(2)
+        ");
 
         Ok(())
     }
@@ -1633,8 +1532,6 @@ order by
     #[tokio::test]
     async fn distributed_join_plan_no_broadcast_when_threshold_zero()
     -> Result<(), BallistaError> {
-        use datafusion::physical_plan::joins::PartitionMode;
-
         let (ctx, options) = make_broadcast_test_ctx(0, 1, true)?;
 
         let stages = stages_for_sql(
@@ -1644,26 +1541,22 @@ order by
         )
         .await?;
 
-        for stage in &stages {
-            let mut walker: Vec<Arc<dyn ExecutionPlan>> =
-                vec![stage.clone() as Arc<dyn ExecutionPlan>];
-            while let Some(node) = walker.pop() {
-                if let Some(unresolved) = node.downcast_ref::<UnresolvedShuffleExec>() {
-                    assert!(
-                        !unresolved.broadcast,
-                        "no broadcast reader expected with threshold=0"
-                    );
-                }
-                if let Some(hj) = node.downcast_ref::<HashJoinExec>() {
-                    assert_ne!(
-                        *hj.partition_mode(),
-                        PartitionMode::CollectLeft,
-                        "no CollectLeft promotion expected with threshold=0"
-                    );
-                }
-                walker.extend(node.children().iter().map(|c| (*c).clone()));
-            }
-        }
+        assert_eq!(2, stages.len());
+        assert_plan!(stages[0].as_ref(), @r"
+        ShuffleWriterExec: partitioning: RoundRobinBatch(2)
+          AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+            RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1
+              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(k@0, k@0)], projection=[]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
+        assert_plan!(stages[1].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+            AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+              CoalescePartitionsExec
+                UnresolvedShuffleExec: stage=1, partitioning: RoundRobinBatch(2)
+        ");
 
         Ok(())
     }
@@ -1726,8 +1619,6 @@ order by
         use datafusion::arrow::array::Int32Array;
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         use datafusion::arrow::record_batch::RecordBatch;
-        use datafusion::common::JoinType;
-        use datafusion::physical_plan::joins::PartitionMode;
         use datafusion::prelude::SessionConfig;
 
         let big_schema = Arc::new(Schema::new(vec![
@@ -1778,27 +1669,23 @@ order by
         )
         .await?;
 
-        for stage in &stages {
-            let mut walker: Vec<Arc<dyn ExecutionPlan>> =
-                vec![stage.clone() as Arc<dyn ExecutionPlan>];
-            while let Some(node) = walker.pop() {
-                if let Some(hj) = node.downcast_ref::<HashJoinExec>() {
-                    assert!(
-                        !(matches!(hj.join_type(), JoinType::Left)
-                            && *hj.partition_mode() == PartitionMode::CollectLeft),
-                        "LEFT join must not be CollectLeft (would broadcast the \
-                         outer side across probe tasks)"
-                    );
-                }
-                if let Some(unresolved) = node.downcast_ref::<UnresolvedShuffleExec>() {
-                    assert!(
-                        !unresolved.broadcast,
-                        "no broadcast reader expected for an unsafe LEFT join"
-                    );
-                }
-                walker.extend(node.children().iter().map(|c| (*c).clone()));
-            }
-        }
+        assert_eq!(3, stages.len());
+        assert_plan!(stages[0].as_ref(), @r"
+        SortShuffleWriterExec: partitioning=Hash([k@0], 2)
+          DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
+        assert_plan!(stages[1].as_ref(), @r"
+        SortShuffleWriterExec: partitioning=Hash([k@0], 2)
+          DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
+        // The LEFT join is Partitioned, not the CollectLeft DataFusion promoted it to.
+        assert_plan!(stages[2].as_ref(), @r"
+        ShuffleWriterExec: partitioning: Hash([k@0], 2)
+          HashJoinExec: mode=Partitioned, join_type=Left, on=[(k@0, k@0)]
+            UnresolvedShuffleExec: stage=1, partitioning: Hash([k@0], 2)
+            UnresolvedShuffleExec: stage=2, partitioning: Hash([k@0], 2)
+        ");
+
         Ok(())
     }
 
@@ -1908,8 +1795,6 @@ order by
     #[tokio::test]
     async fn distributed_left_join_small_build_not_broadcast() -> Result<(), BallistaError>
     {
-        use datafusion::physical_plan::joins::PartitionMode;
-
         let (ctx, options) = make_broadcast_test_ctx(10 * 1024 * 1024, 1, true)?;
 
         let stages = stages_for_sql(
@@ -1919,67 +1804,13 @@ order by
         )
         .await?;
 
-        for stage in &stages {
-            let mut walker: Vec<Arc<dyn ExecutionPlan>> =
-                vec![stage.clone() as Arc<dyn ExecutionPlan>];
-            while let Some(node) = walker.pop() {
-                if let Some(hj) = node.downcast_ref::<HashJoinExec>() {
-                    assert_ne!(
-                        *hj.partition_mode(),
-                        PartitionMode::CollectLeft,
-                        "LEFT join with broadcast build side must not be CollectLeft"
-                    );
-                }
-                if let Some(unresolved) = node.downcast_ref::<UnresolvedShuffleExec>() {
-                    assert!(
-                        !unresolved.broadcast,
-                        "no broadcast reader expected for unsafe LEFT join"
-                    );
-                }
-                walker.extend(node.children().iter().map(|c| (*c).clone()));
-            }
-        }
-
-        Ok(())
-    }
-
-    // The static planner only promotes `HashJoinExec`. With prefer_hash_join
-    // disabled the join plans as a `SortMergeJoinExec`, so no broadcast happens
-    // even though the build side is under the threshold.
-    #[tokio::test]
-    async fn distributed_no_broadcast_when_sort_merge_join() -> Result<(), BallistaError>
-    {
-        use datafusion::physical_plan::joins::PartitionMode;
-
-        let (ctx, options) = make_broadcast_test_ctx(10 * 1024 * 1024, 1, false)?;
-
-        let stages = stages_for_sql(
-            &ctx,
-            &options,
-            "select count(*) from big join small on big.k = small.k",
-        )
-        .await?;
-
-        for stage in &stages {
-            let mut walker: Vec<Arc<dyn ExecutionPlan>> =
-                vec![stage.clone() as Arc<dyn ExecutionPlan>];
-            while let Some(node) = walker.pop() {
-                if let Some(hj) = node.downcast_ref::<HashJoinExec>() {
-                    assert_ne!(
-                        *hj.partition_mode(),
-                        PartitionMode::CollectLeft,
-                        "no CollectLeft expected when joins are sort-merge"
-                    );
-                }
-                if let Some(unresolved) = node.downcast_ref::<UnresolvedShuffleExec>() {
-                    assert!(
-                        !unresolved.broadcast,
-                        "no broadcast reader expected for sort-merge join"
-                    );
-                }
-                walker.extend(node.children().iter().map(|c| (*c).clone()));
-            }
-        }
+        assert_eq!(1, stages.len());
+        assert_plan!(stages[0].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          HashJoinExec: mode=Partitioned, join_type=Left, on=[(k@0, k@0)]
+            DataSourceExec: partitions=1, partition_sizes=[1]
+            DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
 
         Ok(())
     }
@@ -1987,10 +1818,9 @@ order by
     #[tokio::test]
     async fn distributed_broadcast_join_plan_multi_partition_build()
     -> Result<(), BallistaError> {
-        // Build a MemTable with THREE partitions on the small side, so the
-        // broadcast build stage has 3 input partitions and writes 3 shuffle
-        // files. The broadcast UnresolvedShuffleExec must report
-        // upstream_partition_count = 3.
+        // Build a MemTable with THREE partitions on the small side. They are
+        // hash partitioned into 2 before the broadcast build stage, so the
+        // broadcast UnresolvedShuffleExec must report 2 upstream partitions.
         let (ctx, options) = make_broadcast_test_ctx(10 * 1024 * 1024 * 1024, 3, true)?;
 
         let stages = stages_for_sql(
@@ -1999,27 +1829,34 @@ order by
             "select count(*) from big join small on big.k = small.k",
         )
         .await?;
-        for (i, stage) in stages.iter().enumerate() {
-            println!("Stage {i}:\n{}", displayable(stage.as_ref()).indent(false));
-        }
-
-        let mut max_upstream = 0;
-        for stage in &stages {
-            let mut walker: Vec<Arc<dyn ExecutionPlan>> =
-                vec![stage.clone() as Arc<dyn ExecutionPlan>];
-            while let Some(node) = walker.pop() {
-                if let Some(unresolved) = node.downcast_ref::<UnresolvedShuffleExec>()
-                    && unresolved.broadcast
-                {
-                    max_upstream = max_upstream.max(unresolved.upstream_partition_count);
-                }
-                walker.extend(node.children().iter().map(|c| (*c).clone()));
-            }
-        }
-        assert!(
-            max_upstream >= 2,
-            "expected broadcast UnresolvedShuffleExec with upstream_partition_count >= 2, got {max_upstream}"
-        );
+        assert_eq!(5, stages.len());
+        assert_plan!(stages[0].as_ref(), @r"
+        SortShuffleWriterExec: partitioning=Hash([k@0], 2)
+          DataSourceExec: partitions=3, partition_sizes=[1, 1, 1]
+        ");
+        assert_plan!(stages[1].as_ref(), @r"
+        ShuffleWriterExec: partitioning: Hash([k@0], 2)
+          UnresolvedShuffleExec: stage=1, partitioning: Hash([k@0], 2)
+        ");
+        assert_plan!(stages[2].as_ref(), @r"
+        SortShuffleWriterExec: partitioning=Hash([k@0], 2)
+          DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
+        // The broadcast reader covers every partition of the stage before it.
+        assert_plan!(stages[3].as_ref(), @r"
+        ShuffleWriterExec: partitioning: Hash([k@1], 2)
+          AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0)], projection=[]
+              UnresolvedShuffleExec: stage=2, broadcast=true, upstream_partitions: 2
+              UnresolvedShuffleExec: stage=3, partitioning: Hash([k@0], 2)
+        ");
+        assert_plan!(stages[4].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+            AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+              CoalescePartitionsExec
+                UnresolvedShuffleExec: stage=4, partitioning: Hash([k@1], 2)
+        ");
 
         Ok(())
     }
@@ -2189,34 +2026,9 @@ order by
             plan,
             ctx.state().config().options(),
         )?;
-        for (i, stage) in stages.iter().enumerate() {
-            println!("Stage {i}:\n{}", displayable(stage.as_ref()).indent(false));
-        }
-        /*
-            expected result:
-            Stage 0:
-            SortShuffleWriterExec: partitioning=Hash([l_shipmode@1], 2)
-              DataSourceExec: file_groups={2 groups: [[ballista/scheduler/testdata/lineitem/partition0.tbl], [ballista/scheduler/testdata/lineitem/partition1.tbl]]}, projection=[l_shipdate, l_shipmode], file_type=csv, has_header=false
-
-            Stage 1:
-            ShuffleWriterExec: partitioning: Hash([l_shipmode@0], 2)
-              SortExec: expr=[l_shipdate@1 ASC NULLS LAST, rk@2 ASC NULLS LAST], preserve_partitioning=[true]
-                ProjectionExec: expr=[l_shipmode@1 as l_shipmode, l_shipdate@0 as l_shipdate, rank() PARTITION BY [lineitem.l_shipmode] ORDER BY [lineitem.l_shipdate DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rk]
-                FilterExec: rank() PARTITION BY [lineitem.l_shipmode] ORDER BY [lineitem.l_shipdate DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 <= 100
-                  BoundedWindowAggExec: wdw=[rank() PARTITION BY [lineitem.l_shipmode] ORDER BY [lineitem.l_shipdate DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [lineitem.l_shipmode] ORDER BY [lineitem.l_shipdate DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
-                    SortExec: expr=[l_shipmode@1 ASC NULLS LAST, l_shipdate@0 DESC], preserve_partitioning=[true]
-                      UnresolvedShuffleExec: stage=1, partitioning: Hash([l_shipmode@1], 2)
-
-            Stage 2:
-            ShuffleWriterExec: partitioning: UnknownPartitioning(1)
-              SortPreservingMergeExec: [l_shipdate@1 ASC NULLS LAST, rk@2 ASC NULLS LAST]
-                UnresolvedShuffleExec: stage=2, partitioning: Hash([l_shipmode@0], 2)
-
-        */
-
         assert_eq!(3, stages.len());
 
-        // stage0
+        // stage0, not a snapshot because its scan prints absolute file paths
         let stage0 = stages[0].clone();
         let shuffle_write = downcast_exec!(stage0, SortShuffleWriterExec);
         let partitioning = shuffle_write.shuffle_output_partitioning();
@@ -2230,46 +2042,20 @@ order by
         };
         assert_eq!(Some(&Column::new("l_shipmode", 1)), partition_col);
 
-        // stage1
-        let projection = downcast_exec!(stages[1].children()[0], ProjectionExec);
-        let sort = downcast_exec!(projection.children()[0], SortExec);
-        let filter = downcast_exec!(sort.children()[0], FilterExec);
-        let window = downcast_exec!(filter.children()[0], BoundedWindowAggExec);
-        let partition_by = window.partition_keys();
-        let partition_by = match partition_by[..] {
-            [ref col] => col.downcast_ref::<Column>(),
-            _ => None,
-        };
-        assert_eq!(Some(&Column::new("l_shipmode", 1)), partition_by);
-        assert_eq!(InputOrderMode::Sorted, window.input_order_mode);
-        let sort = downcast_exec!(window.children()[0], SortExec);
-        match &sort.expr().iter().collect::<Vec<_>>()[..] {
-            [expr1, expr2] => {
-                assert_eq!(
-                    SortOptions {
-                        descending: false,
-                        nulls_first: false
-                    },
-                    expr1.options
-                );
-                assert_eq!(
-                    Some(&Column::new("l_shipmode", 1)),
-                    expr1.expr.downcast_ref()
-                );
-                assert_eq!(
-                    SortOptions {
-                        descending: true,
-                        nulls_first: true
-                    },
-                    expr2.options
-                );
-                assert_eq!(
-                    Some(&Column::new("l_shipdate", 0)),
-                    expr2.expr.downcast_ref()
-                );
-            }
-            _ => panic!("invalid sort {sort:?}"),
-        };
+        assert_plan!(stages[1].as_ref(), @r#"
+        ShuffleWriterExec: partitioning: Hash([l_shipmode@0], 2)
+          ProjectionExec: expr=[l_shipmode@1 as l_shipmode, l_shipdate@0 as l_shipdate, rank() PARTITION BY [lineitem.l_shipmode] ORDER BY [lineitem.l_shipdate DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rk]
+            SortExec: expr=[l_shipdate@0 ASC NULLS LAST, rank() PARTITION BY [lineitem.l_shipmode] ORDER BY [lineitem.l_shipdate DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 ASC NULLS LAST], preserve_partitioning=[true]
+              FilterExec: rank() PARTITION BY [lineitem.l_shipmode] ORDER BY [lineitem.l_shipdate DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 <= 100
+                BoundedWindowAggExec: wdw=[rank() PARTITION BY [lineitem.l_shipmode] ORDER BY [lineitem.l_shipdate DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [lineitem.l_shipmode] ORDER BY [lineitem.l_shipdate DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+                  SortExec: expr=[l_shipmode@1 ASC NULLS LAST, l_shipdate@0 DESC], preserve_partitioning=[true]
+                    UnresolvedShuffleExec: stage=1, partitioning: Hash([l_shipmode@1], 2)
+        "#);
+        assert_plan!(stages[2].as_ref(), @r"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          SortPreservingMergeExec: [l_shipdate@1 ASC NULLS LAST, rk@2 ASC NULLS LAST]
+            UnresolvedShuffleExec: stage=2, partitioning: Hash([l_shipmode@0], 2)
+        ");
 
         Ok(())
     }
