@@ -1151,6 +1151,10 @@ impl BallistaCacheNode {
     /// Keeps this node's input, which the logical plan hooks have run on, unless
     /// a copy of this node already keeps one. Returns this node reading the kept
     /// input.
+    ///
+    /// It is kept before the job is submitted, not once the scheduler accepts it.
+    /// Otherwise a lost response, or two first runs at once, could leave a cache
+    /// built from one input and rebuilt from another.
     pub(crate) fn keep_hooked_input(&self) -> Self {
         let input = self.hooked_input.0.get_or_init(|| self.input.clone());
         self.with_input(input.clone())

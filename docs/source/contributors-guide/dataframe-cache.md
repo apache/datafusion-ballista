@@ -256,10 +256,10 @@ query loses its data.
   cache nodes then run inline.
 - **Logical plan hooks.** With a `LogicalPlanHook` registered, the first run that
   reaches a cache keeps the subplan its hooks return in the node's
-  `hooked_input`. Every copy of the node shares it, and later runs submit it, so a
-  rebuild reads the same table versions as the first build. Equality and hashing
-  ignore `hooked_input`, as it records which versions a cache reads, not which
-  cache it is. It stays on the client: only the subplan is sent.
+  `hooked_input`. Every copy of the node on the client shares it, and later runs
+  submit it as the node's `input`, so a rebuild reads the same table versions as
+  the first build. Equality and hashing ignore `hooked_input`, as it records which
+  versions a cache reads, not which cache it is.
 - **`EXPLAIN`** never materializes: a built cache is shown as its read, any
   other as its subplan. `EXPLAIN ANALYZE` runs the query, so it materializes.
 

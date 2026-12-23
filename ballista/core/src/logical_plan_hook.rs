@@ -57,11 +57,9 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 ///
 /// Hooks don't run for:
 ///
-/// - A plan the client runs itself, such as `SHOW` or a query of
-///   `information_schema` alone, or a statement Flight SQL runs on the
-///   scheduler itself, such as DDL, `SET`, `SHOW` or a query of
-///   `information_schema` alone. The query of a client's `CREATE TABLE AS` runs
-///   on the cluster, so it is hooked.
+/// - A statement the client or the scheduler runs itself, such as `SHOW`, `SET`,
+///   DDL or a query of `information_schema` alone. The query in a client's
+///   `CREATE TABLE AS` is hooked, as it runs on the cluster.
 /// - A session whose query planner is replaced with
 ///   [`SessionConfigExt::with_ballista_query_planner`], unless that planner
 ///   delegates to [`BallistaQueryPlanner`] or calls
@@ -85,11 +83,9 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 ///
 /// A cache keeps its subplan when the plan is hooked, even if the job then fails,
 /// never reaches the scheduler, or the physical plan is never run. A retry builds
-/// the cache from that subplan, however much later it runs. Keeping it only once
-/// the scheduler accepts the job would let a lost response, or two first runs at
-/// once, leave a cache built from one subplan and rebuilt from another. To read
-/// newer versions, call `cache()` on the original `DataFrame` again. `EXPLAIN`
-/// doesn't build a cache, so it doesn't decide what one keeps.
+/// the cache from that subplan, however much later it runs. To read newer
+/// versions, call `cache()` on the original `DataFrame` again. `EXPLAIN` doesn't
+/// build a cache, so it doesn't decide what one keeps.
 ///
 /// A later run hooks only what is outside its caches, so a table read both
 /// inside and outside a cache, or in caches first reached by different runs, can

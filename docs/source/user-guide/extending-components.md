@@ -69,119 +69,116 @@ Iceberg's, need neither.
 
 Some decisions belong to each run of a query rather than to its planning, such
 as which version of a table to read. DataFusion makes that one in
-`TableProvider::scan`, but Ballista physically plans a job on the scheduler,
-possibly more than once, and a client never calls `scan`. A
-`LogicalPlanHook` from `ballista_core::logical_plan_hook` is the place for it:
+`TableProvider::scan`, but a Ballista client never calls `scan`, and the scheduler
+may physically plan a job more than once. A `LogicalPlanHook` from
+`ballista_core::logical_plan_hook` is the place for it. This one makes each run
+read the version of a table that its catalog serves at that time:
 
 ```rust
 #[derive(Debug)]
-struct PinTables;
+struct ReadLatest {
+    schema: Arc<dyn SchemaProvider>,
+    table: String,
+}
 
 #[async_trait]
-impl LogicalPlanHook for PinTables {
+impl LogicalPlanHook for ReadLatest {
     async fn before_submit(
         &self,
         plan: LogicalPlan,
         _session: &dyn Session,
     ) -> Result<LogicalPlan> {
-        // For example, swap each scan of a catalog-backed table for the
-        // version its catalog serves now.
-        Ok(plan)
+        let Some(latest) = self.schema.table(&self.table).await? else {
+            return plan_err!("table {} no longer exists", self.table);
+        };
+        let latest = provider_as_source(latest);
+        let schema = latest.schema();
+        let plan = plan.transform_up_with_subqueries(|node| {
+            Ok(match node {
+                LogicalPlan::TableScan(mut scan)
+                    if scan.table_name.table() == self.table =>
+                {
+                    // The projection holds positions in the old source's schema,
+                    // so look its columns up by name in the new one.
+                    let columns = scan.projected_schema.fields().iter();
+                    scan.projection = Some(
+                        columns
+                            .map(|field| schema.index_of(field.name()))
+                            .collect::<Result<_, _>>()?,
+                    );
+                    scan.source = Arc::clone(&latest);
+                    Transformed::yes(LogicalPlan::TableScan(scan))
+                }
+                node => Transformed::no(node),
+            })
+        })?;
+        Ok(plan.data)
     }
 }
-
-let config = SessionConfig::new_with_ballista()
-    .with_ballista_logical_plan_hook(Arc::new(PinTables));
 ```
 
-A hook runs once each time a query is submitted, on the node that planned it,
-before the plan is encoded or physically planned. A reused `DataFrame` or Flight
-SQL prepared statement runs it again on every run. Hooks run in the order they
-were added.
+### When Hooks Run
+
+A hook runs once each time a query is submitted, on the node that planned it. A
+reused `DataFrame` or Flight SQL prepared statement runs it again on every run.
+Hooks run in the order they were added.
 
 - For a client, add the hook to the configuration of the session state the
-  context is built from. It runs in the client's query planner, after
-  DataFusion has optimized the plan.
+  context is built from, with `SessionConfig::with_ballista_logical_plan_hook`. It
+  runs after DataFusion has optimized the plan.
 - For Flight SQL queries and Substrait plans, which the scheduler plans, add the
   hook to the scheduler's sessions with
   `SchedulerConfig::with_override_config_producer` or
   `with_override_session_builder`. It runs before the scheduler optimizes the
-  plan. A logical plan sent by a client isn't hooked again on the scheduler.
+  plan.
 
 For `EXPLAIN` and `EXPLAIN ANALYZE`, a hook is given the query being explained,
 so the output describes the plan it returns.
 
-By default `DataFrame::cache()` does nothing, so a cached frame's subplan is
-hooked on every run like the rest of the plan. With `ballista.cache.noop` set to
-`false`, a cache is computed once and then reused, so its subplan is hooked by
-the first run that reaches it, and kept. Later runs submit the kept subplan, so a
-cache rebuilt after its data is lost reads the same tables as the first build. In
-those runs a hook sees the cache with an empty relation as its subplan.
+Hooks don't run for:
 
-A cache keeps its subplan when the plan is hooked, even if that run then fails or
-never reaches the scheduler. A retry builds the cache from the versions the first
-attempt chose, however much later it runs, while the rest of the query reads the
-latest ones. To read newer versions, call `cache()` on the original `DataFrame`
-again. `EXPLAIN` doesn't build a cache, so it doesn't decide what one keeps.
+- Statements the client or the scheduler runs itself, such as `SHOW`, `SET`, DDL
+  or a query of `information_schema` alone. The query in a client's
+  `CREATE TABLE AS` is hooked, as it runs on the cluster.
+- Queries from a Python client.
+- A session whose query planner is replaced with `with_ballista_query_planner`,
+  unless that planner delegates to `BallistaQueryPlanner` or calls
+  `run_logical_plan_hooks` itself.
+- A physical plan submitted with `execute_physical_plan`.
 
-A later run hooks only what is outside its caches, so a table read both inside
-and outside a cache, or in caches first reached by different runs, can be read at
-different versions.
+### What a Hook Must Return
 
-A hook must return a plan with the same schema: the same columns in the same
-order, with the same qualifiers, names and logical types. Otherwise the query
-fails. A table's schema may have changed since the query was planned, so a hook
-that moves a scan to a newer version must have it return the columns the scan was
-planned with, or return an error.
+- **The same schema.** The plan must have the same columns in the same order, with
+  the same qualifiers, names and logical types, and each scan must read the
+  columns it was planned with. Otherwise the query fails. If a newer version of a
+  table no longer has those columns, return an error.
+- **The same rows from a scan's filters and limit.** A client's plan is already
+  optimized, so a scan may hold pushed-down filters and a limit, and a filter its
+  source accepted as `Exact` isn't applied anywhere else. A new source must apply
+  them the same way, or the query returns wrong rows without an error.
+- **Rewritten subqueries.** A plan may hold subqueries in its expressions, such as
+  `IN`, `EXISTS` or a scalar subquery. `transform` and `apply` don't look inside
+  them, so use methods such as `transform_up_with_subqueries`.
 
-A client's plan is already optimized, so a `TableScan` may hold pushed-down
-filters, a projection and a limit, and a filter its source accepted as `Exact`
-isn't applied anywhere else. A hook that swaps a scan's source must use one that
-applies them the same way, or the query returns wrong rows. An error from a hook
-fails the query with that error.
+An error from a hook fails the query. An error about the plan a hook returned shows
+the hook with `Debug`, so keep its `Debug` output short and free of secrets.
 
-A scan's projection holds column positions in its source's schema, which another
-version of the table may order differently. When you swap the source, look the
-columns up again by name, and keep the scan's other fields:
+### Hooks and Cached DataFrames
 
-```rust
-plan.transform_up_with_subqueries(|node| {
-    Ok(match node {
-        LogicalPlan::TableScan(mut scan) => {
-            // `latest` is the `TableSource` of the version to read.
-            let schema = latest.schema();
-            let columns = scan.projected_schema.fields().iter();
-            scan.projection = Some(
-                columns
-                    .map(|field| schema.index_of(field.name()))
-                    .collect::<Result<_, _>>()?,
-            );
-            scan.source = Arc::clone(&latest);
-            Transformed::yes(LogicalPlan::TableScan(scan))
-        }
-        node => Transformed::no(node),
-    })
-})
-```
+By default `DataFrame::cache()` does nothing, so a cached frame is hooked on every
+run like any other. With `ballista.cache.noop` set to `false`, a cache is computed
+once and then reused, so it is hooked once too: the first run that reaches it hooks
+its subplan, and the cache keeps the result. If the cache's data is lost, it is
+rebuilt from the kept subplan, so it reads the same tables as before.
 
-The query fails if a scan's source doesn't return the columns the scan was planned
-with.
-
-A plan may hold subqueries in its expressions, such as `IN`, `EXISTS` or a
-scalar subquery. A Flight SQL plan isn't optimized yet, so it keeps every one,
-and the optimizer can leave some in a client's plan too. A hook that rewrites
-tables must look inside them as well, for example with
-`LogicalPlan::transform_up_with_subqueries`, as `transform` and `apply` don't.
-
-Hooks don't run for plans the client or the scheduler runs itself, such as
-`SHOW`, DDL, `SET` or a query of `information_schema` alone, for a session
-whose query planner is replaced with `with_ballista_query_planner` (unless that
-planner delegates to `BallistaQueryPlanner`, or calls
-`ballista_core::logical_plan_hook::run_logical_plan_hooks` on the plans it
-submits), or for a physical plan submitted with `execute_physical_plan`. They
-don't run for queries from a Python client either: its planner doesn't run them,
-and the scheduler doesn't hook the logical plan it's sent. The query of a client's
-`CREATE TABLE AS` runs on the cluster, so it is hooked.
+- Later runs hook only what is outside the cache, and see an empty relation in place
+  of its subplan. A table read both inside and outside a cache, or in caches first
+  reached by different runs, can be read at different versions.
+- The subplan is kept as soon as the hooks succeed, even if the run then fails or
+  never reaches the scheduler. A retry builds the cache from the versions the first
+  attempt chose, however much later it runs.
+- To read newer versions, call `cache()` on the original `DataFrame` again.
+- `EXPLAIN` doesn't build a cache, so it doesn't decide what one keeps.
 
 ## Example: Custom Object Store Integration
 
