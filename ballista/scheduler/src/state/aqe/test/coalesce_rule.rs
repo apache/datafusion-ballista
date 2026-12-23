@@ -600,9 +600,15 @@ async fn should_coalesce_the_readers_of_a_shared_stage() -> datafusion::error::R
 #[tokio::test]
 async fn should_replan_aggregate_with_expression_order_by()
 -> datafusion::error::Result<()> {
-    for query in [
-        "SELECT k, sum(v) AS s FROM t GROUP BY k ORDER BY -sum(v)",
-        "SELECT k, sum(v) AS s FROM t GROUP BY k ORDER BY s + 1",
+    for (query, expected_sort) in [
+        (
+            "SELECT k, sum(v) AS s FROM t GROUP BY k ORDER BY -sum(v)",
+            "SortPreservingMergeExec: [(- s@1) ASC NULLS LAST]",
+        ),
+        (
+            "SELECT k, sum(v) AS s FROM t GROUP BY k ORDER BY s + 1",
+            "SortPreservingMergeExec: [s@1 + 1 ASC NULLS LAST]",
+        ),
     ] {
         let ctx = coalesce_context(8, true);
 
@@ -650,6 +656,32 @@ async fn should_replan_aggregate_with_expression_order_by()
                 completed_stages += 1;
             }
         }
+
+        let final_plan = datafusion::physical_plan::displayable(planner.current_plan())
+            .indent(true)
+            .to_string();
+
+        assert!(
+            final_plan.contains("is_final=true"),
+            "expected a final adaptive plan for {query}:\n{final_plan}"
+        );
+        assert!(
+            final_plan.contains(expected_sort),
+            "expected sort expression `{expected_sort}` in final plan for {query}:\n{final_plan}"
+        );
+        assert_eq!(
+            final_plan.matches("ExchangeExec:").count(),
+            1,
+            "expected exactly one exchange in final plan for {query}:\n{final_plan}"
+        );
+        assert!(
+            final_plan.contains("AggregateExec: mode=FinalPartitioned"),
+            "expected final aggregate in plan for {query}:\n{final_plan}"
+        );
+        assert!(
+            final_plan.contains("AggregateExec: mode=Partial"),
+            "expected partial aggregate in plan for {query}:\n{final_plan}"
+        );
 
         assert!(completed_stages > 0, "expected stages for: {query}");
     }
