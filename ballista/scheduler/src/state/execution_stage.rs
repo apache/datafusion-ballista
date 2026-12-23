@@ -241,6 +241,11 @@ pub struct RunningStage {
     pub task_failure_numbers: Vec<usize>,
     /// Combined metrics of the already finished tasks in the stage, If it is None, no task is finished yet.
     pub stage_metrics: Option<Vec<MetricsSet>>,
+    /// The partitions that some metric in `stage_metrics` is for, or `None`
+    /// when they are not known (a stage rolled back from successful). A task
+    /// whose partitions none of them is for only adds its metrics, see
+    /// [`Self::update_task_metrics`].
+    pub stage_metrics_partitions: Option<HashSet<usize>>,
     /// How many operator metrics sets `plan` has, which is how many a task
     /// of this stage reports. A task that reports a different number ran a
     /// plan of a different shape and its metrics can't be merged.
@@ -709,6 +714,7 @@ impl RunningStage {
             task_infos: Vec::new(),
             task_failure_numbers: vec![0; partitions],
             stage_metrics: None,
+            stage_metrics_partitions: Some(HashSet::new()),
             plan_metrics_len: collect_plan_metrics(plan.as_ref()).len(),
             skipped_metrics_warned: false,
             plan,
@@ -1103,30 +1109,53 @@ impl RunningStage {
         let global_partitions =
             self.task_infos[task_id].global_input_partition_ids.clone();
 
-        let new_metrics_set = if let Some(combined_metrics) = &mut self.stage_metrics {
-            let metrics_values_array = metrics
-                .into_iter()
-                .map(|ms| Self::metrics_set_from_task_metrics(ms, &global_partitions))
-                .collect::<Result<Vec<_>>>()?;
+        let metrics_values_array = metrics
+            .into_iter()
+            .map(|ms| Self::metrics_set_from_task_metrics(ms, &global_partitions))
+            .collect::<Result<Vec<_>>>()?;
+        let reported: Vec<usize> = metrics_values_array
+            .iter()
+            .flat_map(|set| set.iter().filter_map(|m| m.partition()))
+            .collect();
 
-            combined_metrics
-                .iter_mut()
-                .zip(metrics_values_array)
-                .map(|(existing_metrics, new_task_metrics)| {
-                    Self::upsert_metrics_set_for_task(
-                        existing_metrics,
-                        new_task_metrics,
-                        &global_partitions,
-                    )
-                })
-                .collect()
-        } else {
-            metrics
-                .into_iter()
-                .map(|ms| Self::metrics_set_from_task_metrics(ms, &global_partitions))
-                .collect::<Result<Vec<_>>>()?
-        };
-        self.stage_metrics = Some(new_metrics_set);
+        match &mut self.stage_metrics {
+            None => self.stage_metrics = Some(metrics_values_array),
+            Some(combined_metrics) => {
+                // A task's first report replaces nothing, so its metrics are
+                // only added. Rebuilding the merged sets instead, as a retried
+                // task's report needs, copies every metric of the tasks
+                // before it, which made each update of a wide stage slower
+                // than the last on the scheduler's event loop.
+                let replaces_nothing =
+                    self.stage_metrics_partitions.as_ref().is_some_and(|seen| {
+                        !global_partitions.iter().any(|p| seen.contains(p))
+                    });
+                if replaces_nothing {
+                    for (existing, new_task_metrics) in
+                        combined_metrics.iter_mut().zip(metrics_values_array)
+                    {
+                        for metric in new_task_metrics.iter() {
+                            existing.push(Arc::clone(metric));
+                        }
+                    }
+                } else {
+                    *combined_metrics = combined_metrics
+                        .iter_mut()
+                        .zip(metrics_values_array)
+                        .map(|(existing_metrics, new_task_metrics)| {
+                            Self::upsert_metrics_set_for_task(
+                                existing_metrics,
+                                new_task_metrics,
+                                &global_partitions,
+                            )
+                        })
+                        .collect();
+                }
+            }
+        }
+        if let Some(seen) = &mut self.stage_metrics_partitions {
+            seen.extend(reported);
+        }
 
         Ok(())
     }
@@ -1427,6 +1456,7 @@ impl SuccessfulStage {
             // It is Ok to forget the previous task failure attempts
             task_failure_numbers: vec![0; self.partitions],
             stage_metrics,
+            stage_metrics_partitions: None,
             plan_metrics_len: collect_plan_metrics(self.plan.as_ref()).len(),
             skipped_metrics_warned: false,
             session_config: self.session_config.clone(),
