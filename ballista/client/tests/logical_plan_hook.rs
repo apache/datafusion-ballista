@@ -65,6 +65,24 @@ mod standalone {
         Ok(())
     }
 
+    /// The query of a `CREATE TABLE AS` runs on the cluster, so it is hooked,
+    /// though the client runs the statement itself.
+    #[tokio::test]
+    async fn should_hook_the_query_of_a_create_table_as() -> Result<()> {
+        let ctx = context(Arc::new(CountCalls::default())).await?;
+        ctx.sql("CREATE TABLE t AS SELECT column1 AS run FROM (VALUES (0))")
+            .await?;
+        let table = ctx.table_provider("t").await?;
+
+        let result = SessionContext::new().read_table(table)?.collect().await?;
+        assert_batches_eq!(
+            ["+-----+", "| run |", "+-----+", "| 1   |", "+-----+"],
+            &result
+        );
+
+        Ok(())
+    }
+
     /// A CSV table of `columns` in `dir`, partitioned by `day`, with one file for
     /// each of `days`.
     async fn orders(

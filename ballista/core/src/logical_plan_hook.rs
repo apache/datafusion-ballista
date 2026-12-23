@@ -23,7 +23,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
-use datafusion::common::{DFSchema, Result, plan_err, qualified_name};
+use datafusion::common::{
+    DFSchema, Result, plan_datafusion_err, plan_err, qualified_name,
+};
 use datafusion::logical_expr::{Extension, LogicalPlan, TableScan};
 
 use crate::extension::{BallistaCacheNode, SessionConfigExt};
@@ -225,7 +227,12 @@ async fn run_hooks(
 fn check_scan(scan: &TableScan, hook: &Arc<dyn LogicalPlanHook>) -> Result<()> {
     let mut source = scan.source.schema();
     if let Some(projection) = &scan.projection {
-        source = Arc::new(source.project(projection)?);
+        source = Arc::new(source.project(projection).map_err(|e| {
+            plan_datafusion_err!(
+                "logical plan hook {hook:?} made the scan of {} read a missing column: {e}",
+                scan.table_name
+            )
+        })?);
     }
     let source = DFSchema::try_from_qualified_schema(scan.table_name.clone(), &source)?;
     if !scan
@@ -552,7 +559,9 @@ mod tests {
             ),
             (
                 table(&[("a", int)]),
-                "Arrow error: Schema error: project index 1 out of bounds, max field 1",
+                "Error during planning: logical plan hook Swap made the scan of t \
+                 read a missing column: Schema error: project index 1 out of bounds, \
+                 max field 1",
             ),
         ] {
             let session = session(vec![Arc::new(Swap(source))]);
@@ -586,12 +595,11 @@ mod tests {
         let replace = session(vec![Arc::new(Replace(first(widened)?))]);
         hook(&first(planned.clone())?, &replace).await?;
 
-        let session = session(vec![Arc::new(Record::default())]);
+        let session = session(vec![Arc::new(Yield)]);
         assert_eq!(
             hook(&planned, &session).await.unwrap_err().to_string(),
-            "Error during planning: logical plan hook Record(Mutex { data: \
-             [\"BallistaCacheNode\\n  EmptyRelation: rows=0\"], poisoned: false, .. }) \
-             changed the schema from [a: Int64] to [a: Int64, b: Int64]"
+            "Error during planning: logical plan hook Yield changed the schema from \
+             [a: Int64] to [a: Int64, b: Int64]"
         );
         Ok(())
     }
@@ -705,10 +713,11 @@ mod tests {
         Ok(())
     }
 
-    /// A cache in a subquery is hooked once like any other.
+    /// A cache in a subquery is hooked once, and then hidden, like any other.
     #[tokio::test]
     async fn should_hook_a_cache_in_a_subquery_once() -> Result<()> {
-        let session = session(vec![Arc::new(CountCalls::default())]);
+        let record = Arc::new(Record::default());
+        let session = session(vec![Arc::new(CountCalls::default()), record.clone()]);
         let plan = LogicalPlanBuilder::from(values()?)
             .filter(exists(Arc::new(cache("c1", values()?))))?
             .build()?;
@@ -725,6 +734,21 @@ mod tests {
                 )
             );
         }
+        assert_eq!(
+            *record.0.lock().unwrap(),
+            [
+                "Filter: EXISTS (<subquery>)\
+                 \n  Subquery:\
+                 \n    BallistaCacheNode\
+                 \n      Values: (Int64(1))\
+                 \n  Values: (Int64(1))",
+                "Filter: EXISTS (<subquery>)\
+                 \n  Subquery:\
+                 \n    BallistaCacheNode\
+                 \n      EmptyRelation: rows=0\
+                 \n  Values: (Int64(2))",
+            ]
+        );
         Ok(())
     }
 
