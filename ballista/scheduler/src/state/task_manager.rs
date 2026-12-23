@@ -21,6 +21,7 @@ use crate::config::SchedulerConfig;
 use crate::physical_optimizer::file_group_balance::BalanceAndPruneFileGroups;
 use crate::planner::DefaultDistributedPlanner;
 use crate::scheduler_server::event::{QueryStageSchedulerEvent, SubmitPlan};
+use crate::scheduler_server::timestamp_millis;
 use crate::state::aqe::AdaptiveExecutionGraph;
 use crate::state::aqe::SchedulerExtensions;
 use crate::state::aqe::adaptive_rules::AdaptiveRules;
@@ -292,7 +293,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
     /// Then we will also save it to the active execution graph
     ///
     /// Shared entry point for logical and physical submissions.
-    #[allow(clippy::too_many_arguments)]
     pub async fn submit_plan(
         &self,
         job_id: &JobId,
@@ -465,7 +465,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
     }
 
     /// Submit a logical plan for distributed execution.
-    #[allow(clippy::too_many_arguments)]
     pub async fn submit_job(
         &self,
         job_id: &JobId,
@@ -490,7 +489,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
     /// goes through adaptive query planning (AQE) when
     /// `ballista.planner.adaptive.enabled` is set, and through the static
     /// distributed planner otherwise, like a logical submission.
-    #[allow(clippy::too_many_arguments)]
     pub async fn submit_physical_plan(
         &self,
         job_id: &JobId,
@@ -542,11 +540,11 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                 let graph = cached.read().await;
                 jobs.push(graph.deref().into());
             } else {
-                let graph = self.state
-                    .get_execution_graph(job_id)
+                let overview = self.state
+                    .get_job_overview(job_id)
                     .await?
                     .ok_or_else(|| BallistaError::Internal(format!("Error getting job overview, no execution graph found for job {job_id}")))?;
-                jobs.push((&graph).into());
+                jobs.push(overview);
             }
         }
         Ok(jobs)
@@ -562,8 +560,8 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
             if let Some(cached) = self.get_active_execution_graph(job_id) {
                 let graph = cached.read().await;
                 jobs.push(graph.deref().into());
-            } else if let Some(graph) = self.state.get_execution_graph(job_id).await? {
-                jobs.push((&graph).into());
+            } else if let Some(overview) = self.state.get_job_overview(job_id).await? {
+                jobs.push(overview);
             } else if let Some(job_status) = self.state.get_job_status(job_id).await? {
                 let (start_time, end_time) = match &job_status.status {
                     Some(job_status::Status::Running(r)) => (r.started_at, 0),
@@ -762,9 +760,9 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                 self.get_active_execution_graph(&job_id.clone().into())
             {
                 let mut graph = cached.write().await;
-                // A failure updating one job must not abort the batch and
-                // drop the remaining jobs' task updates. Log the failure and
-                // continue with the next job.
+                // An error updating one job must not drop the other jobs'
+                // updates. Fail that job, since skipping its updates would
+                // leave it stuck, and continue with the next.
                 match graph.update_task_status(
                     executor,
                     statuses,
@@ -772,12 +770,30 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                     self.stage_max_failures,
                 ) {
                     Ok(events) => events,
-                    Err(error) => {
-                        warn!(
-                            "Failed to update task statuses for job {job_id}, skipping its updates: {error}"
-                        );
-                        vec![]
-                    }
+                    Err(error) => match &graph.status().status {
+                        Some(job_status::Status::Running(running)) => {
+                            let queued_at = running.queued_at;
+                            let fail_message =
+                                format!("Failed to apply task status updates: {error}");
+                            error!("Job {job_id}: {fail_message}");
+                            // Fail the graph now, like the normal failure path,
+                            // so a later update for this job is not applied and
+                            // does not fail it a second time.
+                            graph.fail_job(fail_message.clone());
+                            vec![QueryStageSchedulerEvent::JobRunningFailed {
+                                job_id: job_id.into(),
+                                fail_message,
+                                queued_at,
+                                failed_at: timestamp_millis(),
+                            }]
+                        }
+                        _ => {
+                            warn!(
+                                "Ignoring a task status update error for job {job_id}, which is no longer running: {error}"
+                            );
+                            vec![]
+                        }
+                    },
                 }
             } else {
                 // TODO Deal with curator changed case
@@ -1097,7 +1113,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
     /// each task's plan is different.
     ///
     /// Fails if the plan holds a leaf that cannot be restricted to the slice.
-    #[allow(dead_code)]
     pub fn prepare_task_definition(
         &self,
         task: TaskDescription,
@@ -1188,7 +1203,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         Ok((unprepared_jobs, rejected_jobs))
     }
 
-    #[allow(dead_code)]
     /// Emit one `MultiTaskDefinition` per task. Previously grouped multiple
     /// tasks under one shared plan; now each task's plan is uniquely restricted
     /// to its assigned partition slice so we can't share encoding.
@@ -1305,6 +1319,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
 }
 
 /// Summary information about a job for display purposes.
+#[derive(Debug, PartialEq)]
 pub struct JobOverview {
     /// Unique identifier for this job.
     pub job_id: JobId,
@@ -1786,9 +1801,45 @@ mod tests {
             .active_job_cache
             .insert(valid_job_id.clone(), JobInfoCache::new(valid_graph));
 
-        manager
-            .update_task_statuses(&executor, vec![invalid_status, valid_status])
+        let (invalid_job_id, invalid_queued_at) = {
+            let graph = invalid_graph.read().await;
+            let queued_at = match &graph.status().status {
+                Some(job_status::Status::Running(running)) => running.queued_at,
+                other => panic!("job should be running, got {other:?}"),
+            };
+            (graph.job_id().clone(), queued_at)
+        };
+        let events = manager
+            .update_task_statuses(&executor, vec![invalid_status.clone(), valid_status])
             .await?;
+
+        // The job whose update failed is failed instead of left waiting.
+        assert!(events.iter().any(|event| matches!(
+            event,
+            QueryStageSchedulerEvent::JobRunningFailed { job_id, fail_message, queued_at, .. }
+                if *job_id == invalid_job_id
+                    && *queued_at == invalid_queued_at
+                    && fail_message.contains("Invalid stage ID")
+        )));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            QueryStageSchedulerEvent::JobRunningFailed { job_id, .. }
+                if *job_id == valid_job_id
+        )));
+
+        // The graph is failed right away, so another update that errors for
+        // the same job does not fail it a second time.
+        assert!(matches!(
+            invalid_graph.read().await.status().status,
+            Some(job_status::Status::Failed(_))
+        ));
+        let events = manager
+            .update_task_statuses(&executor, vec![invalid_status])
+            .await?;
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            QueryStageSchedulerEvent::JobRunningFailed { .. }
+        )));
 
         let graph = manager
             .get_active_execution_graph(&valid_job_id)

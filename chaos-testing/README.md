@@ -156,9 +156,8 @@ every child process log, so a recurrence in CI is diagnosable from the test
 output alone.
 
 Clients fetch results straight from the executors, as a client on the same
-network would. Set `CHAOS_RESULT_FETCH=proxy` or `CHAOS_RESULT_FETCH=result-service`
-to fetch through the scheduler's deprecated embedded proxy, or through a
-`chaos-result-service` that the harness spawns and advertises, instead. A test
+network would. Set `CHAOS_RESULT_FETCH=result-service` to fetch through a
+`chaos-result-service` that the harness spawns and advertises instead. A test
 can pin a mode with `TestClusterBuilder::result_fetch`. Each cluster prints its
 mode when it starts.
 
@@ -192,7 +191,7 @@ port-forwards — while the backend-agnostic fault-injection scenarios stay on t
 process harness:
 
 - **baseline** — a real query whose result must match plain local DataFusion
-  (exercises the mount, port-forward, flight proxy, and shuffle).
+  (exercises the mount, port-forwards, result service, and shuffle).
 - **G / [#2029](https://github.com/apache/datafusion-ballista/issues/2029)** —
   every executor is force-killed mid-query and the Deployment is held at zero: a
   total loss that is neither drained nor rescheduled (a graceful `scale 0` alone
@@ -245,11 +244,8 @@ Because the harness runs outside the cluster, a few pieces bridge the gap:
 - **Reaching the cluster.** The client talks to the scheduler's gRPC + REST
   (both on one port) through a `kubectl port-forward`. It fetches query results
   through a result service pod over a second port-forward (which the scheduler
-  advertises as its `advertise_flight_endpoint`) or through the scheduler's
-  embedded proxy, so it never contacts executor pod IPs directly. Each
-  scenario uses a fixed one of the two, so every run covers both;
-  `CHAOS_RESULT_FETCH` forces one for all of them. Direct fetches aren't
-  possible from outside the cluster.
+  advertises as its `advertise_flight_endpoint`), so it never contacts executor
+  pod IPs directly. Direct fetches aren't possible from outside the cluster.
 - **Pods.** Both expose `/healthz` + `/readyz` with liveness/readiness probes
   (the scheduler's readiness uses `/healthz`, not `/readyz`, so its Service
   routes before executors register), and use `imagePullPolicy: Never` since the

@@ -86,22 +86,12 @@ The result service checks no credentials, and it dials whichever executor addres
 names without checking that the address belongs to the cluster. Keep it on a trusted network.
 ```
 
-| Option                           | Description                                                                                                                                                                              |
-| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--advertise-flight-endpoint`    | The `HOST:PORT` address clients are told to fetch results from, instead of the executors: a result service, or a load balancer in front of one.                                          |
-| `--enable-embedded-flight-proxy` | **Deprecated, to be removed in 57.0.0.** Runs an Arrow Flight proxy inside the scheduler process, on the scheduler's own host and port, and points clients at the scheduler for results. |
-
-### The embedded proxy (deprecated)
-
-The scheduler can still proxy results itself with `--enable-embedded-flight-proxy`. This puts result
-traffic on the scheduler's process and thread pool, competing with query planning and task
-scheduling, and it scales only with the scheduler. It is deprecated in 56.0.0 and will be removed in
-57.0.0; the scheduler logs a warning at startup while it is enabled. To migrate, deploy a result
-service and set `--advertise-flight-endpoint` to its address.
+| Option                        | Description                                                                                                                                     |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--advertise-flight-endpoint` | The `HOST:PORT` address clients are told to fetch results from, instead of the executors: a result service, or a load balancer in front of one. |
 
 > `--advertise-flight-sql-endpoint` is accepted as a deprecated alias of
-> `--advertise-flight-endpoint`. Passing either flag with no value starts the deprecated embedded
-> proxy, is itself deprecated, and logs a warning.
+> `--advertise-flight-endpoint`.
 
 ## REST API
 

@@ -175,8 +175,8 @@ pub trait ExecutionGraph: Debug {
     ///
     /// Returns a mutable reference to the running stage if a suitable
     /// stage is found. task_id is assigned per-stage as
-    /// `task_infos.len()` at bind time (see `bind_one`), so no external
-    /// generator is needed.
+    /// `task_infos.len()` at bind time (see `RunningStage::append_task`),
+    /// so no external generator is needed.
     fn fetch_running_stage(&mut self, black_list: &[usize]) -> Option<&mut RunningStage>;
 
     /// Updates the job status.
@@ -365,7 +365,12 @@ pub trait ExecutionGraph: Debug {
     /// Returns the total number of stages in this execution graph.
     fn stage_count(&self) -> usize;
 
-    /// Clones execution graph
+    /// A copy of this graph that can run apart from it.
+    ///
+    /// This can't return an error. An adaptive graph whose planner can't be
+    /// copied returns a copy that still shares that planner's state with this
+    /// graph, so running the copy changes this graph's plan. Only a warning in
+    /// the log says so.
     fn cloned(&self) -> ExecutionGraphBox;
 
     /// The graph as a pipelined job's, which places every task at once, or
@@ -378,6 +383,22 @@ pub trait ExecutionGraph: Debug {
     fn as_pipelined_mut(&mut self) -> Option<&mut PipelinedExecutionGraph> {
         None
     }
+}
+
+/// The lowest id of a running stage of `stages` with a task to hand out.
+/// [`ExecutionGraph::pop_next_task`] hands out a task of this stage, so two
+/// graphs of one plan hand out the same tasks.
+#[cfg(test)]
+pub(crate) fn lowest_ready_stage_id(
+    stages: &HashMap<usize, ExecutionStage>,
+) -> Option<usize> {
+    stages
+        .iter()
+        .filter(|(_, stage)| {
+            matches!(stage, ExecutionStage::Running(stage) if stage.available_tasks() > 0)
+        })
+        .map(|(stage_id, _)| *stage_id)
+        .min()
 }
 
 /// Reset a still-Running task_info slot so its partitions return to pending.
@@ -773,6 +794,14 @@ impl StaticExecutionGraph {
             self.rerun_successful_stage(*stage_id);
         }
 
+        // Reset tasks of a running final stage re-run, so drop the entries they
+        // already added to the job's output. A stage with consumers had its
+        // outputs pruned from their inputs above.
+        self.output_locations.retain(|loc| {
+            loc.executor_meta.id != executor_id
+                || !reset_running_stage.contains(&loc.partition_id.stage_id)
+        });
+
         let mut reset_stage = HashSet::new();
         reset_stage.extend(reset_running_stage);
         reset_stage.extend(rollback_resolved_stages);
@@ -875,12 +904,6 @@ impl ExecutionGraph for StaticExecutionGraph {
             .values()
             .all(|s| matches!(s, ExecutionStage::Successful(_)))
     }
-
-    // pub fn is_complete(&self) -> bool {
-    //     self.stages
-    //         .values()
-    //         .all(|s| matches!(s, ExecutionStage::Successful(_)))
-    // }
 
     /// Revive the execution graph by converting the resolved stages to running stages
     /// If any stages are converted, return true; else false.
@@ -1794,13 +1817,8 @@ impl ExecutionGraph for StaticExecutionGraph {
         let job_id = self.job_id.clone();
         let session_id = self.session_id.clone();
 
-        let mut next_task = self.stages.iter_mut().find(|(_stage_id, stage)| {
-            if let ExecutionStage::Running(stage) = stage {
-                stage.available_tasks() > 0
-            } else {
-                false
-            }
-        }).map(|(stage_id, stage)| {
+        let ready_id = lowest_ready_stage_id(&self.stages);
+        let mut next_task = ready_id.and_then(|id| self.stages.get_mut(&id).map(|stage| (id, stage))).map(|(stage_id, stage)| {
             if let ExecutionStage::Running(stage) = stage {
                 // pop_next_task hands out a single-partition task — bind path
                 // sized to `exec.vcores` lives in `cluster::bind_task_*`.
@@ -1810,51 +1828,14 @@ impl ExecutionGraph for StaticExecutionGraph {
                         "Error getting next task for job {job_id}: Stage {stage_id} is ready but has no pending tasks"
                     )));
                 }
-                // task_id is the append slot in `task_infos` — assigned as
-                // `task_infos.len()` at bind time. `(job_id, stage_id, task_id)`
-                // is globally unique.
-                let task_id = stage.task_infos.len();
-                let task_attempt = input_partition_ids
-                    .iter()
-                    .map(|pid| stage.task_failure_numbers[*pid])
-                    .max()
-                    .unwrap_or(0);
-                let task_info = TaskInfo {
-                    task_id,
-                    scheduled_time: SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis(),
-                    // Those times will be updated when the task finish
-                    launch_time: 0,
-                    start_exec_time: 0,
-                    end_exec_time: 0,
-                    finish_time: 0,
-                    task_status: task_status::Status::Running(RunningTask {
-                        executor_id: executor_id.to_owned()
-                    }),
-                    global_input_partition_ids: input_partition_ids.clone(),
-                    vcores_consumed: input_partition_ids.len() as u32,
-                };
-                stage.task_infos.push(task_info);
-
-                let key = TaskKey {
-                    job_id,
-                    stage_id: *stage_id,
-                    task_id,
-                };
-
                 let vcores_consumed = input_partition_ids.len() as u32;
-                Ok(TaskDescription {
-                    session_id,
-                    key,
-                    stage_attempt_num: stage.stage_attempt_num,
-                    task_attempt,
-                    global_input_partition_ids: input_partition_ids,
+                Ok(stage.append_task(
+                    &session_id,
+                    &job_id,
+                    executor_id,
+                    input_partition_ids,
                     vcores_consumed,
-                    plan: stage.plan.clone(),
-                    session_config: self.session_config.clone()
-                })
+                ))
             } else {
                 Err(BallistaError::General(format!("Stage {stage_id} is not a running stage")))
             }
@@ -2188,9 +2169,9 @@ mod test {
         aggregation_logical_plan, drain_tasks, execution_failure, fail_plan_rewrites,
         fetch_partition_failure, graph_from_physical, mock_completed_task, mock_executor,
         mock_failed_task, revive_graph_and_complete_next_stage,
-        revive_graph_and_complete_next_stage_with_executor, test_aggregation_plan,
-        test_coalesce_plan, test_join_plan, test_two_aggregations_plan,
-        test_union_all_plan, test_union_plan,
+        revive_graph_and_complete_next_stage_with_executor, test_adaptive_join_plan,
+        test_aggregation_plan, test_coalesce_plan, test_join_plan,
+        test_two_aggregations_plan, test_union_all_plan, test_union_plan,
     };
     use ballista_core::JobId;
     use ballista_core::execution_plans::ShuffleReaderExec;
@@ -2379,6 +2360,9 @@ mod test {
         Ok(())
     }
 
+    /// Draining a graph of each plan completes it. A graph of the join, static
+    /// or adaptive, hands out its tasks in stage id order, and another graph
+    /// of the join hands out the same tasks.
     #[tokio::test]
     async fn test_drain_tasks() -> Result<()> {
         let mut agg_graph = test_aggregation_plan(4).await;
@@ -2403,11 +2387,44 @@ mod test {
 
         let mut join_graph = test_join_plan(4).await;
 
-        drain_tasks(&mut join_graph)?;
+        let join_tasks = drain_tasks(&mut join_graph)?;
 
         println!("{join_graph:?}");
 
         assert!(join_graph.is_successful(), "Failed to complete join plan");
+        let join_task_stages: Vec<usize> =
+            join_tasks.iter().map(|(stage_id, _)| *stage_id).collect();
+        assert!(
+            join_task_stages.is_sorted(),
+            "the stages of the join plan's tasks, in the order they were handed out: \
+             {join_task_stages:?}"
+        );
+        assert_eq!(
+            drain_tasks(&mut test_join_plan(4).await)?,
+            join_tasks,
+            "the tasks another graph of the join plan hands out"
+        );
+
+        let mut adaptive_join_graph = test_adaptive_join_plan(4).await;
+        let adaptive_join_tasks = drain_tasks(&mut adaptive_join_graph)?;
+        assert!(
+            adaptive_join_graph.is_successful(),
+            "the adaptive graph of the join plan succeeded"
+        );
+        let adaptive_join_task_stages: Vec<usize> = adaptive_join_tasks
+            .iter()
+            .map(|(stage_id, _)| *stage_id)
+            .collect();
+        assert!(
+            adaptive_join_task_stages.is_sorted(),
+            "the stages of the adaptive join's tasks, in the order they were handed \
+             out: {adaptive_join_task_stages:?}"
+        );
+        assert_eq!(
+            drain_tasks(&mut test_adaptive_join_plan(4).await)?,
+            adaptive_join_tasks,
+            "the tasks another adaptive graph of the join plan hands out"
+        );
 
         let mut union_all_graph = test_union_all_plan(4).await;
 
@@ -3006,6 +3023,40 @@ mod test {
         Ok(())
     }
 
+    /// A running final stage re-runs a lost executor's finished tasks, so their
+    /// old entries must leave the job's output.
+    #[tokio::test]
+    async fn test_executor_loss_discards_reset_final_outputs() -> Result<()> {
+        let executor1 = mock_executor("executor-id1".to_string());
+        let executor2 = mock_executor("executor-id2".to_string());
+        let mut agg_graph = test_aggregation_plan(4).await;
+        // Stage 1 runs on executor 1, so losing executor 2 resets final-stage
+        // tasks without rolling the stage back.
+        revive_graph_and_complete_next_stage(&mut agg_graph)?;
+
+        // Final-stage task 0 succeeds on executor 1 and task 1 on executor 2,
+        // which is then lost.
+        for executor in [&executor1, &executor2] {
+            let task = agg_graph.pop_next_task(&executor.id)?.unwrap();
+            let statuses = vec![mock_completed_task(task, &executor.id)];
+            agg_graph.update_task_status(executor, statuses, 4, 4)?;
+        }
+        agg_graph.reset_stages_on_lost_executor(&executor2.id)?;
+
+        drain_tasks(&mut agg_graph)?;
+        assert!(agg_graph.is_successful());
+        // Task 0's output stays and task 1's is gone; tasks 2-4 run partitions 1-3.
+        assert_eq!(
+            location_keys(&agg_graph.output_locations()),
+            [(0, 0), (0, 2), (0, 3), (0, 4)]
+        );
+
+        // A finished job's output stays: nothing would re-run it.
+        agg_graph.reset_stages_on_lost_executor(&executor1.id)?;
+        assert_eq!(agg_graph.output_locations().len(), 4);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_many_fetch_failures_in_one_stage() -> Result<()> {
         let executor1 = mock_executor("executor-id1".to_string());
@@ -3441,11 +3492,6 @@ mod test {
 
         Ok(())
     }
-
-    // #[tokio::test]
-    // async fn test_shuffle_files_should_cleaned_after_fetch_failure() -> Result<()> {
-    //     todo!()
-    // }
 
     fn wrapped_fetch_failed_task(
         executor_id: &str,

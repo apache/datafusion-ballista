@@ -222,7 +222,6 @@ pub(crate) async fn startup_with_incoming<
     Ok(server)
 }
 
-#[allow(clippy::clone_on_copy)]
 async fn register_executor(
     scheduler: &mut SchedulerGrpcClient<Channel>,
     executor: Arc<Executor>,
@@ -279,8 +278,6 @@ struct ExecutorEnv {
     /// Receive stop executor request from rpc.
     tx_stop: mpsc::Sender<bool>,
 }
-
-unsafe impl Sync for ExecutorEnv {}
 
 /// Global flag indicating whether the executor is terminating. This should be
 /// set to `true` when the executor receives a shutdown signal

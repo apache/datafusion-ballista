@@ -55,16 +55,16 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
-      # Use the --no-install-package to only install the dependencies
-      # but do not yet build the rust library
+      # Ruff and the stub check need only the dev dependency group, not the Rust
+      # library or datafusion.
       - name: Install dependencies
         run: |
           cd python
-          uv sync --dev --no-install-package ballista
+          uv sync --only-dev
 
       # Update output format to enable automatic inline annotations.
       - name: Run Ruff

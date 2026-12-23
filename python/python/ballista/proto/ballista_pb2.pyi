@@ -119,7 +119,7 @@ class RuntimeFilterExecNode(_message.Message):
     def __init__(self, filter_id: _Optional[int] = ..., key: _Optional[_Union[_datafusion_pb2.PhysicalExprNode, _Mapping]] = ..., build: _Optional[bool] = ..., payload: _Optional[_Union[RuntimeFilterPayload, _Mapping]] = ...) -> None: ...
 
 class RuntimeFilterPayload(_message.Message):
-    __slots__ = ("filter_id", "version", "bloom", "has_null", "has_in_set", "in_hashes", "min", "max")
+    __slots__ = ("filter_id", "version", "bloom", "has_null", "has_in_set", "in_hashes", "min", "max", "in_values")
     FILTER_ID_FIELD_NUMBER: _ClassVar[int]
     VERSION_FIELD_NUMBER: _ClassVar[int]
     BLOOM_FIELD_NUMBER: _ClassVar[int]
@@ -128,6 +128,7 @@ class RuntimeFilterPayload(_message.Message):
     IN_HASHES_FIELD_NUMBER: _ClassVar[int]
     MIN_FIELD_NUMBER: _ClassVar[int]
     MAX_FIELD_NUMBER: _ClassVar[int]
+    IN_VALUES_FIELD_NUMBER: _ClassVar[int]
     filter_id: int
     version: int
     bloom: bytes
@@ -136,7 +137,8 @@ class RuntimeFilterPayload(_message.Message):
     in_hashes: _containers.RepeatedScalarFieldContainer[int]
     min: _datafusion_common_pb2.ScalarValue
     max: _datafusion_common_pb2.ScalarValue
-    def __init__(self, filter_id: _Optional[int] = ..., version: _Optional[int] = ..., bloom: _Optional[bytes] = ..., has_null: _Optional[bool] = ..., has_in_set: _Optional[bool] = ..., in_hashes: _Optional[_Iterable[int]] = ..., min: _Optional[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]] = ..., max: _Optional[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]] = ...) -> None: ...
+    in_values: _containers.RepeatedCompositeFieldContainer[_datafusion_common_pb2.ScalarValue]
+    def __init__(self, filter_id: _Optional[int] = ..., version: _Optional[int] = ..., bloom: _Optional[bytes] = ..., has_null: _Optional[bool] = ..., has_in_set: _Optional[bool] = ..., in_hashes: _Optional[_Iterable[int]] = ..., min: _Optional[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]] = ..., max: _Optional[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]] = ..., in_values: _Optional[_Iterable[_Union[_datafusion_common_pb2.ScalarValue, _Mapping]]] = ...) -> None: ...
 
 class PipelinedShuffleWriterExecNode(_message.Message):
     __slots__ = ("job_id", "stage_id", "output_partitioning", "broadcast")
@@ -1519,14 +1521,12 @@ class JobStatus(_message.Message):
     def __init__(self, job_id: _Optional[str] = ..., job_name: _Optional[str] = ..., queued: _Optional[_Union[QueuedJob, _Mapping]] = ..., running: _Optional[_Union[RunningJob, _Mapping]] = ..., failed: _Optional[_Union[FailedJob, _Mapping]] = ..., successful: _Optional[_Union[SuccessfulJob, _Mapping]] = ...) -> None: ...
 
 class GetJobStatusResult(_message.Message):
-    __slots__ = ("status", "local", "external")
+    __slots__ = ("status", "flight_endpoint")
     STATUS_FIELD_NUMBER: _ClassVar[int]
-    LOCAL_FIELD_NUMBER: _ClassVar[int]
-    EXTERNAL_FIELD_NUMBER: _ClassVar[int]
+    FLIGHT_ENDPOINT_FIELD_NUMBER: _ClassVar[int]
     status: JobStatus
-    local: bool
-    external: str
-    def __init__(self, status: _Optional[_Union[JobStatus, _Mapping]] = ..., local: _Optional[bool] = ..., external: _Optional[str] = ...) -> None: ...
+    flight_endpoint: str
+    def __init__(self, status: _Optional[_Union[JobStatus, _Mapping]] = ..., flight_endpoint: _Optional[str] = ...) -> None: ...
 
 class FilePartitionMetadata(_message.Message):
     __slots__ = ("filename",)

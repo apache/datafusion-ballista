@@ -44,7 +44,7 @@ pub const BALLISTA_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// instead (see [`crate::version`]), so a change that also reaches clients,
 /// such as the shuffle fetch they use to read results, must keep working for
 /// older clients of the same major version.
-pub const BALLISTA_PROTOCOL_VERSION: u32 = 4;
+pub const BALLISTA_PROTOCOL_VERSION: u32 = 5;
 
 /// Prints the current Ballista version to stdout.
 pub fn print_version() {
@@ -81,8 +81,6 @@ pub mod event_loop;
 pub mod execution_plans;
 /// Extension traits and utilities for DataFusion integration.
 pub mod extension;
-/// Arrow Flight service which proxies partition fetches to executors.
-pub mod flight_proxy_service;
 pub mod hll;
 /// Strongly-typed string identifiers (job ids, job names, ...).
 pub mod ids;

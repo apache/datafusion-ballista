@@ -89,6 +89,11 @@ const HEARTBEAT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// lost: `Notify` stores the permit and the next `notified().await` returns
 /// immediately.
 ///
+/// The idle wait also ends as soon as a task on this executor finishes, and a
+/// poll that reported task statuses is followed by another poll without
+/// sleeping, so the next stage's tasks are picked up without waiting out the
+/// idle interval.
+///
 /// **Shared semaphores**: when one semaphore is shared across loops that
 /// connect to different schedulers, each scheduler independently sees the
 /// current free capacity and may dispatch up to that many vcores' worth of
@@ -143,6 +148,7 @@ where
 
     let (task_status_sender, mut task_status_receiver) =
         std::sync::mpsc::channel::<TaskStatus>();
+    let task_finished = Arc::new(Notify::new());
     info!("Starting poll work loop with scheduler");
 
     let dedicated_executor =
@@ -173,12 +179,16 @@ where
             Err(_) => {}
         }
 
-        // Keeps track of whether we received task in last iteration
-        // to avoid going in sleep mode between polling
+        // Keeps track of whether we received tasks or reported statuses in this
+        // iteration, to avoid going in sleep mode between polling
         let mut active_job = false;
 
+        // The statuses sent so far are drained below, so the wake-up stored for
+        // them must not end the idle sleep after this poll.
+        task_finished.notified().now_or_never();
         let task_status: Vec<TaskStatus> =
             sample_tasks_status(&mut task_status_receiver).await;
+        let reported_status = !task_status.is_empty();
 
         let poll_work_result: Result<tonic::Response<PollWorkResult>, tonic::Status> =
             scheduler
@@ -196,7 +206,7 @@ where
                     tasks,
                     jobs_to_clean,
                 } = result.into_inner();
-                active_job = !tasks.is_empty();
+                active_job = !tasks.is_empty() || reported_status;
 
                 // Clean up any state related to the listed jobs
                 for cleanup in jobs_to_clean {
@@ -237,6 +247,7 @@ where
                         executor.clone(),
                         permit,
                         task_status_sender.clone(),
+                        task_finished.clone(),
                         task.clone(),
                         &codec,
                         &dedicated_executor,
@@ -303,10 +314,14 @@ where
                         () = notify.notified() => {
                             debug!("Received poll_now notification, polling immediately");
                         }
+                        () = task_finished.notified() => {}
                     }
                 }
                 None => {
-                    tokio::time::sleep(IDLE_POLL_INTERVAL).await;
+                    tokio::select! {
+                        () = tokio::time::sleep(IDLE_POLL_INTERVAL) => {}
+                        () = task_finished.notified() => {}
+                    }
                 }
             }
         }
@@ -352,6 +367,7 @@ async fn run_received_task<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
     executor: Arc<Executor>,
     permit: OwnedSemaphorePermit,
     task_status_sender: Sender<TaskStatus>,
+    task_finished: Arc<Notify>,
     task: TaskDefinition,
     codec: &BallistaCodec<T, U>,
     dedicated_executor: &DedicatedExecutor,
@@ -379,7 +395,10 @@ async fn run_received_task<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
     let session_config = executor.produce_config();
     let session_config = session_config.update_from_key_value_pair(&task.props);
 
-    let task_scalar_functions = executor.function_registry.scalar_functions.clone();
+    let task_scalar_functions = ballista_core::extension::scalar_functions_with_config(
+        executor.function_registry.scalar_functions.clone(),
+        session_config.options(),
+    );
     let task_aggregate_functions = executor.function_registry.aggregate_functions.clone();
     let task_window_functions = executor.function_registry.window_functions.clone();
     let task_higher_order_functions =
@@ -501,6 +520,7 @@ async fn run_received_task<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
                 runtime_filters,
             },
         ));
+        task_finished.notify_one();
 
         // Release the permit after the work is done
         drop(permit);
@@ -634,9 +654,11 @@ mod tests {
         Err(Status::unimplemented("not called by the poll loop"))
     }
 
-    /// A scheduler that hands out one task on the first poll and nothing after.
+    /// A scheduler that hands out one task on the first poll and nothing after,
+    /// and records the number of task statuses each poll reports.
     struct MockScheduler {
         task: Mutex<Option<TaskDefinition>>,
+        polls: Arc<Mutex<Vec<usize>>>,
     }
 
     #[tonic::async_trait]
@@ -645,8 +667,11 @@ mod tests {
 
         async fn poll_work(
             &self,
-            _: Request<PollWorkParams>,
+            request: Request<PollWorkParams>,
         ) -> GrpcResult<PollWorkResult> {
+            self.polls
+                .lock()
+                .push(request.into_inner().task_status.len());
             Ok(Response::new(PollWorkResult {
                 tasks: self.task.lock().take().into_iter().collect(),
                 jobs_to_clean: vec![],
@@ -752,10 +777,24 @@ mod tests {
         }
     }
 
+    /// Well under `NOTIFIED_IDLE_POLL_INTERVAL`, so an idle loop is still
+    /// sleeping when a `settle` ends.
+    const SETTLE: Duration = Duration::from_millis(300);
+
+    /// Lets `SETTLE` pass on a paused clock, which advances only once the poll
+    /// loop has nothing left to do. The clock runs otherwise: tasks run on the
+    /// executor's own threads, and a paused clock would not wait for them.
+    async fn settle() {
+        tokio::time::pause();
+        tokio::time::sleep(SETTLE).await;
+        tokio::time::resume();
+    }
+
     /// Runs the poll loop of an idle `VCORES`-vcore executor against a scheduler
     /// that hands it one task charged `vcores_consumed` vcores, and asserts that
     /// `expected_free` vcores were free while that task ran. Also checks that
-    /// the task gives them all back once it finishes.
+    /// the task gives them all back once it finishes, and that the loop then
+    /// reports it, polls once more without sleeping, and goes idle.
     async fn assert_free_vcores_while_task_runs(
         vcores_consumed: usize,
         expected_free: usize,
@@ -780,16 +819,18 @@ mod tests {
             Arc::new(engine.clone()),
         ));
 
+        let polls = Arc::default();
         let scheduler =
             SchedulerGrpcClient::new(SchedulerGrpcServer::new(MockScheduler {
                 task: Mutex::new(Some(task_definition(vcores_consumed as u32))),
+                polls: Arc::clone(&polls),
             }));
         let free_vcores = Arc::new(Semaphore::new(VCORES));
         let handle = tokio::spawn(poll_loop(
             scheduler,
             executor,
             BallistaCodec::default(),
-            None,
+            Some(Arc::new(Notify::new())),
             Some(free_vcores.clone()),
             ExecutorHealth::new(),
         ));
@@ -799,18 +840,26 @@ mod tests {
             .expect("the task never started; the poll loop is stuck acquiring vcores");
         let free_while_running = free_vcores.available_permits();
 
+        settle().await;
         engine.release.notify_one();
         // All the vcores can be taken at once only after the task gives its own back.
-        let _all_back =
+        drop(
             tokio::time::timeout(TIMEOUT, free_vcores.acquire_many(VCORES as u32))
                 .await
                 .expect("the finished task never gave its vcores back")
-                .unwrap();
+                .unwrap(),
+        );
+        settle().await;
 
         handle.abort();
         assert_eq!(
             free_while_running, expected_free,
             "vcores free while a task charged {vcores_consumed} runs on {VCORES} vcores"
+        );
+        assert!(
+            polls.lock().ends_with(&[1, 0]),
+            "statuses reported by each poll should end with the finished task's, then none: {:?}",
+            polls.lock()
         );
     }
 

@@ -35,6 +35,7 @@ use log::{debug, warn};
 use std::fmt::Display;
 
 use crate::cache::is_external_stage_id;
+use ballista_core::JobId;
 use ballista_core::error::{BallistaError, Result};
 use ballista_core::execution_plans::{
     PipelinedShuffleWriterExec, RangeShuffleWriterExec, ShuffleReaderExec,
@@ -48,10 +49,11 @@ use ballista_core::serde::protobuf::{
     SuccessfulTask, TaskKilled, TaskStatus, WindowStateReport,
 };
 use ballista_core::serde::protobuf::{RunningTask, task_status};
-use ballista_core::serde::scheduler::PartitionLocation;
+use ballista_core::serde::scheduler::{PartitionLocation, TaskKey};
 use ballista_core::utils::collect_plan_metrics;
 
 use crate::display::DisplayableBallistaExecutionPlan;
+use crate::state::execution_graph::{TaskDescription, create_task_info};
 
 /// A stage in the ExecutionGraph representing a set of tasks that can be executed concurrently.
 ///
@@ -310,7 +312,6 @@ pub struct FailedStage {
     pub partitions: usize,
     /// Stage ID of the stage that will take this stages outputs as inputs.
     /// If `output_links` is empty then this the final stage in the `ExecutionGraph`
-    #[allow(dead_code)] // not used at the moment, will be used later
     pub output_links: Vec<usize>,
     /// `ExecutionPlan` for this stage
     pub plan: Arc<dyn ExecutionPlan>,
@@ -318,7 +319,6 @@ pub struct FailedStage {
     /// Append-only, indexed by task_id (bind order).
     pub task_infos: Vec<TaskInfo>,
     /// Combined metrics of the already finished tasks in the stage, If it is None, no task is finished yet.
-    #[allow(dead_code)] // not used at the moment, will be used later
     pub stage_metrics: Option<Vec<MetricsSet>>,
     /// Error message
     pub error_message: String,
@@ -392,7 +392,6 @@ impl PendingPartitions {
 
 /// Information about a task's execution lifecycle and current status.
 #[derive(Clone)]
-#[allow(dead_code)] // we may use the fields later
 pub struct TaskInfo {
     /// Unique task identifier within the execution graph.
     pub task_id: usize,
@@ -719,6 +718,50 @@ impl RunningStage {
         }
     }
 
+    /// Append a task over `input_partition_ids` to this stage, running on
+    /// `executor_id`, and return its description for dispatch.
+    ///
+    /// The task's id is its append slot in `task_infos`, which makes
+    /// `(job_id, stage_id, task_id)` globally unique. The caller draws the
+    /// partitions (usually from `pending`) and accounts for the vcores.
+    ///
+    /// `vcores_consumed` is recorded on both the `TaskInfo` and the description.
+    /// A caller whose tasks hold no vcores of their own passes 0 and sets the
+    /// description's value itself.
+    pub(crate) fn append_task(
+        &mut self,
+        session_id: &str,
+        job_id: &JobId,
+        executor_id: &str,
+        input_partition_ids: Vec<usize>,
+        vcores_consumed: u32,
+    ) -> TaskDescription {
+        let task_id = self.task_infos.len();
+        let task_attempt = input_partition_ids
+            .iter()
+            .map(|pid| self.task_failure_numbers[*pid])
+            .max()
+            .unwrap_or(0);
+        let mut task_info = create_task_info(executor_id.to_string(), task_id);
+        task_info.global_input_partition_ids = input_partition_ids.clone();
+        task_info.vcores_consumed = vcores_consumed;
+        self.task_infos.push(task_info);
+        TaskDescription {
+            session_id: session_id.to_string(),
+            key: TaskKey {
+                job_id: job_id.clone(),
+                stage_id: self.stage_id,
+                task_id,
+            },
+            stage_attempt_num: self.stage_attempt_num,
+            task_attempt,
+            global_input_partition_ids: input_partition_ids,
+            vcores_consumed,
+            plan: self.plan.clone(),
+            session_config: self.session_config.clone(),
+        }
+    }
+
     /// Replace the plan before dispatch and refresh the expected task metrics shape.
     pub(crate) fn replace_plan(&mut self, plan: Arc<dyn ExecutionPlan>) {
         self.plan_metrics_len = collect_plan_metrics(plan.as_ref()).len();
@@ -926,7 +969,13 @@ impl RunningStage {
     /// failure counters using the task's `global_input_partition_ids`.
     pub fn update_task_info(&mut self, task_id: usize, status: TaskStatus) -> bool {
         debug!("Updating TaskInfo for task_id {task_id}");
-        let task_info = &self.task_infos[task_id];
+        let Some(task_info) = self.task_infos.get(task_id) else {
+            warn!(
+                "Ignore TaskStatus update for task_id {task_id} of stage {}, which has no such task",
+                self.stage_id
+            );
+            return false;
+        };
         if let task_status::Status::Failed(FailedTask {
             failed_reason:
                 Some(FailedReason::TaskKilled(_)) | Some(FailedReason::ResultLost(_)),
@@ -2064,10 +2113,11 @@ mod tests {
         ));
     }
 
-    /// After `reset_tasks` marks a task as ResultLost, a late status update
-    /// from the (now lost) executor must be rejected without panicking.
+    /// Once `reset_tasks` marks a task as ResultLost, a late status from its
+    /// lost executor is rejected. So is a status for a task the stage never
+    /// handed out, which leaves the stage as it was.
     #[test]
-    fn test_update_task_info_after_executor_lost() {
+    fn test_update_task_info_rejects_lost_and_unknown_tasks() {
         let mut stage = make_running_stage(2);
         append_running_task(&mut stage, 0, "executor-1", vec![0]);
         append_running_task(&mut stage, 1, "executor-1", vec![1]);
@@ -2077,22 +2127,57 @@ mod tests {
         // Executor heartbeat times out - tasks are marked lost and
         // their partitions get pushed back to pending.
         let reset_count = stage.reset_tasks("executor-1");
-        assert_eq!(reset_count, 2);
-        assert_eq!(stage.pending.remaining(), 2);
-        assert!(matches!(
-            &stage.task_infos[0].task_status,
-            task_status::Status::Failed(FailedTask {
-                failed_reason: Some(FailedReason::ResultLost(_)),
-                ..
-            })
-        ));
+        assert_eq!(reset_count, 2, "the tasks reset");
+        assert_eq!(
+            stage.pending.remaining(),
+            2,
+            "the pending partitions after the reset"
+        );
+        assert!(
+            matches!(
+                &stage.task_infos[0].task_status,
+                task_status::Status::Failed(FailedTask {
+                    failed_reason: Some(FailedReason::ResultLost(_)),
+                    ..
+                })
+            ),
+            "the reset task is lost"
+        );
 
-        // Late status update from the (now lost) executor.
-        let status = make_task_status(0);
-        let result = stage.update_task_info(0, status);
+        assert!(
+            !stage.update_task_info(0, make_task_status(0)),
+            "a late status from the lost executor is rejected"
+        );
 
-        // Should gracefully reject the update, not panic.
-        assert!(!result);
+        let failure_numbers = stage.task_failure_numbers.clone();
+        assert!(
+            !stage.update_task_info(2, make_task_status(2)),
+            "a status for a task the stage never handed out is rejected"
+        );
+        assert_eq!(
+            stage.task_infos.len(),
+            2,
+            "the stage's tasks after the unknown task's status"
+        );
+        assert!(
+            stage.task_infos.iter().all(|info| matches!(
+                info.task_status,
+                task_status::Status::Failed(FailedTask {
+                    failed_reason: Some(FailedReason::ResultLost(_)),
+                    ..
+                })
+            )),
+            "the stage's tasks are still lost after the unknown task's status"
+        );
+        assert_eq!(
+            stage.pending.remaining(),
+            2,
+            "the stage's pending partitions after the unknown task's status"
+        );
+        assert_eq!(
+            stage.task_failure_numbers, failure_numbers,
+            "the stage's failure counts after the unknown task's status"
+        );
     }
 
     #[test]

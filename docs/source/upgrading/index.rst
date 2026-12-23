@@ -24,6 +24,7 @@ Each major version has an upgrade guide. Minor and patch releases need no upgrad
 .. toctree::
    :maxdepth: 1
 
+   Ballista 57.0.0 <57.0.0>
    Ballista 56.0.0 <56.0.0>
    Ballista 55.0.0 <55.0.0>
    Ballista 54.0.0 <54.0.0>

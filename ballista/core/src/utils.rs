@@ -267,7 +267,7 @@ pub fn create_write_options(
 /// result into tens of MB. Dense columns are left alone, because compacting
 /// them would copy every string to save at most half the bytes. Arrow's
 /// `BatchCoalescer` uses the same threshold before copying strings.
-pub(crate) fn compact_sparse_view_columns(batch: RecordBatch) -> Result<RecordBatch> {
+pub fn compact_sparse_view_columns(batch: RecordBatch) -> Result<RecordBatch> {
     let mut compacted = false;
     let columns: Vec<ArrayRef> = batch
         .columns()
