@@ -18,11 +18,13 @@
 //! [`LogicalPlanHook`]s for testing where and how often hooks run.
 
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use datafusion::catalog::Session;
+use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Result, exec_err};
+use datafusion::datasource::provider_as_source;
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, Values, lit};
 
 use crate::logical_plan_hook::LogicalPlanHook;
@@ -91,5 +93,51 @@ impl LogicalPlanHook for RemoveAllRows {
         _session: &dyn Session,
     ) -> Result<LogicalPlan> {
         LogicalPlanBuilder::from(plan).filter(lit(false))?.build()
+    }
+}
+
+/// Makes every scan read `self.0`, with the columns, filters and limit it was
+/// planned with, as a hook that pins table versions does.
+#[derive(Debug)]
+pub struct ReadVersion(Mutex<Arc<dyn TableProvider>>);
+
+impl ReadVersion {
+    /// A hook that makes scans read `version`.
+    pub fn new(version: Arc<dyn TableProvider>) -> Self {
+        Self(Mutex::new(version))
+    }
+
+    /// Makes scans read `version` from the next run on.
+    pub fn set(&self, version: Arc<dyn TableProvider>) {
+        *self.0.lock().unwrap() = version;
+    }
+}
+
+#[async_trait]
+impl LogicalPlanHook for ReadVersion {
+    async fn before_submit(
+        &self,
+        plan: LogicalPlan,
+        _session: &dyn Session,
+    ) -> Result<LogicalPlan> {
+        let source = provider_as_source(Arc::clone(&self.0.lock().unwrap()));
+        let plan = plan.transform_up_with_subqueries(|node| {
+            Ok(match node {
+                LogicalPlan::TableScan(mut scan) => {
+                    // `projection` holds positions in the old source's schema.
+                    let schema = source.schema();
+                    let columns = scan.projected_schema.fields().iter();
+                    scan.projection = Some(
+                        columns
+                            .map(|field| schema.index_of(field.name()))
+                            .collect::<Result<_, _>>()?,
+                    );
+                    scan.source = Arc::clone(&source);
+                    Transformed::yes(LogicalPlan::TableScan(scan))
+                }
+                node => Transformed::no(node),
+            })
+        })?;
+        Ok(plan.data)
     }
 }

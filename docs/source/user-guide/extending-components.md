@@ -116,8 +116,13 @@ hooked on every run like the rest of the plan. With `ballista.cache.noop` set to
 `false`, a cache is computed once and then reused, so its subplan is hooked by
 the first run that reaches it, and kept. Later runs submit the kept subplan, so a
 cache rebuilt after its data is lost reads the same tables as the first build. In
-those runs a hook sees the cache with an empty relation as its subplan. `EXPLAIN` doesn't build a cache, so it doesn't decide what
-one keeps.
+those runs a hook sees the cache with an empty relation as its subplan.
+
+A cache keeps its subplan when the plan is hooked, even if that run then fails or
+never reaches the scheduler. A retry builds the cache from the versions the first
+attempt chose, however much later it runs, while the rest of the query reads the
+latest ones. To read newer versions, call `cache()` on the original `DataFrame`
+again. `EXPLAIN` doesn't build a cache, so it doesn't decide what one keeps.
 
 A later run hooks only what is outside its caches, so a table read both inside
 and outside a cache, or in caches first reached by different runs, can be read at
@@ -135,6 +140,33 @@ isn't applied anywhere else. A hook that swaps a scan's source must use one that
 applies them the same way, or the query returns wrong rows. An error from a hook
 fails the query with that error.
 
+A scan's projection holds column positions in its source's schema, which another
+version of the table may order differently. When you swap the source, look the
+columns up again by name, and keep the scan's other fields:
+
+```rust
+plan.transform_up_with_subqueries(|node| {
+    Ok(match node {
+        LogicalPlan::TableScan(mut scan) => {
+            // `latest` is the `TableSource` of the version to read.
+            let schema = latest.schema();
+            let columns = scan.projected_schema.fields().iter();
+            scan.projection = Some(
+                columns
+                    .map(|field| schema.index_of(field.name()))
+                    .collect::<Result<_, _>>()?,
+            );
+            scan.source = Arc::clone(&latest);
+            Transformed::yes(LogicalPlan::TableScan(scan))
+        }
+        node => Transformed::no(node),
+    })
+})
+```
+
+The query fails if a scan's source doesn't return the columns the scan was planned
+with.
+
 A plan may hold subqueries in its expressions, such as `IN`, `EXISTS` or a
 scalar subquery. A Flight SQL plan isn't optimized yet, so it keeps every one,
 and the optimizer can leave some in a client's plan too. A hook that rewrites
@@ -148,7 +180,8 @@ planner delegates to `BallistaQueryPlanner`, or calls
 `ballista_core::logical_plan_hook::run_logical_plan_hooks` on the plans it
 submits), or for a physical plan submitted with `execute_physical_plan`. They
 don't run for queries from a Python client either: its planner doesn't run them,
-and the scheduler doesn't hook the logical plan it's sent.
+and the scheduler doesn't hook the logical plan it's sent. The query of a client's
+`CREATE TABLE AS` runs on the cluster, so it is hooked.
 
 ## Example: Custom Object Store Integration
 

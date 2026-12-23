@@ -31,7 +31,7 @@ use ballista_core::error::BallistaError;
 use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::scheduler_grpc_client::SchedulerGrpcClient;
-use ballista_core::test_utils::logical_plan_hook::CountCalls;
+use ballista_core::test_utils::logical_plan_hook::{CountCalls, ReadVersion};
 use ballista_core::utils::{
     GrpcClientConfig, create_grpc_client_connection, default_config_producer,
     default_session_builder,
@@ -44,7 +44,7 @@ use ballista_scheduler::scheduler_server::SchedulerServer;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::prelude::SessionConfig;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
 use futures::TryStreamExt;
 use tonic::transport::Channel;
@@ -367,6 +367,34 @@ async fn flight_sql_runs_logical_plan_hooks_on_each_execution() -> Result {
     }
     prepared.close().await?;
 
+    Ok(())
+}
+
+/// A Flight SQL plan isn't optimized when it's hooked, so a hook finds a
+/// subquery's scan inside an expression. Here it makes both scans read a table
+/// whose highest `id` isn't in `people`.
+#[tokio::test]
+async fn flight_sql_runs_a_plan_whose_subquery_a_hook_rewrote() -> Result {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("data.csv");
+    std::fs::write(&path, "id,name\n3,dave\n4,erin\n")?;
+    let ctx = SessionContext::new();
+    ctx.register_csv("people", path.to_string_lossy(), Default::default())
+        .await?;
+    let hook = ReadVersion::new(ctx.table_provider("people").await?);
+
+    let config =
+        default_config_producer().with_ballista_logical_plan_hook(Arc::new(hook));
+    let url = start_cluster_with_config(config).await?;
+    let (mut client, _csv) = client_with_people(&url).await?;
+    let sql = "SELECT name FROM people WHERE id = (SELECT max(id) FROM people)";
+    let info = client.execute(sql.to_string(), None).await?;
+    let batches = collect(&mut client, info).await?;
+
+    assert_eq!(
+        pretty_format_batches(&batches)?.to_string(),
+        "+------+\n| name |\n+------+\n| erin |\n+------+"
+    );
     Ok(())
 }
 

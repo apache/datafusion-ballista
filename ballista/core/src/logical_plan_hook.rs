@@ -22,9 +22,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
-use datafusion::common::tree_node::Transformed;
-use datafusion::common::{Result, plan_err};
-use datafusion::logical_expr::{Extension, LogicalPlan};
+use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
+use datafusion::common::{DFSchema, Result, plan_err, qualified_name};
+use datafusion::logical_expr::{Extension, LogicalPlan, TableScan};
 
 use crate::extension::{BallistaCacheNode, SessionConfigExt};
 
@@ -58,7 +58,8 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 /// - A plan the client runs itself, such as `SHOW` or a query of
 ///   `information_schema` alone, or a statement Flight SQL runs on the
 ///   scheduler itself, such as DDL, `SET`, `SHOW` or a query of
-///   `information_schema` alone.
+///   `information_schema` alone. The query of a client's `CREATE TABLE AS` runs
+///   on the cluster, so it is hooked.
 /// - A session whose query planner is replaced with
 ///   [`SessionConfigExt::with_ballista_query_planner`], unless that planner
 ///   delegates to [`BallistaQueryPlanner`] or calls
@@ -80,9 +81,13 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 ///   lost reads the same tables as the first build. Hooks see the cache with an
 ///   empty relation as its subplan.
 ///
-/// A cache keeps its subplan when the plan is hooked, even if the job then fails
-/// or the physical plan is never run. `EXPLAIN` doesn't build a cache, so it
-/// doesn't decide what one keeps.
+/// A cache keeps its subplan when the plan is hooked, even if the job then fails,
+/// never reaches the scheduler, or the physical plan is never run. A retry builds
+/// the cache from that subplan, however much later it runs. Keeping it only once
+/// the scheduler accepts the job would let a lost response, or two first runs at
+/// once, leave a cache built from one subplan and rebuilt from another. To read
+/// newer versions, call `cache()` on the original `DataFrame` again. `EXPLAIN`
+/// doesn't build a cache, so it doesn't decide what one keeps.
 ///
 /// A later run hooks only what is outside its caches, so a table read both
 /// inside and outside a cache, or in caches first reached by different runs, can
@@ -94,7 +99,10 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 /// same order, with the same qualifiers, names and logical types. Otherwise the
 /// query fails. A table's schema may have changed since the query was planned, so
 /// a hook that moves a scan to a newer version must have it return the columns
-/// the scan was planned with, or return an error.
+/// the scan was planned with, or return an error. A scan's `projection` holds
+/// positions in its source's schema, so look the columns up by name again when
+/// replacing the source. The query fails if a scan's source doesn't return the
+/// columns in the scan's `projected_schema`.
 ///
 /// A client's plan is already optimized, so a `TableScan` may hold pushed-down
 /// filters, a projection and a fetch, and a filter its source accepted as
@@ -108,6 +116,9 @@ use crate::extension::{BallistaCacheNode, SessionConfigExt};
 /// rewrites tables must look inside them as well, for example with
 /// [`LogicalPlan::transform_up_with_subqueries`], as `transform` and `apply`
 /// don't.
+///
+/// If a hook breaks this contract, the error shows it with `Debug`, so its
+/// `Debug` output should be short and hold no secrets.
 ///
 /// [`BallistaQueryPlanner`]: crate::planner::BallistaQueryPlanner
 /// [`execute_physical_plan`]: crate::execution_plans::execute_physical_plan
@@ -177,13 +188,20 @@ async fn run_hooks(
 
     for hook in hooks {
         plan = hook.before_submit(plan, session).await?;
-    }
-    // The rule DataFusion holds its optimizer to.
-    if !schema.logically_equivalent_names_and_types(plan.schema()) {
-        return plan_err!(
-            "a logical plan hook changed the schema from {schema:?} to {:?}",
-            plan.schema()
-        );
+        // The rule DataFusion holds its optimizer to.
+        if !schema.logically_equivalent_names_and_types(plan.schema()) {
+            return plan_err!(
+                "logical plan hook {hook:?} changed the schema from [{}] to [{}]",
+                columns(&schema),
+                columns(plan.schema())
+            );
+        }
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                check_scan(scan, hook)?;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
     }
 
     // Bottom-up, so that a cache's subplan is kept with the caches in it
@@ -199,6 +217,41 @@ async fn run_hooks(
         })))
     })?;
     Ok(plan.data)
+}
+
+/// Fails if `scan`'s source no longer returns the columns the scan was planned
+/// with. A scan refers to them by position, so it would read others in their
+/// place if `hook` replaced the source with one that orders them differently.
+fn check_scan(scan: &TableScan, hook: &Arc<dyn LogicalPlanHook>) -> Result<()> {
+    let mut source = scan.source.schema();
+    if let Some(projection) = &scan.projection {
+        source = Arc::new(source.project(projection)?);
+    }
+    let source = DFSchema::try_from_qualified_schema(scan.table_name.clone(), &source)?;
+    if !scan
+        .projected_schema
+        .logically_equivalent_names_and_types(&source)
+    {
+        return plan_err!(
+            "logical plan hook {hook:?} made the scan of {} read [{}] instead of [{}]",
+            scan.table_name,
+            columns(&source),
+            columns(&scan.projected_schema)
+        );
+    }
+    Ok(())
+}
+
+/// The qualified name and type of each column in `schema`.
+fn columns(schema: &DFSchema) -> String {
+    schema
+        .iter()
+        .map(|(qualifier, field)| {
+            let name = qualified_name(qualifier, field.name());
+            format!("{name}: {}", field.data_type())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// `plan` as a `DataFrame::cache()` node, if it is one.
@@ -220,10 +273,13 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use datafusion::arrow::datatypes::DataType;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::exec_err;
     use datafusion::execution::{SessionState, SessionStateBuilder};
-    use datafusion::logical_expr::{Expr, LogicalPlanBuilder, cast, exists, lit};
+    use datafusion::logical_expr::logical_plan::builder::table_source;
+    use datafusion::logical_expr::{
+        Expr, LogicalPlanBuilder, TableSource, cast, col, exists, lit,
+    };
     use datafusion::prelude::SessionConfig;
 
     use super::*;
@@ -283,8 +339,13 @@ mod tests {
     }
 
     /// Returns `self.0`, whatever plan it's given.
-    #[derive(Debug)]
     struct Replace(LogicalPlan);
+
+    impl Debug for Replace {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("Replace")
+        }
+    }
 
     #[async_trait]
     impl LogicalPlanHook for Replace {
@@ -294,6 +355,35 @@ mod tests {
             _session: &dyn Session,
         ) -> Result<LogicalPlan> {
             Ok(self.0.clone())
+        }
+    }
+
+    /// Makes every scan read `self.0`, leaving its projection as it was.
+    struct Swap(Arc<dyn TableSource>);
+
+    impl Debug for Swap {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("Swap")
+        }
+    }
+
+    #[async_trait]
+    impl LogicalPlanHook for Swap {
+        async fn before_submit(
+            &self,
+            plan: LogicalPlan,
+            _session: &dyn Session,
+        ) -> Result<LogicalPlan> {
+            let plan = plan.transform_up_with_subqueries(|node| {
+                Ok(match node {
+                    LogicalPlan::TableScan(mut scan) => {
+                        scan.source = Arc::clone(&self.0);
+                        Transformed::yes(LogicalPlan::TableScan(scan))
+                    }
+                    node => Transformed::no(node),
+                })
+            })?;
+            Ok(plan.data)
         }
     }
 
@@ -401,28 +491,108 @@ mod tests {
     }
 
     /// A hook must return a plan with the same columns, so one that adds or
-    /// renames a column, or changes its type or qualifier, fails the run.
+    /// renames a column, or changes its type or qualifier, fails the run. The
+    /// error names that hook, not the ones around it.
     #[tokio::test]
     async fn should_fail_when_a_hook_changes_the_schema() -> Result<()> {
         let plan = select(vec![lit(0i64).alias("a")])?;
-        for returned in [
-            select(vec![lit(0i64).alias("a"), lit(0i64).alias("b")])?,
-            select(vec![lit(0i64).alias("b")])?,
-            select(vec![lit(0i32).alias("a")])?,
-            select(vec![lit(0i64).alias_qualified(Some("t"), "a")])?,
+        for (returned, columns) in [
+            (
+                select(vec![lit(0i64).alias("a"), lit(0i64).alias("b")])?,
+                "a: Int64, b: Int64",
+            ),
+            (select(vec![lit(0i64).alias("b")])?, "b: Int64"),
+            (select(vec![lit(0i32).alias("a")])?, "a: Int32"),
+            (
+                select(vec![lit(0i64).alias_qualified(Some("t"), "a")])?,
+                "t.a: Int64",
+            ),
         ] {
-            let expected = format!(
-                "Error during planning: a logical plan hook changed the schema \
-                 from {:?} to {:?}",
-                plan.schema(),
-                returned.schema()
-            );
-            let session = session(vec![Arc::new(Replace(returned))]);
+            let session = session(vec![
+                Arc::new(Limit(1)),
+                Arc::new(Replace(returned)),
+                Arc::new(Limit(2)),
+            ]);
             assert_eq!(
                 hook(&plan, &session).await.unwrap_err().to_string(),
-                expected
+                format!(
+                    "Error during planning: logical plan hook Replace changed the \
+                     schema from [a: Int64] to [{columns}]"
+                )
             );
         }
+        Ok(())
+    }
+
+    /// A scan refers to its columns by position, so one whose source a hook
+    /// replaced with another version of the table must still return the columns
+    /// it was planned with, in a subquery too.
+    #[tokio::test]
+    async fn should_fail_when_a_scan_returns_other_columns() -> Result<()> {
+        let table = |fields: &[(&str, DataType)]| {
+            let fields = fields
+                .iter()
+                .map(|(name, data_type)| Field::new(*name, data_type.clone(), true))
+                .collect::<Vec<_>>();
+            table_source(&Schema::new(fields))
+        };
+        let (int, text) = (DataType::Int64, DataType::Utf8);
+        let planned = table(&[("a", int.clone()), ("b", int.clone())]);
+
+        for (source, error) in [
+            (
+                table(&[("b", int.clone()), ("a", int.clone())]),
+                "Error during planning: logical plan hook Swap made the scan of t \
+                 read [t.a: Int64] instead of [t.b: Int64]",
+            ),
+            (
+                table(&[("a", int.clone()), ("b", text)]),
+                "Error during planning: logical plan hook Swap made the scan of t \
+                 read [t.b: Utf8] instead of [t.b: Int64]",
+            ),
+            (
+                table(&[("a", int)]),
+                "Arrow error: Schema error: project index 1 out of bounds, max field 1",
+            ),
+        ] {
+            let session = session(vec![Arc::new(Swap(source))]);
+            let scan =
+                LogicalPlanBuilder::scan("t", Arc::clone(&planned), Some(vec![1]))?
+                    .build()?;
+            let subquery = LogicalPlanBuilder::empty(true)
+                .filter(exists(Arc::new(scan.clone())))?
+                .build()?;
+            for plan in [scan, subquery] {
+                assert_eq!(hook(&plan, &session).await.unwrap_err().to_string(), error);
+            }
+        }
+        Ok(())
+    }
+
+    /// A hook that changes a cache's columns, and hides it from the first run by
+    /// projecting them away, fails a run that returns the cache itself.
+    #[tokio::test]
+    async fn should_fail_when_a_cache_keeps_other_columns() -> Result<()> {
+        let planned = cache("c1", select(vec![lit(0i64).alias("a")])?);
+        let LogicalPlan::Extension(node) = &planned else {
+            unreachable!()
+        };
+        let other = select(vec![lit(0i64).alias("a"), lit(0i64).alias("b")])?;
+        let widened = LogicalPlan::Extension(Extension {
+            node: node.node.with_exprs_and_inputs(vec![], vec![other])?,
+        });
+        let first = |input| LogicalPlanBuilder::from(input).project([col("a")])?.build();
+
+        let replace = session(vec![Arc::new(Replace(first(widened)?))]);
+        hook(&first(planned.clone())?, &replace).await?;
+
+        let session = session(vec![Arc::new(Record::default())]);
+        assert_eq!(
+            hook(&planned, &session).await.unwrap_err().to_string(),
+            "Error during planning: logical plan hook Record(Mutex { data: \
+             [\"BallistaCacheNode\\n  EmptyRelation: rows=0\"], poisoned: false, .. }) \
+             changed the schema from [a: Int64] to [a: Int64, b: Int64]"
+        );
         Ok(())
     }
 

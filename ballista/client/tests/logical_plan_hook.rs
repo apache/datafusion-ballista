@@ -21,15 +21,17 @@ mod common;
 
 #[cfg(feature = "standalone")]
 mod standalone {
+    use std::path::Path;
     use std::sync::Arc;
 
     use ballista::prelude::{SessionConfigExt, SessionContextExt};
     use ballista_core::logical_plan_hook::LogicalPlanHook;
     use ballista_core::test_utils::logical_plan_hook::{
-        AlwaysFail, CountCalls, RemoveAllRows,
+        AlwaysFail, CountCalls, ReadVersion, RemoveAllRows,
     };
     use datafusion::arrow::array::AsArray;
     use datafusion::assert_batches_eq;
+    use datafusion::catalog::TableProvider;
     use datafusion::error::Result;
     use datafusion::logical_expr::JoinType;
     use datafusion::prelude::{SessionConfig, SessionContext};
@@ -59,6 +61,91 @@ mod standalone {
                 &result
             );
         }
+
+        Ok(())
+    }
+
+    /// A CSV table of `columns` in `dir`, partitioned by `day`, with one file for
+    /// each of `days`.
+    async fn orders(
+        dir: &Path,
+        columns: &str,
+        days: [&str; 2],
+    ) -> Result<Arc<dyn TableProvider>> {
+        for (day, rows) in (1..).zip(days) {
+            let partition = dir.join(format!("day={day}"));
+            std::fs::create_dir(&partition)?;
+            std::fs::write(partition.join("data.csv"), rows)?;
+        }
+        let ctx = SessionContext::new();
+        ctx.sql(&format!(
+            "CREATE EXTERNAL TABLE orders ({columns}, day INT) \
+             STORED AS CSV PARTITIONED BY (day) LOCATION '{}/' \
+             OPTIONS ('format.has_header' 'false')",
+            dir.display()
+        ))
+        .await?;
+        ctx.table_provider("orders").await
+    }
+
+    /// Each run reads the version of the table its hook swapped in, in both the
+    /// query and its subquery. The filters on `day`, a partition column, are
+    /// `Exact`, so only the scans apply them, and the new source must too. The new
+    /// version also has its columns in another order.
+    #[tokio::test]
+    async fn should_read_the_source_a_hook_swaps_in() -> Result<()> {
+        let (old_dir, new_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let old = orders(
+            old_dir.path(),
+            "id INT, name VARCHAR",
+            ["1,x\n2,x\n", "1,old1\n3,old3\n"],
+        )
+        .await?;
+        let new = orders(
+            new_dir.path(),
+            "name VARCHAR, id INT",
+            ["x,1\nx,3\n", "new1,1\nnew2,2\nnew3,3\n"],
+        )
+        .await?;
+
+        let hook = Arc::new(ReadVersion::new(Arc::clone(&old)));
+        let ctx = context(hook.clone()).await?;
+        ctx.register_table("orders", old)?;
+        let df = ctx
+            .sql(
+                "SELECT name FROM orders WHERE day = 2 \
+                 AND id IN (SELECT id FROM orders WHERE day = 1) ORDER BY name",
+            )
+            .await?;
+        assert_eq!(
+            df.clone()
+                .into_optimized_plan()?
+                .display_indent()
+                .to_string(),
+            "Sort: orders.name ASC NULLS LAST\
+             \n  Projection: orders.name\
+             \n    LeftSemi Join: orders.id = __correlated_sq_1.id\
+             \n      TableScan: orders projection=[id, name], \
+             full_filters=[orders.day = Int32(2)]\
+             \n      SubqueryAlias: __correlated_sq_1\
+             \n        TableScan: orders projection=[id], \
+             full_filters=[orders.day = Int32(1)]"
+        );
+
+        let result = df.clone().collect().await?;
+        assert_batches_eq!(
+            ["+------+", "| name |", "+------+", "| old1 |", "+------+"],
+            &result
+        );
+
+        hook.set(new);
+        let result = df.collect().await?;
+        assert_batches_eq!(
+            [
+                "+------+", "| name |", "+------+", "| new1 |", "| new3 |", "+------+"
+            ],
+            &result
+        );
 
         Ok(())
     }
