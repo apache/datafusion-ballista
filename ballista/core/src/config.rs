@@ -252,6 +252,17 @@ pub const BALLISTA_SCHEDULER_SHARE_FILE_STATISTICS_CACHE: &str =
 /// [`ExecutionMode`] for the values.
 pub const BALLISTA_EXECUTION_MODE: &str = "ballista.execution.mode";
 
+/// Configuration key for the regular expression that marks a configuration
+/// key as naming a secret. The values of matching keys are redacted wherever
+/// Ballista logs or serves a session configuration. Like Spark's
+/// `spark.redaction.regex`.
+pub const BALLISTA_REDACTION_REGEX: &str = "ballista.redaction.regex";
+
+/// Default for [`BALLISTA_REDACTION_REGEX`]. A key is sensitive if any part of
+/// it matches, ignoring case.
+pub const DEFAULT_REDACTION_REGEX: &str =
+    "(?i)secret|password|token|credential|access[._-]?key|api[_-]?key|private[_-]?key";
+
 /// Configuration key for how many batches each output partition of a
 /// pipelined stage buffers before its producer waits for the consumer.
 pub const BALLISTA_PIPELINED_QUEUE_CAPACITY: &str = "ballista.pipelined.queue_capacity";
@@ -662,6 +673,18 @@ static CONFIG_ENTRIES: LazyLock<HashMap<String, ConfigEntry>> = LazyLock::new(||
             Some(true.to_string()),
         ),
         ConfigEntry::new(
+            BALLISTA_REDACTION_REGEX.to_string(),
+            "Regular expression that marks a configuration key as naming a \
+             secret. The values of matching keys are redacted in log lines, in \
+             the scheduler's `/api/job/{job_id}/config` response and in the \
+             event log. It is matched against the key only, and any part of \
+             the key may match. It is a session setting, so a client can \
+             widen or narrow it, and even turn redaction off, for its own jobs."
+                .to_string(),
+            DataType::Utf8,
+            Some(DEFAULT_REDACTION_REGEX.to_string()),
+        ),
+        ConfigEntry::new(
             BALLISTA_EXECUTION_MODE.to_string(),
             "How a job's stages exchange data. `staged` runs stages one after \
              another and passes data between them through shuffle files. \
@@ -843,6 +866,11 @@ impl BallistaConfig {
             if let Some(v) = settings.get(name) {
                 // validate that we can parse the user-supplied value
                 Self::parse_value(v.as_str(), entry.data_type.clone()).map_err(|e| BallistaError::General(format!("Failed to parse user-supplied value '{name}' for configuration setting '{v}': {e}")))?;
+                Self::validate_value(name, v).map_err(|e| {
+                    BallistaError::General(format!(
+                        "Invalid value '{v}' for configuration setting '{name}': {e}"
+                    ))
+                })?;
             } else if let Some(v) = entry.default_value.clone() {
                 Self::parse_value(v.as_str(), entry.data_type.clone()).map_err(|e| BallistaError::General(format!("Failed to parse default value '{name}' for configuration setting '{v}': {e}")))?;
             } else if entry.default_value.is_none() {
@@ -855,6 +883,15 @@ impl BallistaConfig {
         }
 
         Ok(Self { settings })
+    }
+
+    /// Checks a value against rules specific to configuration `key`, beyond
+    /// what its data type requires.
+    fn validate_value(key: &str, value: &str) -> ParseResult<()> {
+        if key == BALLISTA_REDACTION_REGEX {
+            regex::Regex::new(value).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// Validates that a string value can be parsed as the specified data type.
@@ -1171,6 +1208,12 @@ impl BallistaConfig {
         }
     }
 
+    /// Returns the regular expression that marks a configuration key as naming
+    /// a secret. See [`BALLISTA_REDACTION_REGEX`].
+    pub fn redaction_regex(&self) -> String {
+        self.get_string_setting(BALLISTA_REDACTION_REGEX)
+    }
+
     /// Returns how a job's stages exchange data.
     pub fn execution_mode(&self) -> std::result::Result<ExecutionMode, DataFusionError> {
         self.get_string_setting(BALLISTA_EXECUTION_MODE).parse()
@@ -1379,6 +1422,11 @@ impl datafusion::config::ExtensionOptions for BallistaConfig {
         let k = format!("{}.{key}", BallistaConfig::PREFIX);
 
         if entries.contains_key(&k) {
+            if let Err(e) = Self::validate_value(&k, value) {
+                return config_err!(
+                    "invalid value `{value}` for configuration key `{k}`: {e}"
+                );
+            }
             self.settings.insert(k, value.to_string());
             Ok(())
         } else {
@@ -1514,6 +1562,41 @@ impl std::str::FromStr for LogRotationPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redaction_regex_must_be_valid() {
+        use crate::extension::SessionConfigExt;
+        use datafusion::config::ExtensionOptions;
+        use datafusion::prelude::SessionConfig;
+
+        let mut config = BallistaConfig::default();
+        assert_eq!(config.redaction_regex(), DEFAULT_REDACTION_REGEX);
+        assert!(config.set("redaction.regex", "(").is_err());
+        assert_eq!(config.redaction_regex(), DEFAULT_REDACTION_REGEX);
+        config.set("redaction.regex", "(?i)region").unwrap();
+        assert_eq!(config.redaction_regex(), "(?i)region");
+
+        let settings =
+            HashMap::from([(BALLISTA_REDACTION_REGEX.to_string(), "(".to_string())]);
+        assert!(BallistaConfig::with_settings(settings).is_err());
+
+        let mut session = SessionConfig::new_with_ballista();
+        assert!(
+            session
+                .options_mut()
+                .set(BALLISTA_REDACTION_REGEX, "(")
+                .is_err()
+        );
+        assert!(
+            SessionConfig::new_with_ballista()
+                .with_ballista_redaction_regex("(")
+                .is_err()
+        );
+        let session = session
+            .with_ballista_redaction_regex("secret|region")
+            .unwrap();
+        assert_eq!(session.ballista_redaction_regex(), "secret|region");
+    }
 
     #[test]
     fn default_config() -> Result<()> {

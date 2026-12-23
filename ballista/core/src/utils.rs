@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::config::BallistaConfig;
+use crate::config::{BALLISTA_REDACTION_REGEX, BallistaConfig, DEFAULT_REDACTION_REGEX};
 use crate::error::{BallistaError, Result};
 use crate::extension::SessionConfigExt;
 use crate::serde::protobuf::KeyValuePair;
@@ -35,13 +35,14 @@ use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::{ExecutionPlan, RecordBatchStream, metrics};
 use futures::StreamExt;
 use log::{error, info, warn};
+use regex::Regex;
 use std::any::Any;
 use std::borrow::Cow;
 use std::future::Future;
 use std::io::BufWriter;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs::File, pin::Pin};
 use tokio::net::TcpSocket;
@@ -568,49 +569,148 @@ pub fn get_current_time() -> u128 {
         .as_millis()
 }
 
-/// Base marker used in place of a configuration value that may be a secret.
-///
-/// Logged redactions also include the original value's byte length.
-pub const REDACTED: &str = "<redacted>";
-
-/// Parts of a configuration key that mark its value as a possible secret.
-const SENSITIVE_KEY_PARTS: [&str; 6] = [
-    "secret",
-    "password",
-    "token",
-    "credential",
-    "api_key",
-    "private_key",
-];
-
-/// Returns `value` as it may appear in a log line: unchanged, or a redaction
-/// marker containing its byte length if `key` looks like it names a secret.
+/// Decides which configuration values may be secrets, by matching their keys
+/// against a regular expression, and redacts those values.
 ///
 /// Session configuration travels as plain key/value pairs, including config
 /// extensions Ballista knows nothing about, so the key name is all there is to
-/// go on. A key is sensitive if it contains `secret`, `password`, `token`,
-/// `credential`, `api_key` or `private_key`, ignoring case.
-pub fn redact_config_value<'a>(key: &str, value: &'a str) -> Cow<'a, str> {
-    let key = key.to_ascii_lowercase();
-    if SENSITIVE_KEY_PARTS.iter().any(|part| key.contains(part)) {
-        Cow::Owned(format!("<redacted (length: {})>", value.len()))
-    } else {
-        Cow::Borrowed(value)
+/// go on. The regular expression is the session's `ballista.redaction.regex`
+/// ([`BALLISTA_REDACTION_REGEX`]), [`DEFAULT_REDACTION_REGEX`] unless it was
+/// changed. A key is sensitive if any part of it matches.
+#[derive(Clone, Debug)]
+pub struct ConfigRedactor {
+    regex: Regex,
+}
+
+static DEFAULT_REDACTOR: LazyLock<ConfigRedactor> = LazyLock::new(|| {
+    ConfigRedactor::new(DEFAULT_REDACTION_REGEX)
+        .expect("the default redaction regex is valid")
+});
+
+impl Default for ConfigRedactor {
+    /// A redactor using [`DEFAULT_REDACTION_REGEX`].
+    fn default() -> Self {
+        DEFAULT_REDACTOR.clone()
     }
 }
 
-/// Copies `pairs` for logging, with the values of sensitive keys replaced as
-/// [`redact_config_value`] describes.
-pub fn redact_key_value_pairs(pairs: &[KeyValuePair]) -> Vec<KeyValuePair> {
-    pairs
-        .iter()
-        .map(|KeyValuePair { key, value }| KeyValuePair {
-            key: key.clone(),
-            value: value
-                .as_deref()
-                .map(|value| redact_config_value(key, value).to_string()),
+impl ConfigRedactor {
+    /// A redactor that treats keys matching `pattern` as sensitive.
+    pub fn new(pattern: &str) -> std::result::Result<Self, regex::Error> {
+        Ok(Self {
+            regex: Regex::new(pattern)?,
         })
-        .collect()
+    }
+
+    /// The redactor for a session's `ballista.redaction.regex`.
+    pub fn for_session(config: &SessionConfig) -> Self {
+        Self::for_pattern(&config.ballista_redaction_regex())
+    }
+
+    /// The redactor for the `ballista.redaction.regex` carried in `pairs`, as a
+    /// task's or job's properties carry it, or the default if it is not set.
+    pub fn for_key_value_pairs(pairs: &[KeyValuePair]) -> Self {
+        pairs
+            .iter()
+            .find(|pair| pair.key == BALLISTA_REDACTION_REGEX)
+            .and_then(|pair| pair.value.as_deref())
+            .map(Self::for_pattern)
+            .unwrap_or_default()
+    }
+
+    /// Falls back to the default for an invalid `pattern`, so that a bad
+    /// setting never turns redaction off.
+    fn for_pattern(pattern: &str) -> Self {
+        if pattern == DEFAULT_REDACTION_REGEX {
+            return Self::default();
+        }
+        Self::new(pattern).unwrap_or_else(|e| {
+            warn!(
+                "invalid `{BALLISTA_REDACTION_REGEX}` value `{pattern}`, using the default: {e}"
+            );
+            Self::default()
+        })
+    }
+
+    /// The regular expression keys are matched against.
+    pub fn regex(&self) -> &Regex {
+        &self.regex
+    }
+
+    /// Whether the value of configuration `key` may be a secret.
+    pub fn is_sensitive(&self, key: &str) -> bool {
+        self.regex.is_match(key)
+    }
+
+    /// Returns `value` as it may appear in a log line: unchanged, or a
+    /// redaction marker containing its byte length if `key` is sensitive.
+    pub fn redact_value<'a>(&self, key: &str, value: &'a str) -> Cow<'a, str> {
+        if self.is_sensitive(key) {
+            Cow::Owned(format!("<redacted (length: {})>", value.len()))
+        } else {
+            Cow::Borrowed(value)
+        }
+    }
+
+    /// Returns `props` as they may be served to a client, with the values of
+    /// sensitive keys replaced as [`ConfigRedactor::redact_value`] describes.
+    pub fn redact_props<I>(&self, props: I) -> I
+    where
+        I: IntoIterator<Item = (String, String)> + FromIterator<(String, String)>,
+    {
+        props
+            .into_iter()
+            .map(|(key, value)| {
+                let value = match self.redact_value(&key, &value) {
+                    Cow::Owned(redacted) => redacted,
+                    Cow::Borrowed(_) => value,
+                };
+                (key, value)
+            })
+            .collect()
+    }
+
+    /// Copies `pairs` for logging, with the values of sensitive keys replaced
+    /// as [`ConfigRedactor::redact_value`] describes.
+    pub fn redact_key_value_pairs(&self, pairs: &[KeyValuePair]) -> Vec<KeyValuePair> {
+        pairs
+            .iter()
+            .map(|KeyValuePair { key, value }| KeyValuePair {
+                key: key.clone(),
+                value: value
+                    .as_deref()
+                    .map(|value| self.redact_value(key, value).into_owned()),
+            })
+            .collect()
+    }
+}
+
+/// [`ConfigRedactor::redact_value`] with the default redaction regex
+/// ([`DEFAULT_REDACTION_REGEX`]). Prefer [`ConfigRedactor::for_session`] where
+/// a session configuration is at hand.
+pub fn redact_config_value<'a>(key: &str, value: &'a str) -> Cow<'a, str> {
+    DEFAULT_REDACTOR.redact_value(key, value)
+}
+
+/// [`ConfigRedactor::is_sensitive`] with the default redaction regex
+/// ([`DEFAULT_REDACTION_REGEX`]).
+pub fn is_sensitive_config_key(key: &str) -> bool {
+    DEFAULT_REDACTOR.is_sensitive(key)
+}
+
+/// [`ConfigRedactor::redact_props`] with the default redaction regex
+/// ([`DEFAULT_REDACTION_REGEX`]).
+pub fn redact_config_props<I>(props: I) -> I
+where
+    I: IntoIterator<Item = (String, String)> + FromIterator<(String, String)>,
+{
+    DEFAULT_REDACTOR.redact_props(props)
+}
+
+/// [`ConfigRedactor::redact_key_value_pairs`] with the redaction regex that
+/// `pairs` carry, or the default if they carry none.
+pub fn redact_key_value_pairs(pairs: &[KeyValuePair]) -> Vec<KeyValuePair> {
+    ConfigRedactor::for_key_value_pairs(pairs).redact_key_value_pairs(pairs)
 }
 
 /// A graceful shutdown that outlasted its bound.
@@ -864,6 +964,7 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{BinaryViewArray, StringViewArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use std::collections::BTreeMap;
 
     /// Strings too long to be inlined in their views, so every value lives in
     /// a data buffer.
@@ -938,6 +1039,10 @@ mod tests {
             "custom.credential.option.jwt",
             "custom.api_key",
             "custom.private_key",
+            "s3.access_key_id",
+            "custom.access.key",
+            "custom.API-KEY",
+            "custom.privatekey",
         ] {
             assert_eq!(
                 redact_config_value(key, "value"),
@@ -950,13 +1055,31 @@ mod tests {
     #[test]
     fn keeps_values_of_other_keys() {
         for key in [
-            "s3.access_key_id",
             "s3.region",
             "ballista.job.name",
             "datafusion.execution.target_partitions",
         ] {
             assert_eq!(redact_config_value(key, "value"), "value", "{key}");
         }
+    }
+
+    #[test]
+    fn redacts_served_config_props() {
+        let props: BTreeMap<String, String> = [
+            ("s3.secret_access_key", "SECRET"),
+            ("s3.session_token", "TOKEN"),
+            ("s3.region", "us-east-1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+        let redacted = redact_config_props(props);
+
+        assert_eq!(redacted["s3.secret_access_key"], "<redacted (length: 6)>");
+        assert_eq!(redacted["s3.session_token"], "<redacted (length: 5)>");
+        assert_eq!(redacted["s3.region"], "us-east-1");
+        assert_eq!(redacted.len(), 3);
     }
 
     #[test]
@@ -980,6 +1103,82 @@ mod tests {
                 pair("s3.region", Some("us-east-1")),
             ]
         );
+    }
+
+    #[test]
+    fn custom_redaction_regex_replaces_the_default() {
+        let redactor = ConfigRedactor::new("(?i)region|^my\\.").unwrap();
+
+        assert!(redactor.is_sensitive("s3.REGION"));
+        assert!(redactor.is_sensitive("my.option"));
+        assert!(!redactor.is_sensitive("s3.secret_access_key"));
+        assert!(!redactor.is_sensitive("other.my.option"));
+    }
+
+    #[test]
+    fn key_value_pairs_carry_their_own_redaction_regex() {
+        let pair = |key: &str, value: Option<&str>| KeyValuePair {
+            key: key.to_string(),
+            value: value.map(str::to_string),
+        };
+        let pairs = [
+            pair(BALLISTA_REDACTION_REGEX, Some("region")),
+            pair("s3.secret_access_key", Some("SECRET")),
+            pair("s3.region", Some("us-east-1")),
+        ];
+
+        assert_eq!(
+            redact_key_value_pairs(&pairs),
+            vec![
+                pair(BALLISTA_REDACTION_REGEX, Some("region")),
+                pair("s3.secret_access_key", Some("SECRET")),
+                pair("s3.region", Some("<redacted (length: 9)>")),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_or_missing_redaction_regex_falls_back_to_the_default() {
+        let pair = |key: &str, value: Option<&str>| KeyValuePair {
+            key: key.to_string(),
+            value: value.map(str::to_string),
+        };
+
+        for pairs in [
+            vec![pair(BALLISTA_REDACTION_REGEX, Some("("))],
+            vec![pair(BALLISTA_REDACTION_REGEX, None)],
+            vec![],
+        ] {
+            let redactor = ConfigRedactor::for_key_value_pairs(&pairs);
+            assert_eq!(redactor.regex().as_str(), DEFAULT_REDACTION_REGEX);
+        }
+    }
+
+    #[test]
+    fn session_redaction_regex_is_used() {
+        let config = SessionConfig::new_with_ballista();
+        assert_eq!(
+            ConfigRedactor::for_session(&config).regex().as_str(),
+            DEFAULT_REDACTION_REGEX
+        );
+
+        let config = config.with_ballista_redaction_regex("region").unwrap();
+        let redactor = ConfigRedactor::for_session(&config);
+        assert!(redactor.is_sensitive("s3.region"));
+        assert!(!redactor.is_sensitive("s3.secret_access_key"));
+    }
+
+    #[test]
+    fn empty_redaction_regex_redacts_everything() {
+        let config = SessionConfig::new_with_ballista()
+            .with_ballista_redaction_regex("")
+            .unwrap();
+        let redactor = ConfigRedactor::for_session(&config);
+
+        // an empty regex matches every key, it does not turn redaction off
+        assert_eq!(redactor.regex().as_str(), "");
+        assert!(redactor.is_sensitive("s3.secret_access_key"));
+        assert!(redactor.is_sensitive("s3.region"));
     }
 
     #[test]
