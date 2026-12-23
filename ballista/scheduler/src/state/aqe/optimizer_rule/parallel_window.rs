@@ -509,12 +509,13 @@ fn normalize_sort_expr(expr: &PhysicalSortExpr) -> PhysicalSortExpr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ballista_core::assert_plan;
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::arrow::datatypes::{IntervalMonthDayNano, TimeUnit};
     use datafusion::config::ExtensionOptions;
     use datafusion::datasource::empty::EmptyTable;
     use datafusion::physical_plan::displayable;
-    use datafusion::prelude::SessionContext;
+    use datafusion::prelude::{SessionConfig, SessionContext};
 
     async fn plan(sql: &str) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
         let schema = Arc::new(Schema::new(vec![
@@ -524,7 +525,10 @@ mod tests {
             Field::new("v2", DataType::Float64, false),
             Field::new("name", DataType::Utf8, false),
         ]));
-        let ctx = SessionContext::new();
+        // Pinned so that plans do not depend on the machine's CPU count.
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new().with_target_partitions(8),
+        );
         ctx.register_table("large", Arc::new(EmptyTable::new(schema)))?;
         ctx.sql(sql).await?.create_physical_plan().await
     }
@@ -569,28 +573,19 @@ mod tests {
         )
         .await?;
         let rewritten = optimize(plan)?;
-        let rendered = format!("{}", displayable(rewritten.as_ref()).indent(true));
-        // The rewrite must plant each of these ops. Cheap string contains —
-        // exhaustive plan-shape assertions in follow-up integration tests.
-        for expected in [
-            "PartitionedBoundedWindowAggExec",
-            "BoundedWindowAggExec",
-            "RangeFilterExec",
-            "RuntimeStatsExec",
-            "OrderedRangeRepartitionExec",
-            "SortExec",
-        ] {
-            assert!(
-                rendered.contains(expected),
-                "expected `{expected}` in rewritten plan:\n{rendered}"
-            );
-        }
-        // BWAG's SinglePartition collapse is what this whole rewrite
-        // avoids — any SPM in the output would defeat that.
-        assert!(
-            !rendered.contains("SortPreservingMergeExec"),
-            "SortPreservingMergeExec must NOT appear in the rewritten plan:\n{rendered}"
-        );
+        // No SortPreservingMergeExec: BWAG's SinglePartition collapse is what this
+        // whole rewrite avoids.
+        assert_plan!(rewritten.as_ref(), @r#"
+        ProjectionExec: expr=[sum(large.v2) ORDER BY [large.v2 ASC NULLS LAST] RANGE BETWEEN 3 PRECEDING AND CURRENT ROW@1 as sum(large.v2) ORDER BY [large.v2 ASC NULLS LAST] RANGE BETWEEN 3 PRECEDING AND CURRENT ROW]
+          RangeFilterExec: routing=v2@0, halo=[0, 0], bounds=pending
+            PartitionedBoundedWindowAggExec: BoundedWindowAggExec: wdw=[sum(large.v2) ORDER BY [large.v2 ASC NULLS LAST] RANGE BETWEEN 3 PRECEDING AND CURRENT ROW: Field { "sum(large.v2) ORDER BY [large.v2 ASC NULLS LAST] RANGE BETWEEN 3 PRECEDING AND CURRENT ROW": nullable Float64 }, frame: RANGE BETWEEN 3 PRECEDING AND CURRENT ROW], mode=[Sorted]
+              RangeFilterExec: routing=v2@0, halo=[3, 0], bounds=pending
+                RuntimeStatsExec: rows + sketch(routing=v2@0 asc)
+                  OrderedRangeRepartitionExec: routing=v2@0 asc → 8 sorted partitions
+                    SortExec: expr=[v2@0 ASC NULLS LAST], preserve_partitioning=[true]
+                      RuntimeStatsExec: rows + sketch(routing=v2@0 asc)
+                        EmptyExec
+        "#);
         Ok(())
     }
 
@@ -679,11 +674,17 @@ mod tests {
         )
         .await?;
         let rewritten = optimize(plan)?;
-        let rendered = format!("{}", displayable(rewritten.as_ref()).indent(true));
-        assert!(
-            rendered.contains("OrderedRangeRepartitionExec"),
-            "an Int64 order key should now be rewritten:\n{rendered}"
-        );
+        assert_plan!(rewritten.as_ref(), @r#"
+        ProjectionExec: expr=[sum(large.v2) ORDER BY [large.id3 ASC NULLS LAST] RANGE BETWEEN 3 PRECEDING AND CURRENT ROW@2 as sum(large.v2) ORDER BY [large.id3 ASC NULLS LAST] RANGE BETWEEN 3 PRECEDING AND CURRENT ROW]
+          RangeFilterExec: routing=id3@0, halo=[0, 0], bounds=pending
+            PartitionedBoundedWindowAggExec: BoundedWindowAggExec: wdw=[sum(large.v2) ORDER BY [large.id3 ASC NULLS LAST] RANGE BETWEEN 3 PRECEDING AND CURRENT ROW: Field { "sum(large.v2) ORDER BY [large.id3 ASC NULLS LAST] RANGE BETWEEN 3 PRECEDING AND CURRENT ROW": nullable Float64 }, frame: RANGE BETWEEN 3 PRECEDING AND CURRENT ROW], mode=[Sorted]
+              RangeFilterExec: routing=id3@0, halo=[3, 0], bounds=pending
+                RuntimeStatsExec: rows + sketch(routing=id3@0 asc)
+                  OrderedRangeRepartitionExec: routing=id3@0 asc → 8 sorted partitions
+                    SortExec: expr=[id3@0 ASC NULLS LAST], preserve_partitioning=[true]
+                      RuntimeStatsExec: rows + sketch(routing=id3@0 asc)
+                        EmptyExec
+        "#);
         Ok(())
     }
 

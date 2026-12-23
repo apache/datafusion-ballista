@@ -383,6 +383,7 @@ fn maybe_rewrite_bwag(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ballista_core::assert_plan;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::config::ExtensionOptions;
     use datafusion::datasource::MemTable;
@@ -446,40 +447,29 @@ mod tests {
         )
         .await?;
         let rewritten = optimize(plan)?;
-        let rendered = format!("{}", displayable(rewritten.as_ref()).indent(true));
 
-        assert!(
-            rendered.contains("OrderedRangeRepartitionExec"),
-            "prefix scan needs range-disjoint partitions for \"all prior \
-             partitions\" to be well defined:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("RuntimeStatsExec"),
-            "ORRE routes against sketched cuts, which RSE produces:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("RangeFilterExec"),
-            "the shuffle reader delivers a superset; each task must be \
-             trimmed to its own cut range:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("PartitionedBoundedWindowAggExec"),
-            "BWAG must be wrapped so it runs per-partition:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("PrefixMergeExec"),
-            "per-partition results need a downstream prefix correction:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("ExchangeExec"),
-            "boundary 2 carries accumulator state back to the scheduler and \
-             is planted by this rule, not by DER:\n{rendered}"
-        );
-        assert!(
-            !rendered.contains("SortPreservingMergeExec"),
-            "SPM collapses K partitions to 1, which is the bottleneck being \
-             removed:\n{rendered}"
-        );
+        // Bottom up: RuntimeStatsExec sketches the cuts that
+        // OrderedRangeRepartitionExec routes against, so partitions are
+        // range-disjoint and "all prior partitions" is well defined.
+        // RangeFilterExec trims the superset the shuffle reader delivers to each
+        // task's own range, and the window runs per partition. ExchangeExec is
+        // boundary 2, which carries accumulator state back to the scheduler for
+        // PrefixMergeExec to correct each partition with.
+        //
+        // No SortPreservingMergeExec: it collapses K partitions to 1, which is
+        // the bottleneck being removed.
+        assert_plan!(rewritten.as_ref(), @r#"
+        ProjectionExec: expr=[sum(large.v2) ORDER BY [large.v2 ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 as sum(large.v2) ORDER BY [large.v2 ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+          PrefixMergeExec: partitions=-1, applies=1
+            ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+              PartitionedBoundedWindowAggExec: BoundedWindowAggExec: wdw=[sum(large.v2) ORDER BY [large.v2 ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "sum(large.v2) ORDER BY [large.v2 ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Float64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+                RangeFilterExec: routing=v2@0, halo=[0, 0], bounds=pending
+                  RuntimeStatsExec: rows + sketch(routing=v2@0 asc)
+                    OrderedRangeRepartitionExec: routing=v2@0 asc → 8 sorted partitions
+                      SortExec: expr=[v2@0 ASC NULLS LAST], preserve_partitioning=[true]
+                        RuntimeStatsExec: rows + sketch(routing=v2@0 asc)
+                          DataSourceExec: partitions=8, partition_sizes=[0, 0, 0, 0, 0, 0, 0, 0]
+        "#);
         Ok(())
     }
 
