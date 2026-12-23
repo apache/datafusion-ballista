@@ -49,6 +49,29 @@ mod standalone {
         SessionContext::standalone_with_state(state_with_config(config)).await
     }
 
+    /// A CSV table of `columns` in `dir`, partitioned by `day`, with one file for
+    /// each of `days`.
+    async fn orders(
+        dir: &Path,
+        columns: &str,
+        days: [&str; 2],
+    ) -> Result<Arc<dyn TableProvider>> {
+        for (day, rows) in (1..).zip(days) {
+            let partition = dir.join(format!("day={day}"));
+            std::fs::create_dir(&partition)?;
+            std::fs::write(partition.join("data.csv"), rows)?;
+        }
+        let ctx = SessionContext::new();
+        ctx.sql(&format!(
+            "CREATE EXTERNAL TABLE orders ({columns}, day INT) \
+             STORED AS CSV PARTITIONED BY (day) LOCATION '{}/' \
+             OPTIONS ('format.has_header' 'false')",
+            dir.display()
+        ))
+        .await?;
+        ctx.table_provider("orders").await
+    }
+
     #[tokio::test]
     async fn should_run_the_hook_once_on_each_run_of_a_dataframe() -> Result<()> {
         let ctx = context(Arc::new(CountCalls::default())).await?;
@@ -81,29 +104,6 @@ mod standalone {
         );
 
         Ok(())
-    }
-
-    /// A CSV table of `columns` in `dir`, partitioned by `day`, with one file for
-    /// each of `days`.
-    async fn orders(
-        dir: &Path,
-        columns: &str,
-        days: [&str; 2],
-    ) -> Result<Arc<dyn TableProvider>> {
-        for (day, rows) in (1..).zip(days) {
-            let partition = dir.join(format!("day={day}"));
-            std::fs::create_dir(&partition)?;
-            std::fs::write(partition.join("data.csv"), rows)?;
-        }
-        let ctx = SessionContext::new();
-        ctx.sql(&format!(
-            "CREATE EXTERNAL TABLE orders ({columns}, day INT) \
-             STORED AS CSV PARTITIONED BY (day) LOCATION '{}/' \
-             OPTIONS ('format.has_header' 'false')",
-            dir.display()
-        ))
-        .await?;
-        ctx.table_provider("orders").await
     }
 
     /// Each run reads the version of the table its hook swapped in, in both the

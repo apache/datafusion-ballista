@@ -280,12 +280,15 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::datatypes::DataType::{self, Int64, Utf8};
+    use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::common::exec_err;
     use datafusion::execution::{SessionState, SessionStateBuilder};
+    use datafusion::logical_expr::logical_plan::TableScanBuilder;
     use datafusion::logical_expr::logical_plan::builder::table_source;
     use datafusion::logical_expr::{
-        Expr, LogicalPlanBuilder, TableSource, cast, col, exists, lit,
+        Expr, LogicalPlanBuilder, TableSource, UserDefinedLogicalNodeCore, cast, exists,
+        lit,
     };
     use datafusion::prelude::SessionConfig;
 
@@ -365,35 +368,6 @@ mod tests {
         }
     }
 
-    /// Makes every scan read `self.0`, leaving its projection as it was.
-    struct Swap(Arc<dyn TableSource>);
-
-    impl Debug for Swap {
-        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("Swap")
-        }
-    }
-
-    #[async_trait]
-    impl LogicalPlanHook for Swap {
-        async fn before_submit(
-            &self,
-            plan: LogicalPlan,
-            _session: &dyn Session,
-        ) -> Result<LogicalPlan> {
-            let plan = plan.transform_up_with_subqueries(|node| {
-                Ok(match node {
-                    LogicalPlan::TableScan(mut scan) => {
-                        scan.source = Arc::clone(&self.0);
-                        Transformed::yes(LogicalPlan::TableScan(scan))
-                    }
-                    node => Transformed::no(node),
-                })
-            })?;
-            Ok(plan.data)
-        }
-    }
-
     /// Yields once, so that runs polled together interleave.
     #[derive(Debug)]
     struct Yield;
@@ -429,6 +403,15 @@ mod tests {
     /// A one-row plan with the columns `exprs`.
     fn select(exprs: Vec<Expr>) -> Result<LogicalPlan> {
         LogicalPlanBuilder::empty(true).project(exprs)?.build()
+    }
+
+    /// A table with the columns `columns`.
+    fn table(columns: &[(&str, DataType)]) -> Arc<dyn TableSource> {
+        let fields = columns
+            .iter()
+            .map(|(name, data_type)| Field::new(*name, data_type.clone(), true))
+            .collect::<Vec<_>>();
+        table_source(&Schema::new(fields))
     }
 
     /// `VALUES (0)`.
@@ -536,70 +519,80 @@ mod tests {
     /// it was planned with, in a subquery too.
     #[tokio::test]
     async fn should_fail_when_a_scan_returns_other_columns() -> Result<()> {
-        let table = |fields: &[(&str, DataType)]| {
-            let fields = fields
-                .iter()
-                .map(|(name, data_type)| Field::new(*name, data_type.clone(), true))
-                .collect::<Vec<_>>();
-            table_source(&Schema::new(fields))
-        };
-        let (int, text) = (DataType::Int64, DataType::Utf8);
-        let planned = table(&[("a", int.clone()), ("b", int.clone())]);
-
-        for (source, error) in [
-            (
-                table(&[("b", int.clone()), ("a", int.clone())]),
-                "Error during planning: logical plan hook Swap made the scan of t \
-                 read [t.a: Int64] instead of [t.b: Int64]",
-            ),
-            (
-                table(&[("a", int.clone()), ("b", text)]),
-                "Error during planning: logical plan hook Swap made the scan of t \
-                 read [t.b: Utf8] instead of [t.b: Int64]",
-            ),
-            (
-                table(&[("a", int)]),
-                "Error during planning: logical plan hook Swap made the scan of t \
-                 read a missing column: Schema error: project index 1 out of bounds, \
-                 max field 1",
-            ),
-        ] {
-            let session = session(vec![Arc::new(Swap(source))]);
-            let scan =
-                LogicalPlanBuilder::scan("t", Arc::clone(&planned), Some(vec![1]))?
-                    .build()?;
+        // Two plans that read `source` with a scan planned on `t (a, b)`.
+        let plans = |source, projection: &Option<Vec<usize>>| -> Result<_> {
+            let planned = table(&[("a", Int64), ("b", Int64)]);
+            let mut scan = TableScanBuilder::new("t", planned)
+                .with_projection(projection.clone())
+                .build()?;
+            scan.source = source;
+            let scan = LogicalPlan::TableScan(scan);
             let subquery = LogicalPlanBuilder::empty(true)
                 .filter(exists(Arc::new(scan.clone())))?
                 .build()?;
-            for plan in [scan, subquery] {
-                assert_eq!(hook(&plan, &session).await.unwrap_err().to_string(), error);
+            Ok([scan, subquery])
+        };
+
+        for (what, projection, source, error) in [
+            (
+                "reordered",
+                Some(vec![1]),
+                table(&[("b", Int64), ("a", Int64)]),
+                "read [t.a: Int64] instead of [t.b: Int64]",
+            ),
+            (
+                "retyped",
+                Some(vec![1]),
+                table(&[("a", Int64), ("b", Utf8)]),
+                "read [t.b: Utf8] instead of [t.b: Int64]",
+            ),
+            (
+                "dropped",
+                Some(vec![1]),
+                table(&[("a", Int64)]),
+                "read a missing column: Schema error: project index 1 out of bounds, \
+                 max field 1",
+            ),
+            (
+                "added, without a projection",
+                None,
+                table(&[("a", Int64), ("b", Int64), ("c", Int64)]),
+                "read [t.a: Int64, t.b: Int64, t.c: Int64] \
+                 instead of [t.a: Int64, t.b: Int64]",
+            ),
+        ] {
+            let planned = plans(table(&[("a", Int64), ("b", Int64)]), &projection)?;
+            for (plan, returned) in planned.iter().zip(plans(source, &projection)?) {
+                let session = session(vec![Arc::new(Replace(returned))]);
+                assert_eq!(
+                    hook(plan, &session).await.unwrap_err().to_string(),
+                    format!(
+                        "Error during planning: logical plan hook Replace made the \
+                         scan of t {error}"
+                    ),
+                    "{what}"
+                );
             }
         }
         Ok(())
     }
 
-    /// A hook that changes a cache's columns, and hides it from the first run by
-    /// projecting them away, fails a run that returns the cache itself.
+    /// If a cache kept a subplan with other columns, a later run that returns the
+    /// cache fails, rather than return columns the query wasn't planned with.
     #[tokio::test]
     async fn should_fail_when_a_cache_keeps_other_columns() -> Result<()> {
-        let planned = cache("c1", select(vec![lit(0i64).alias("a")])?);
-        let LogicalPlan::Extension(node) = &planned else {
-            unreachable!()
-        };
+        let plan = cache("c1", select(vec![lit(0i64).alias("a")])?);
         let other = select(vec![lit(0i64).alias("a"), lit(0i64).alias("b")])?;
-        let widened = LogicalPlan::Extension(Extension {
-            node: node.node.with_exprs_and_inputs(vec![], vec![other])?,
-        });
-        let first = |input| LogicalPlanBuilder::from(input).project([col("a")])?.build();
+        cache_node(&plan)
+            .unwrap()
+            .with_exprs_and_inputs(vec![], vec![other])?
+            .keep_hooked_input();
 
-        let replace = session(vec![Arc::new(Replace(first(widened)?))]);
-        hook(&first(planned.clone())?, &replace).await?;
-
-        let session = session(vec![Arc::new(Yield)]);
+        let session = session(vec![Arc::new(Limit(1))]);
         assert_eq!(
-            hook(&planned, &session).await.unwrap_err().to_string(),
-            "Error during planning: logical plan hook Yield changed the schema from \
-             [a: Int64] to [a: Int64, b: Int64]"
+            hook(&plan, &session).await.unwrap_err().to_string(),
+            "Error during planning: logical plan hook Limit(1) changed the schema \
+             from [a: Int64] to [a: Int64, b: Int64]"
         );
         Ok(())
     }
@@ -618,10 +611,12 @@ mod tests {
     }
 
     /// The first run hooks the whole plan in one call, so a table read inside and
-    /// outside a cache gets one version. The second hooks only what is outside.
+    /// outside a cache gets one version. The second hooks only what is outside,
+    /// and sees an empty relation in place of the subplan the cache keeps.
     #[tokio::test]
     async fn should_hook_a_caches_subplan_on_the_first_run_only() -> Result<()> {
-        let session = session(vec![Arc::new(CountCalls::default())]);
+        let record = Arc::new(Record::default());
+        let session = session(vec![record.clone(), Arc::new(CountCalls::default())]);
         let plan = cached_union_uncached()?;
 
         for run in [1, 2] {
@@ -635,20 +630,6 @@ mod tests {
                 )
             );
         }
-        Ok(())
-    }
-
-    /// A hook sees a cache's subplan on the first run, and an empty relation in
-    /// its place after that.
-    #[tokio::test]
-    async fn should_not_show_hooks_a_subplan_a_cache_keeps() -> Result<()> {
-        let record = Arc::new(Record::default());
-        let session = session(vec![record.clone()]);
-        let plan = cached_union_uncached()?;
-
-        hook(&plan, &session).await?;
-        hook(&plan, &session).await?;
-
         assert_eq!(
             *record.0.lock().unwrap(),
             [
@@ -717,7 +698,7 @@ mod tests {
     #[tokio::test]
     async fn should_hook_a_cache_in_a_subquery_once() -> Result<()> {
         let record = Arc::new(Record::default());
-        let session = session(vec![Arc::new(CountCalls::default()), record.clone()]);
+        let session = session(vec![record.clone(), Arc::new(CountCalls::default())]);
         let plan = LogicalPlanBuilder::from(values()?)
             .filter(exists(Arc::new(cache("c1", values()?))))?
             .build()?;
@@ -740,13 +721,13 @@ mod tests {
                 "Filter: EXISTS (<subquery>)\
                  \n  Subquery:\
                  \n    BallistaCacheNode\
-                 \n      Values: (Int64(1))\
-                 \n  Values: (Int64(1))",
+                 \n      Values: (Int64(0))\
+                 \n  Values: (Int64(0))",
                 "Filter: EXISTS (<subquery>)\
                  \n  Subquery:\
                  \n    BallistaCacheNode\
                  \n      EmptyRelation: rows=0\
-                 \n  Values: (Int64(2))",
+                 \n  Values: (Int64(0))",
             ]
         );
         Ok(())
