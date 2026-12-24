@@ -42,6 +42,7 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::statistics::StatisticsContext;
 use datafusion::physical_plan::union::UnionExec;
@@ -347,7 +348,20 @@ impl DefaultDistributedPlanner {
                         create_unresolved_shuffle(shuffle_writer.as_ref());
 
                     stages.push(shuffle_writer);
-                    Ok((unresolved_shuffle, stages))
+                    // A repartition that keeps its input's order (one input
+                    // partition, or `preserve_order`) may be relied on above
+                    // without a sort of its own (#2957). The unresolved shuffle
+                    // that replaces it declares no ordering, so sort each of its
+                    // partitions again.
+                    let plan: Arc<dyn ExecutionPlan> =
+                        match repart.properties().output_ordering() {
+                            Some(ordering) => Arc::new(
+                                SortExec::new(ordering.clone(), unresolved_shuffle)
+                                    .with_preserve_partitioning(true),
+                            ),
+                            None => unresolved_shuffle,
+                        };
+                    Ok((plan, stages))
                 }
                 Partitioning::RoundRobinBatch(_)
                 | Partitioning::UnknownPartitioning(_) => {
@@ -2401,6 +2415,64 @@ order by
               UnresolvedShuffleExec: stage=2, partitioning: UnknownPartitioning(2)
         ");
 
+        Ok(())
+    }
+
+    /// A hash repartition of one sorted partition keeps the order, so DataFusion
+    /// plans the window above it without a sort. The stage reading the shuffle
+    /// must sort again (#2957).
+    #[tokio::test]
+    async fn ordered_repartition_is_sorted_after_the_shuffle() -> Result<(), BallistaError>
+    {
+        use ballista_core::extension::SessionConfigExt;
+        use datafusion::prelude::{CsvReadOptions, SessionConfig, SessionContext};
+
+        let dir = tempfile::tempdir()?;
+        let rows = (0..20)
+            .map(|i| format!("{},{}", i % 4, i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join("t.csv"), format!("k,v\n{rows}\n"))?;
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new_with_ballista().with_target_partitions(4),
+        );
+        ctx.register_csv(
+            "big",
+            dir.path().join("t.csv").to_str().unwrap(),
+            CsvReadOptions::new(),
+        )
+        .await?;
+        let options = ctx.state().config().options().clone();
+        let stages = stages_for_sql(
+            &ctx,
+            &options,
+            "select k, \
+             sum(v) over (order by k range unbounded preceding) as running, \
+             sum(v) over (partition by k order by k \
+               range between unbounded preceding and unbounded following) as per_k \
+             from big order by k, running, per_k limit 6",
+        )
+        .await?;
+
+        // The stage with the second window reads the shuffle of the first.
+        let stage = stages
+            .iter()
+            .find(|s| {
+                displayable(s.as_ref())
+                    .indent(false)
+                    .to_string()
+                    .lines()
+                    .any(|l| l.trim_start().starts_with("WindowAggExec:"))
+            })
+            .expect("a stage with the WindowAggExec");
+        assert_plan!(stage.as_ref(), @r#"
+        ShuffleWriterExec: partitioning: Hash([k@0], 4)
+          SortExec: TopK(fetch=6), expr=[k@0 ASC NULLS LAST, running@1 ASC NULLS LAST, per_k@2 ASC NULLS LAST], preserve_partitioning=[true], sort_prefix=[k@0 ASC NULLS LAST]
+            ProjectionExec: expr=[k@0 as k, sum(big.v) ORDER BY [big.k ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as running, sum(big.v) PARTITION BY [big.k] ORDER BY [big.k ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@3 as per_k]
+              WindowAggExec: wdw=[sum(big.v) PARTITION BY [big.k] ORDER BY [big.k ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "sum(big.v) PARTITION BY [big.k] ORDER BY [big.k ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64, nullable: true }), frame: WindowFrame { units: Range, start_bound: Preceding(Int64(NULL)), end_bound: Following(Int64(NULL)), is_causal: false }]
+                SortExec: expr=[k@0 ASC NULLS LAST], preserve_partitioning=[true]
+                  UnresolvedShuffleExec: stage=1, partitioning: Hash([k@0], 4)
+        "#);
         Ok(())
     }
 
