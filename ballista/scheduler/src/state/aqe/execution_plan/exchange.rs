@@ -21,7 +21,7 @@ use ballista_core::execution_plans::{
 };
 use ballista_core::serde::scheduler::PartitionLocation;
 use datafusion::common::{ColumnStatistics, ScalarValue};
-use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::Statistics;
 use datafusion::{
     common::tree_node::TreeNodeRecursion,
@@ -87,11 +87,11 @@ pub struct ExchangeExec {
     /// can not be assumed.
     shuffle_partitions: Arc<Mutex<Option<Vec<Vec<PartitionLocation>>>>>,
 
-    /// The properties and input ordering from when the stage launched, set in
+    /// The properties from when the stage launched, set in
     /// [`Self::set_stage_id`]. They describe what the stage writes, so the
     /// exchange reports these even if a replan changes its input. Copies that
     /// read the same stage share this.
-    launched: Arc<OnceLock<Launched>>,
+    launched: Arc<OnceLock<Arc<PlanProperties>>>,
 
     /// Per-column statistics the stage's tasks reported for everything they
     /// wrote, one entry per output column. Set alongside `shuffle_partitions`
@@ -132,13 +132,6 @@ pub struct ExchangeExec {
     /// usually used in broadcast joins.
     /// CollectLeft HashJoin equivalent in datafusion
     pub(crate) broadcast: bool,
-}
-
-/// See `ExchangeExec::launched`.
-#[derive(Clone, Debug)]
-pub(super) struct Launched {
-    properties: Arc<PlanProperties>,
-    input_ordering: Option<LexOrdering>,
 }
 
 impl ExchangeExec {
@@ -304,12 +297,16 @@ impl ExchangeExec {
     }
 
     /// Sets the stage id running this exchange and saves its current
-    /// properties, see `launched`.
+    /// properties, see `launched`. A stage launches once, so its exchange
+    /// can't be given a different id later.
     pub fn set_stage_id(&self, id: usize) {
-        let _ = self.launched.set(Launched {
-            properties: Arc::clone(&self.properties),
-            input_ordering: self.input.output_ordering().cloned(),
-        });
+        let first_launch = self.launched.set(Arc::clone(&self.properties)).is_ok();
+        debug_assert!(
+            first_launch || self.stage_id() == Some(id),
+            "exchange {} launched as stage {:?} can't launch again as stage {id}",
+            self.plan_id,
+            self.stage_id()
+        );
         self.stage_id
             .store(id as i64, std::sync::atomic::Ordering::Relaxed);
     }
@@ -442,15 +439,6 @@ impl ExchangeExec {
         &self.input
     }
 
-    /// The input's ordering. Once the stage has launched, this is the ordering
-    /// it launched with, even if a replan changes the input.
-    pub fn input_ordering(&self) -> Option<&LexOrdering> {
-        match self.launched.get() {
-            Some(launched) => launched.input_ordering.as_ref(),
-            None => self.input.output_ordering(),
-        }
-    }
-
     /// Attaches a `CoalescePlan` to this Exchange. The adapter consumes the
     /// plan when converting Exchange → ShuffleReader: a Some value triggers
     /// `try_new_coalesced` (K-partition reader); None uses `try_new`
@@ -561,9 +549,7 @@ impl ExecutionPlan for ExchangeExec {
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
-        self.launched
-            .get()
-            .map_or(&self.properties, |launched| &launched.properties)
+        self.launched.get().unwrap_or(&self.properties)
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
@@ -942,7 +928,7 @@ mod launched_properties_tests {
     //! A launched exchange reports the same properties after a replan.
     use super::*;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::physical_expr::{PhysicalSortExpr, expressions::Column};
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Column};
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::physical_plan::{
@@ -1005,8 +991,6 @@ mod launched_properties_tests {
 
             let rebuilt = rebuild(exchange, rewritten);
             assert_eq!(rebuilt.output_ordering().is_some(), sorted);
-            let rebuilt = rebuilt.downcast_ref::<ExchangeExec>().unwrap();
-            assert_eq!(rebuilt.input_ordering().is_some(), sorted);
         }
     }
 
@@ -1023,6 +1007,16 @@ mod launched_properties_tests {
         let canonical = canonical.downcast_ref::<ExchangeExec>().unwrap();
         let reader = ExchangeExec::new(source(1), None, 1).share_stage_of(canonical);
         assert_eq!(reader.properties().partitioning.partition_count(), 4);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "can't launch again as stage 4")]
+    fn a_launched_exchange_rejects_another_stage_id() {
+        let exchange = ExchangeExec::new(source(4), None, 0);
+        exchange.set_stage_id(3);
+        exchange.set_stage_id(3);
+        exchange.set_stage_id(4);
     }
 
     #[test]

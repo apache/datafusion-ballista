@@ -285,7 +285,7 @@ impl PhysicalOptimizerRule for CoalescePartitionsRule {
         // coalesced reader can't merge (see module docs).
         if leaves
             .iter()
-            .any(|arc| as_exchange(arc).input_ordering().is_some())
+            .any(|arc| as_exchange(arc).properties().output_ordering().is_some())
         {
             debug!("[coalesce-rule] sorted leaf present; bail entire group");
             return Ok(plan);

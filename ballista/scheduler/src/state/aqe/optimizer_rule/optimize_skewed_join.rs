@@ -215,7 +215,7 @@ fn unsplittable(exchange: &ExchangeExec) -> Option<&'static str> {
         Some("is coalesced")
     } else if exchange.skew_join().is_some() {
         Some("is split already")
-    } else if exchange.input_ordering().is_some() {
+    } else if exchange.properties().output_ordering().is_some() {
         Some("is sorted")
     } else if exchange.broadcast {
         Some("is broadcast")

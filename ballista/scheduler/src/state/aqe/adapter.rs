@@ -207,11 +207,11 @@ impl BallistaAdapter {
                         partitions.len()
                     );
                 }
-                // Ordered-writer path: when the child declared an output
+                // Ordered-writer path: when the exchange declares an output
                 // ordering, preserve it across the shuffle boundary with a
                 // k-way merge instead of the arrival-order concat that the
                 // regular reader does.
-                if let Some(ordering) = exchange.input_ordering() {
+                if let Some(ordering) = exchange.properties().output_ordering() {
                     Arc::new(
                         RangeShuffleReaderExec::try_new(
                             stage_id,

@@ -17,14 +17,13 @@
 
 //! Copies of plans whose exchanges share no state with the original's.
 
-use super::exchange::Launched;
 use super::{AdaptiveDatafusionExec, ExchangeExec, RangeRepartitionRouting};
 use ballista_core::execution_plans::{CoalescePlan, SkewJoinPlan};
 use ballista_core::serde::scheduler::PartitionLocation;
 use datafusion::common::ColumnStatistics;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::Result;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{ExecutionPlan, PlanProperties};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -89,7 +88,7 @@ pub(crate) struct DetachedState {
     pub(super) stage_ids: SlotCopies<AtomicI64>,
     pub(super) final_flags: SlotCopies<AtomicBool>,
     pub(super) shuffle_partitions: SlotCopies<Mutex<Option<Vec<Vec<PartitionLocation>>>>>,
-    pub(super) launched: SlotCopies<OnceLock<Launched>>,
+    pub(super) launched: SlotCopies<OnceLock<Arc<PlanProperties>>>,
     pub(super) column_statistics: SlotCopies<Mutex<Option<Vec<ColumnStatistics>>>>,
     pub(super) coalesce: SlotCopies<Mutex<Option<Arc<CoalescePlan>>>>,
     pub(super) skew_join: SlotCopies<Mutex<Option<Arc<SkewJoinPlan>>>>,
