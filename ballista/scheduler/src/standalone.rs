@@ -72,11 +72,20 @@ pub async fn new_standalone_scheduler_from_state(
         // The state already has its catalogs. Creating the default one again
         // would replace it in the shared catalog list and drop its tables.
         let create_default = config.options().catalog.create_default_catalog_and_schema;
+        // The scheduler optimizes the plan it receives before physical
+        // planning, so its session needs Ballista's optimizer rules even
+        // when the state it was built from does not carry them. Without
+        // them a rewrite the client applied, such as the `Float16` literal
+        // cast, is simplified away here and never restored.
+        let optimizer_rules = ballista_core::optimizer::with_ballista_optimizer_rules(
+            session_state.optimizers(),
+        );
         let mut state = SessionStateBuilder::new_from_existing(session_state.clone())
             .with_config(config.set_bool(
                 "datafusion.catalog.create_default_catalog_and_schema",
                 false,
             ))
+            .with_optimizer_rules(optimizer_rules)
             .build();
         state
             .config_mut()

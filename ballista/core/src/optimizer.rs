@@ -26,6 +26,12 @@
 //! <https://github.com/apache/datafusion-ballista/issues/2198>). The rewritten
 //! plan uses only ordinary joins and aggregates and distributes normally.
 //!
+//! [`Float16LiteralCast`](crate::optimizer::Float16LiteralCast) rewrites
+//! `Float16` literals as a cast from `Float32`, because the DataFusion
+//! protobuf encoding of a scalar value has no `Float16` variant and would
+//! otherwise widen the literal to `Float32` on its way to the scheduler and
+//! to executors, leaving batches whose type disagrees with the plan schema.
+//!
 //! [`SemiJoinPushdown`](crate::optimizer::SemiJoinPushdown) moves semi and anti joins below the inner joins they
 //! were decorrelated above, so a subquery filters one join input instead of
 //! the joined result. [`SemiJoinReduction`](crate::optimizer::SemiJoinReduction) adds such a semi join for a join
@@ -42,10 +48,12 @@ pub use semi_join_reduction::{SemiJoinReduction, apply_semi_join_reduction};
 
 use std::sync::Arc;
 
-use datafusion::common::tree_node::Transformed;
-use datafusion::common::{Column, DFSchemaRef, Result};
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::datatype::{DataTypeExt, FieldExt};
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Column, DFSchemaRef, Result, ScalarValue};
 use datafusion::functions_aggregate::expr_fn::count;
-use datafusion::logical_expr::expr::InSubquery;
+use datafusion::logical_expr::expr::{Cast, InSubquery};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{
     Expr, ExprSchemable, Filter, JoinType, LogicalPlan, LogicalPlanBuilder,
@@ -60,11 +68,12 @@ use crate::config::BallistaConfig;
 ///
 /// [`NotInSubqueryRewrite`] is prepended: it must run before DataFusion's
 /// `DecorrelatePredicateSubquery`, which would otherwise turn eligible `NOT IN`
-/// predicates into null-aware anti joins first. [`SemiJoinPushdown`] is
-/// appended, so it runs on the decorrelated joins. [`SemiJoinReduction`] needs
-/// table sizes and runs separately, through [`apply_semi_join_reduction`]. A
-/// rule with the same name in `existing` is dropped so repeated session
-/// upgrades stay idempotent.
+/// predicates into null-aware anti joins first. [`SemiJoinPushdown`] and
+/// [`Float16LiteralCast`] are appended, in that order, so they run on the
+/// decorrelated joins and after DataFusion's own rules have simplified
+/// expressions in each pass. [`SemiJoinReduction`] needs table sizes and runs
+/// separately, through [`apply_semi_join_reduction`]. A rule with the same
+/// name in `existing` is dropped so repeated session upgrades stay idempotent.
 pub fn with_ballista_optimizer_rules(
     existing: &[Arc<dyn OptimizerRule + Send + Sync>],
 ) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
@@ -72,10 +81,20 @@ pub fn with_ballista_optimizer_rules(
         Arc::new(NotInSubqueryRewrite::new());
     // Runs after DataFusion's rules in each pass, so it sees decorrelated
     // semi joins whose filters have already been pushed down.
-    let last: Arc<dyn OptimizerRule + Send + Sync> = Arc::new(SemiJoinPushdown::new());
-    let names = [first.name().to_owned(), last.name().to_owned()];
+    let semi_join_pushdown: Arc<dyn OptimizerRule + Send + Sync> =
+        Arc::new(SemiJoinPushdown::new());
+    // Runs last in each pass. DataFusion's simplify expressions rule folds
+    // the cast this rule adds back into a `Float16` literal, so no rule that
+    // simplifies expressions may run after it within a pass.
+    let float16_literal_cast: Arc<dyn OptimizerRule + Send + Sync> =
+        Arc::new(Float16LiteralCast::new());
+    let names = [
+        first.name().to_owned(),
+        semi_join_pushdown.name().to_owned(),
+        float16_literal_cast.name().to_owned(),
+    ];
     let mut rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
-        Vec::with_capacity(existing.len() + 2);
+        Vec::with_capacity(existing.len() + 3);
     rules.push(first);
     rules.extend(
         existing
@@ -83,7 +102,8 @@ pub fn with_ballista_optimizer_rules(
             .filter(|rule| !names.iter().any(|n| n == rule.name()))
             .cloned(),
     );
-    rules.push(last);
+    rules.push(semi_join_pushdown);
+    rules.push(float16_literal_cast);
     rules
 }
 
@@ -91,6 +111,71 @@ pub fn with_ballista_optimizer_rules(
 /// added. Used by every Ballista session builder.
 pub fn ballista_default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     with_ballista_optimizer_rules(&datafusion::optimizer::Optimizer::default().rules)
+}
+
+/// Rewrites `Float16` literals as a cast from a `Float32` literal.
+///
+/// The DataFusion protobuf encoding of a scalar value has no `Float16`
+/// variant: a `Float16` literal is encoded as a `Float32` value and decoded
+/// back as `Float32`. A plan that crosses that encoding, from client to
+/// scheduler and again from scheduler to executor, therefore computes in
+/// `Float32` while its schema still says `Float16`, and the batches it
+/// returns disagree with the schema. A cast carries its target type through
+/// the encoding, and widening a `Float16` value to `Float32` and casting it
+/// back is exact, so `CAST(Float32(1) AS Float16)` stands in for the literal
+/// without changing its value or type. A null `Float16` literal needs no
+/// rewrite, because the encoding carries the type of a null scalar.
+///
+/// This rule can go away once the upstream encoding gains a `Float16`
+/// variant. Until then it must run on the client, where the plan is first
+/// optimized, and on the scheduler, which optimizes the plan again before
+/// physical planning and would otherwise fold the cast back into a literal.
+/// Both sessions install it through [`with_ballista_optimizer_rules`].
+#[derive(Debug, Default)]
+pub struct Float16LiteralCast {}
+
+impl Float16LiteralCast {
+    /// Creates a new instance of the rewrite rule.
+    pub fn new() -> Self {
+        Self {}
+    }
+}
+
+impl OptimizerRule for Float16LiteralCast {
+    fn name(&self) -> &str {
+        "float16_literal_cast"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        plan.map_expressions(rewrite_float16_literals)
+    }
+}
+
+/// Rewrites every `Float16` literal in `expr` as a cast from `Float32`.
+fn rewrite_float16_literals(expr: Expr) -> Result<Transformed<Expr>> {
+    expr.map_children(rewrite_float16_literals)?
+        .transform_data(|expr| match expr {
+            Expr::Literal(ScalarValue::Float16(Some(value)), metadata) => {
+                let field = DataType::Float16
+                    .into_nullable_field_ref()
+                    .with_field_metadata_opt(metadata.as_ref());
+                let literal =
+                    Expr::Literal(ScalarValue::Float32(Some(value.to_f32())), None);
+                Ok(Transformed::yes(Expr::Cast(Cast::new_from_field(
+                    Box::new(literal),
+                    field,
+                ))))
+            }
+            expr => Ok(Transformed::no(expr)),
+        })
 }
 
 /// Rewrites `expr NOT IN (subquery)` filter conjuncts into a distributable
