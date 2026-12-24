@@ -96,6 +96,9 @@ pub(crate) fn should_swap_join_order(
 /// Whether `hash_join`'s inputs can be swapped without losing its output order.
 ///
 /// That order comes from the probe side, and later operators may rely on it.
+/// They don't always declare that: a `LIMIT` pushed into the join, or a merge in
+/// a later stage, isn't visible here. So any output order blocks the swap.
+///
 /// Shuffle readers report no order, so one from an earlier stage is missed.
 pub(crate) fn ordering_allows_swap(hash_join: &HashJoinExec) -> bool {
     hash_join.properties().output_ordering().is_none()
