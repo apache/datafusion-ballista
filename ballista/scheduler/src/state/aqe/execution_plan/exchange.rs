@@ -135,8 +135,8 @@ pub struct ExchangeExec {
 }
 
 /// See `ExchangeExec::launched`.
-#[derive(Debug)]
-struct Launched {
+#[derive(Clone, Debug)]
+pub(super) struct Launched {
     properties: Arc<PlanProperties>,
     input_ordering: Option<LexOrdering>,
 }
@@ -427,6 +427,7 @@ impl ExchangeExec {
             self.inactive_stage,
         );
         exchange.skew_join = state.skew_join.of(&self.skew_join);
+        exchange.launched = state.launched.of(&self.launched);
         exchange
     }
 
@@ -1022,6 +1023,30 @@ mod launched_properties_tests {
         let canonical = canonical.downcast_ref::<ExchangeExec>().unwrap();
         let reader = ExchangeExec::new(source(1), None, 1).share_stage_of(canonical);
         assert_eq!(reader.properties().partitioning.partition_count(), 4);
+    }
+
+    #[test]
+    fn a_detached_copy_keeps_the_launched_partitioning() {
+        let exchange = ExchangeExec::new(source(4), None, 0);
+        exchange.set_stage_id(3);
+        let rewritten = rebuild(Arc::new(exchange), source(1));
+
+        let copy = DetachedState::default().detach(&rewritten).unwrap();
+        assert_eq!(copy.output_partitioning().partition_count(), 4);
+    }
+
+    /// Launching a copy leaves the original following its input.
+    #[test]
+    fn launching_a_detached_copy_does_not_launch_the_original() {
+        let exchange: Arc<dyn ExecutionPlan> =
+            Arc::new(ExchangeExec::new(source(4), None, 0));
+        let copy = DetachedState::default().detach(&exchange).unwrap();
+        copy.downcast_ref::<ExchangeExec>().unwrap().set_stage_id(3);
+
+        let rebuilt_copy = rebuild(copy, source(1));
+        assert_eq!(rebuilt_copy.output_partitioning().partition_count(), 4);
+        let rebuilt = rebuild(exchange, source(1));
+        assert_eq!(rebuilt.output_partitioning().partition_count(), 1);
     }
 
     #[test]

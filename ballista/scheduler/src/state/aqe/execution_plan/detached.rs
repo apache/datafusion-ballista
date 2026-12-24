@@ -17,6 +17,7 @@
 
 //! Copies of plans whose exchanges share no state with the original's.
 
+use super::exchange::Launched;
 use super::{AdaptiveDatafusionExec, ExchangeExec, RangeRepartitionRouting};
 use ballista_core::execution_plans::{CoalescePlan, SkewJoinPlan};
 use ballista_core::serde::scheduler::PartitionLocation;
@@ -26,8 +27,8 @@ use datafusion::error::Result;
 use datafusion::physical_plan::ExecutionPlan;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// State that exchanges and the adaptive root share through an `Arc`, which
 /// a copy of the plan gets a copy of.
@@ -50,6 +51,12 @@ impl Slot for AtomicBool {
 impl<T: Clone> Slot for Mutex<T> {
     fn copy(&self) -> Self {
         Mutex::new(self.lock().clone())
+    }
+}
+
+impl<T: Clone> Slot for OnceLock<T> {
+    fn copy(&self) -> Self {
+        self.clone()
     }
 }
 
@@ -82,6 +89,7 @@ pub(crate) struct DetachedState {
     pub(super) stage_ids: SlotCopies<AtomicI64>,
     pub(super) final_flags: SlotCopies<AtomicBool>,
     pub(super) shuffle_partitions: SlotCopies<Mutex<Option<Vec<Vec<PartitionLocation>>>>>,
+    pub(super) launched: SlotCopies<OnceLock<Launched>>,
     pub(super) column_statistics: SlotCopies<Mutex<Option<Vec<ColumnStatistics>>>>,
     pub(super) coalesce: SlotCopies<Mutex<Option<Arc<CoalescePlan>>>>,
     pub(super) skew_join: SlotCopies<Mutex<Option<Arc<SkewJoinPlan>>>>,
