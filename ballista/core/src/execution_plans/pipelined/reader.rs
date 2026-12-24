@@ -113,6 +113,34 @@ impl PipelinedShuffleReaderExec {
         )
     }
 
+    /// Advertise the ordering the producer stage guarantees for this read.
+    ///
+    /// Only a read that streams one producer task per output partition keeps
+    /// it. A broadcast reader, or a partition fed by several producer tasks,
+    /// does not, and the request is ignored. A `None` ordering leaves the
+    /// reader unchanged.
+    pub fn with_output_ordering(
+        mut self,
+        ordering: Option<datafusion::physical_expr::LexOrdering>,
+    ) -> Self {
+        let Some(ordering) = ordering else {
+            return self;
+        };
+        if self.broadcast || self.partition.iter().any(|locations| locations.len() > 1) {
+            return self;
+        }
+        self.properties = Arc::new(PlanProperties::new(
+            datafusion::physical_expr::EquivalenceProperties::new_with_orderings(
+                self.schema.clone(),
+                vec![ordering],
+            ),
+            self.properties.partitioning.clone(),
+            datafusion::physical_plan::execution_plan::EmissionType::Incremental,
+            datafusion::physical_plan::execution_plan::Boundedness::Bounded,
+        ));
+        self
+    }
+
     fn new(
         stage_id: usize,
         partition: Vec<Vec<PipelinedPartitionLocation>>,

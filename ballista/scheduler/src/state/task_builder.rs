@@ -470,7 +470,10 @@ fn select_output_partitions(
             kept,
             reader.schema(),
             partitioning,
-        )?;
+        )?
+        // The slice keeps each partition's location list, so the per-partition
+        // ordering survives; the builder drops it if a fan-in remains.
+        .with_output_ordering(reader.properties().output_ordering().cloned());
         return Ok(Some(Arc::new(restricted)));
     }
 

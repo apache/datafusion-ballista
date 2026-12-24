@@ -460,6 +460,10 @@ message UnresolvedShuffleExecNode {
   uint32 upstream_partition_count = 7;
   // Optional coalesce metadata. Absent means "no coalesce" (legacy one-to-one read behavior).
   optional CoalescePlan coalesce = 8;
+  // Ordering each output partition is guaranteed to have once the upstream
+  // stage resolves. Empty means none was claimed. Only meaningful for a
+  // one-to-one read; broadcast and coalesced readers ignore it.
+  repeated datafusion.PhysicalSortExprNode output_ordering = 9;
 }
 
 message ShuffleReaderExecNode {
@@ -474,6 +478,10 @@ message ShuffleReaderExecNode {
   optional CoalescePlan coalesce = 7;
   // The executors the locations in `partition` refer to by `executor_index`.
   repeated ExecutorEndpoint executors = 8;
+  // Ordering each output partition is guaranteed to have. Empty means none was
+  // claimed. Only meaningful for a plain one-to-one read; broadcast, coalesced
+  // and skew-join readers ignore it.
+  repeated datafusion.PhysicalSortExprNode output_ordering = 9;
 }
 
 message ShuffleReaderPartition {

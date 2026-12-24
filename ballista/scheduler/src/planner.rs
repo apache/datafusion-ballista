@@ -775,11 +775,21 @@ fn holds_a_broadcast(plan: &Arc<dyn ExecutionPlan>) -> bool {
 fn create_unresolved_shuffle(
     shuffle_writer: &dyn ShuffleWriter,
 ) -> Arc<UnresolvedShuffleExec> {
-    Arc::new(UnresolvedShuffleExec::new(
+    let unresolved = UnresolvedShuffleExec::new(
         shuffle_writer.stage_id(),
         shuffle_writer.schema(),
         shuffle_writer.properties().output_partitioning().clone(),
-    ))
+    );
+    // A passthrough writer preserves its input's ordering; a repartitioning
+    // writer re-buckets rows and does not. The writer's own properties already
+    // encode which case applies, so only carry the ordering through when the
+    // writer leaves the input partitioning alone.
+    let ordering = if shuffle_writer.shuffle_output_partitioning().is_none() {
+        shuffle_writer.properties().output_ordering().cloned()
+    } else {
+        None
+    };
+    Arc::new(unresolved.with_output_ordering(ordering))
 }
 
 /// Returns all unresolved shuffle nodes in the execution plan.
@@ -844,15 +854,27 @@ pub fn remove_unresolved_shuffles(
                         relevant_locations.push(vec![]);
                     }
                 }
-                new_children.push(Arc::new(ShuffleReaderExec::try_new(
-                    unresolved_shuffle.stage_id,
-                    relevant_locations,
-                    unresolved_shuffle.schema().clone(),
-                    unresolved_shuffle
-                        .properties()
-                        .output_partitioning()
-                        .clone(),
-                )?));
+                let ordering = unresolved_shuffle.properties().output_ordering().cloned();
+                if ordering.is_some() && relevant_locations.iter().any(|l| l.len() > 1) {
+                    return Err(BallistaError::Internal(format!(
+                        "input stage {} was planned with an output ordering, but a \
+                         partition now has several locations; refusing to run an \
+                         unsorted read under a sorted plan",
+                        unresolved_shuffle.stage_id
+                    )));
+                }
+                new_children.push(Arc::new(
+                    ShuffleReaderExec::try_new(
+                        unresolved_shuffle.stage_id,
+                        relevant_locations,
+                        unresolved_shuffle.schema().clone(),
+                        unresolved_shuffle
+                            .properties()
+                            .output_partitioning()
+                            .clone(),
+                    )?
+                    .with_output_ordering(ordering),
+                ));
             }
         } else {
             new_children.push(remove_unresolved_shuffles(
@@ -886,11 +908,17 @@ pub fn rollback_resolved_shuffles(
                     shuffle_reader.upstream_partition_count,
                 ))
             } else {
-                Arc::new(UnresolvedShuffleExec::new(
-                    stage_id,
-                    shuffle_reader.schema(),
-                    shuffle_reader.properties().partitioning.clone(),
-                ))
+                Arc::new(
+                    UnresolvedShuffleExec::new(
+                        stage_id,
+                        shuffle_reader.schema(),
+                        shuffle_reader.properties().partitioning.clone(),
+                    )
+                    // Carry the ordering back so a later re-resolution keeps it.
+                    .with_output_ordering(
+                        shuffle_reader.properties().output_ordering().cloned(),
+                    ),
+                )
             };
             new_children.push(unresolved);
         } else if let Some(range_reader) = child.downcast_ref::<RangeShuffleReaderExec>()
@@ -959,7 +987,10 @@ mod range_shuffle_tests;
 
 #[cfg(test)]
 mod test {
-    use super::{can_stay_inline, holds_a_broadcast};
+    use super::{
+        can_stay_inline, create_shuffle_writer_with_config, create_unresolved_shuffle,
+        holds_a_broadcast,
+    };
     use crate::planner::{DefaultDistributedPlanner, DistributedPlanner};
     use crate::test_utils::payload::PayloadExec;
     use crate::test_utils::{datafusion_test_context, scan_with_file_groups};
@@ -1040,6 +1071,132 @@ mod test {
             plan,
             &datafusion::config::ConfigOptions::default(),
         )
+    }
+
+    /// A pass-through writer hands its sorted input straight to the next stage,
+    /// so the unresolved shuffle must advertise that ordering or the next stage
+    /// re-sorts rows the writer already wrote sorted. A repartitioning writer
+    /// re-buckets rows and must not claim it.
+    #[test]
+    fn unresolved_shuffle_carries_passthrough_ordering_only() -> Result<(), BallistaError>
+    {
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(
+            Column::new("a", 0),
+        ))])
+        .unwrap();
+        let sorted: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(ordering.clone(), scan_with_file_groups(2))
+                .with_preserve_partitioning(true),
+        );
+        let config = datafusion::config::ConfigOptions::default();
+
+        let passthrough = create_shuffle_writer_with_config(
+            &"job".into(),
+            1,
+            sorted.clone(),
+            None,
+            &config,
+        )?;
+        let unresolved = create_unresolved_shuffle(passthrough.as_ref());
+        assert_eq!(
+            unresolved.properties().output_ordering(),
+            Some(&ordering),
+            "a pass-through stage must keep its sorted input's ordering"
+        );
+
+        let repartitioned = create_shuffle_writer_with_config(
+            &"job".into(),
+            1,
+            sorted,
+            Some(ShuffleRouting::Hash {
+                exprs: vec![Arc::new(Column::new("a", 0))],
+                partition_count: 2,
+            }),
+            &config,
+        )?;
+        let unresolved = create_unresolved_shuffle(repartitioned.as_ref());
+        assert_eq!(
+            unresolved.properties().output_ordering(),
+            None,
+            "a repartitioning stage must not claim its input's ordering"
+        );
+        Ok(())
+    }
+
+    /// True when a `SortExec` sits directly on an `UnresolvedShuffleExec`
+    /// somewhere in `plan`, i.e. a stage re-sorts data its input already sorted.
+    fn sort_directly_over_unresolved_shuffle(plan: &dyn ExecutionPlan) -> bool {
+        plan.children().iter().any(|child| {
+            (plan.is::<SortExec>() && child.is::<UnresolvedShuffleExec>())
+                || sort_directly_over_unresolved_shuffle(child.as_ref())
+        })
+    }
+
+    fn contains_merge(plan: &dyn ExecutionPlan) -> bool {
+        plan.is::<SortPreservingMergeExec>()
+            || plan
+                .children()
+                .iter()
+                .any(|child| contains_merge(child.as_ref()))
+    }
+
+    /// A window over a pass-through shuffle needs its input in order. The
+    /// shuffle's ordering already provides it, so the consuming stage must
+    /// not add a `SortExec` above the read.
+    #[tokio::test]
+    async fn window_over_pass_through_shuffle_is_not_resorted()
+    -> Result<(), BallistaError> {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::config::ConfigOptions;
+        use datafusion::datasource::MemTable;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Int64, false),
+            Field::new("a", DataType::Int64, false),
+        ]));
+        let batch = |g: Vec<i64>, a: Vec<i64>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(g)), Arc::new(Int64Array::from(a))],
+            )
+            .map_err(|e| BallistaError::General(e.to_string()))
+        };
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_target_partitions(4)
+                .with_round_robin_repartition(false),
+        );
+        let table = MemTable::try_new(
+            schema.clone(),
+            vec![
+                vec![batch(vec![1, 2], vec![5, 3])?],
+                vec![batch(vec![1, 3], vec![9, 1])?],
+            ],
+        )?;
+        ctx.register_table("t", Arc::new(table))?;
+
+        let sql = "select g, sum(rn) from \
+                   (select g, row_number() over (order by a) rn from t) group by g";
+        let stages = stages_for_sql(&ctx, &ConfigOptions::default(), sql).await?;
+
+        assert!(
+            stages.iter().any(|stage| contains_merge(stage.as_ref())),
+            "the window's merge must still be planned"
+        );
+
+        for stage in &stages {
+            assert!(
+                !sort_directly_over_unresolved_shuffle(stage.as_ref()),
+                "stage {} re-sorts a pass-through shuffle that is already ordered",
+                stage.stage_id()
+            );
+        }
+        Ok(())
     }
 
     /// A union branch over an unknown leaf of several partitions gets a stage
@@ -2081,6 +2238,79 @@ order by
         assert_eq!(reader.partition.len(), 1);
         assert_eq!(reader.partition[0].len(), 3);
 
+        Ok(())
+    }
+
+    #[test]
+    fn resolving_an_ordered_shuffle_refuses_a_partition_with_several_locations()
+    -> Result<(), BallistaError> {
+        use ballista_core::execution_plans::ShuffleReaderExec;
+        use ballista_core::serde::scheduler::{
+            ExecutorEndpoint, PartitionId, PartitionLocation, PartitionStats,
+        };
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use std::collections::HashMap;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("c", DataType::Int32, false)]));
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(
+            Column::new("c", 0),
+        ))])
+        .unwrap();
+        let unresolved = UnresolvedShuffleExec::new(
+            42,
+            schema,
+            datafusion::physical_plan::Partitioning::UnknownPartitioning(2),
+        )
+        .with_output_ordering(Some(ordering.clone()));
+
+        let make_loc = |partition_id: usize, map_partition_id: usize| PartitionLocation {
+            map_partition_id,
+            partition_id: PartitionId {
+                job_id: "job".into(),
+                stage_id: 42,
+                partition_id,
+            },
+            executor_meta: Arc::new(ExecutorEndpoint {
+                id: format!("exec-{map_partition_id}"),
+                host: "localhost".to_string(),
+                port: 50050,
+            }),
+            partition_stats: PartitionStats::new(Some(10), None, Some(1)),
+            file_id: None,
+            is_sort_shuffle: false,
+        };
+        let parent = |unresolved: UnresolvedShuffleExec| -> Arc<dyn ExecutionPlan> {
+            Arc::new(CoalescePartitionsExec::new(Arc::new(unresolved)))
+        };
+        let resolve = |by_partition: HashMap<usize, Vec<PartitionLocation>>| {
+            let mut by_stage = HashMap::new();
+            by_stage.insert(42usize, by_partition);
+            crate::planner::remove_unresolved_shuffles(
+                parent(unresolved.clone()),
+                &by_stage,
+            )
+        };
+
+        let one_each =
+            HashMap::from([(0, vec![make_loc(0, 0)]), (1, vec![make_loc(1, 1)])]);
+        let resolved = resolve(one_each)?;
+        let reader = resolved.children()[0]
+            .downcast_ref::<ShuffleReaderExec>()
+            .expect("expected resolved ShuffleReaderExec")
+            .clone();
+        assert_eq!(reader.properties().output_ordering(), Some(&ordering));
+
+        let fanned_in = HashMap::from([
+            (0, vec![make_loc(0, 0), make_loc(0, 1)]),
+            (1, vec![make_loc(1, 2)]),
+        ]);
+        let err = resolve(fanned_in).expect_err("an ordered read must not fan in");
+        assert!(
+            err.to_string().contains("output ordering"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 

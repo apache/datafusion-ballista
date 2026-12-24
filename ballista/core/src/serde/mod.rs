@@ -22,7 +22,7 @@ use crate::extension::BallistaCacheNode;
 use crate::{error::BallistaError, serde::scheduler::Action as BallistaAction};
 
 use arrow_flight::sql::ProstMessageExt;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Extension;
@@ -865,6 +865,12 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
                 )?;
                 let partitioning = partitioning
                     .ok_or_else(|| proto_error("missing required partitioning field"))?;
+                let output_ordering = parse_output_ordering(
+                    &shuffle_reader.output_ordering,
+                    &decode_ctx,
+                    schema.as_ref(),
+                    &converter,
+                )?;
                 let exec = if let Some(c) = shuffle_reader.coalesce.as_ref() {
                     ShuffleReaderExec::try_new_coalesced(
                         stage_id,
@@ -894,7 +900,7 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
                         partitioning,
                     )?
                 };
-                Ok(Arc::new(exec))
+                Ok(Arc::new(exec.with_output_ordering(output_ordering)))
             }
             PhysicalPlanType::RangeShuffleReader(range_reader) => {
                 let stage_id = range_reader.stage_id as usize;
@@ -958,6 +964,12 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
                 )?;
                 let partitioning = partitioning
                     .ok_or_else(|| proto_error("missing required partitioning field"))?;
+                let output_ordering = parse_output_ordering(
+                    &unresolved_shuffle.output_ordering,
+                    &decode_ctx,
+                    schema.as_ref(),
+                    &converter,
+                )?;
                 let exec = if let Some(c) = unresolved_shuffle.coalesce.as_ref() {
                     UnresolvedShuffleExec::new_coalesced(
                         unresolved_shuffle.stage_id as usize,
@@ -978,7 +990,7 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
                         partitioning,
                     )
                 };
-                Ok(Arc::new(exec))
+                Ok(Arc::new(exec.with_output_ordering(output_ordering)))
             }
             PhysicalPlanType::ChaosExec(chaos_exec) => {
                 let input = match inputs {
@@ -1433,6 +1445,14 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
                 self.default_codec.as_ref(),
                 &converter,
             )?;
+            let output_ordering = serialize_physical_sort_exprs(
+                exec.properties()
+                    .output_ordering()
+                    .into_iter()
+                    .flat_map(|ordering| ordering.iter().cloned()),
+                self.default_codec.as_ref(),
+                &converter,
+            )?;
             let proto = protobuf::BallistaPhysicalPlanNode {
                 physical_plan_type: Some(PhysicalPlanType::ShuffleReader(
                     protobuf::ShuffleReaderExecNode {
@@ -1444,6 +1464,7 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
                         upstream_partition_count: exec.upstream_partition_count as u32,
                         coalesce: exec.coalesce.as_ref().map(|c| c.into()),
                         executors,
+                        output_ordering,
                     },
                 )),
             };
@@ -1499,6 +1520,14 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
                 self.default_codec.as_ref(),
                 &converter,
             )?;
+            let output_ordering = serialize_physical_sort_exprs(
+                exec.properties()
+                    .output_ordering()
+                    .into_iter()
+                    .flat_map(|ordering| ordering.iter().cloned()),
+                self.default_codec.as_ref(),
+                &converter,
+            )?;
             let proto = protobuf::BallistaPhysicalPlanNode {
                 physical_plan_type: Some(PhysicalPlanType::UnresolvedShuffle(
                     protobuf::UnresolvedShuffleExecNode {
@@ -1508,6 +1537,7 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
                         broadcast: exec.broadcast,
                         upstream_partition_count: exec.upstream_partition_count as u32,
                         coalesce: exec.coalesce.as_ref().map(|c| c.into()),
+                        output_ordering,
                     },
                 )),
             };
@@ -1809,6 +1839,21 @@ struct FileFormatProto {
 
 fn location_error(error: BallistaError) -> DataFusionError {
     DataFusionError::Internal(format!("Fail to get partition location due to {error:?}"))
+}
+
+/// Parses the optional output ordering carried by `ShuffleReaderExec` and
+/// `UnresolvedShuffleExec`. An empty list means no ordering was claimed.
+fn parse_output_ordering(
+    proto: &[datafusion_proto::protobuf::PhysicalSortExprNode],
+    ctx: &PhysicalPlanDecodeContext<'_>,
+    input_schema: &Schema,
+    proto_converter: &dyn PhysicalProtoConverterExtension,
+) -> Result<Option<datafusion::physical_expr::LexOrdering>> {
+    if proto.is_empty() {
+        return Ok(None);
+    }
+    let exprs = parse_physical_sort_exprs(proto, ctx, input_schema, proto_converter)?;
+    Ok(datafusion::physical_expr::LexOrdering::new(exprs))
 }
 
 #[cfg(test)]
@@ -2368,6 +2413,58 @@ mod test {
             decoded_exec.coalesce.is_none(),
             "absent coalesce field must decode to None (codec inertness)"
         );
+    }
+
+    /// The pass-through output ordering must survive the wire, or the child
+    /// stage re-sorts data the writer already wrote sorted.
+    #[tokio::test]
+    async fn unresolved_shuffle_output_ordering_roundtrip() {
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+
+        let schema = create_test_schema();
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(
+            col("id", schema.as_ref()).unwrap(),
+        )])
+        .unwrap();
+        let partitioning =
+            Partitioning::Hash(vec![col("id", schema.as_ref()).unwrap()], 2);
+        let exec = UnresolvedShuffleExec::new(1, schema, partitioning)
+            .with_output_ordering(Some(ordering.clone()));
+
+        let decoded = roundtrip_plan(Arc::new(exec));
+        let decoded = decoded
+            .downcast_ref::<UnresolvedShuffleExec>()
+            .expect("Expected UnresolvedShuffleExec");
+        assert_eq!(decoded.properties().output_ordering(), Some(&ordering));
+    }
+
+    #[tokio::test]
+    async fn shuffle_reader_output_ordering_roundtrip() {
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+
+        let schema = create_test_schema();
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(
+            col("id", schema.as_ref()).unwrap(),
+        )])
+        .unwrap();
+        let partition = vec![
+            vec![location_on(executor_a(), 0)],
+            vec![location_on(executor_a(), 1)],
+        ];
+        let exec = ShuffleReaderExec::try_new(
+            1,
+            partition,
+            schema,
+            Partitioning::UnknownPartitioning(2),
+        )
+        .unwrap()
+        .with_output_ordering(Some(ordering.clone()));
+
+        let decoded = roundtrip_plan(Arc::new(exec));
+        let decoded = decoded
+            .downcast_ref::<ShuffleReaderExec>()
+            .expect("Expected ShuffleReaderExec");
+        assert_eq!(decoded.properties().output_ordering(), Some(&ordering));
     }
 
     /// `RangeShuffleReaderExec` carries its merge ordering across the wire —
