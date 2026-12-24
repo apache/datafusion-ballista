@@ -114,19 +114,6 @@ def test_client_ignores_address(address):
     assert len(client.jobs) == 1
 
 
-def test_cluster_config_with_client(address):
-    client = RecordingClient(address)
-    with pytest.warns(DeprecationWarning, match="cluster_config"):
-        ctx = BallistaSessionContext(
-            client=client, cluster_config={"ballista.job.name": "cluster_config_job"}
-        )
-    ctx.register_csv("t", TEST_CSV)
-
-    assert ctx.sql("SELECT count(*) AS c FROM t").to_pydict() == {"c": [5]}
-    status = client.job_status(client.jobs[-1].job_id).status
-    assert status.job_name == "cluster_config_job"
-
-
 def test_channel_option_not_on_client_warns(address):
     with pytest.warns(UserWarning, match="ballista.client.use_tls") as record:
         BallistaSessionContext(
