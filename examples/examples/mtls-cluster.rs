@@ -483,9 +483,9 @@ async fn run_client() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Install the ring crypto provider for rustls
+    // Install the aws-lc-rs crypto provider for rustls
     // This is required when using tonic with TLS
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");
 
