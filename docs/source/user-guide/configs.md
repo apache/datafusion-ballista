@@ -174,7 +174,12 @@ SET ballista.planner.runtime_filter.enabled = true;
 ```
 
 Filters use the first join key when it is a supported column, including NULL-safe
-equality. Probe stages never wait: complete reports are used, otherwise bypassed.
+equality. Probe stages start immediately. If the build is still running, eligible
+Parquet readers pass rows through the pending join predicate until the complete
+summary arrives. Its exact IN set or Bloom applies to rows the reader has yet
+to evaluate. A late IN set can also prune unread row groups with reader row
+filtering disabled. Rows already processed are never rescanned. Standalone
+`RuntimeFilterApplyExec` operators use the same update on subsequent batches.
 Broadcast joins (such as TPC-H Q19) and partitioned fallback joins can use
 filters from a completed build. Parquet can use exact IN sets to prune row groups
 even with row filtering disabled. Ballista retains up to 128 keys. Parquet
