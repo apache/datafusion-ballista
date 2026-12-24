@@ -120,15 +120,18 @@ pub(crate) fn stages_read_whole(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
 /// merges its input into one partition, reads a broadcast or sets its own
 /// partition count does. It also fails over a leaf nothing can restrict that
 /// has more than one partition, which the rewriter refuses for every slice
-/// but the whole, so `[0]` catches it as any partial slice would. No resolver
-/// is asked, so a node Ballista does not know fails unless it has one
-/// partition.
-pub(crate) fn branch_splits(branch: &Arc<dyn ExecutionPlan>) -> bool {
-    let restricts_to_nothing = restrict(branch.clone(), &[], false, None)
+/// but the whole, so `[0]` catches it as any partial slice would. The
+/// scheduler's resolver is asked for nodes Ballista does not know, so a branch
+/// over one the resolver can restrict can stay inline.
+pub(crate) fn branch_splits(
+    branch: &Arc<dyn ExecutionPlan>,
+    resolver: Option<&dyn PartitionSliceableResolver>,
+) -> bool {
+    let restricts_to_nothing = restrict(branch.clone(), &[], false, resolver)
         .is_ok_and(|p| p.properties().output_partitioning().partition_count() == 0);
     restricts_to_nothing
         && (branch.properties().output_partitioning().partition_count() == 0
-            || restrict(branch.clone(), &[0], false, None).is_ok())
+            || restrict(branch.clone(), &[0], false, resolver).is_ok())
 }
 
 /// Recursive worker. `under_collect` is the scope inherited from ancestors:
@@ -1317,13 +1320,25 @@ mod tests {
         ];
         let actual: Vec<(&str, bool)> = cases
             .iter()
-            .map(|(name, branch, _)| (*name, branch_splits(branch)))
+            .map(|(name, branch, _)| (*name, branch_splits(branch, None)))
             .collect();
         let expected: Vec<(&str, bool)> = cases
             .iter()
             .map(|(name, _, splits)| (*name, *splits))
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    /// A branch over a node Ballista does not know needs the resolver to split
+    /// between tasks, and stays inline when the scheduler has one that can
+    /// restrict it.
+    #[test]
+    fn branch_splits_asks_the_resolver_for_unknown_nodes() {
+        let branch = PayloadExec::leaf(&["p0", "p1"]);
+        let resolver = payload_resolver();
+
+        assert!(!branch_splits(&branch, None));
+        assert!(branch_splits(&branch, Some(resolver.as_ref())));
     }
 
     /// `plan` is an empty in-memory source with `like`'s schema and no
