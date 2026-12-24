@@ -265,6 +265,28 @@ fn is_retryable_io(e: &BallistaError) -> bool {
     }
 }
 
+/// The message a failed task reports: the `Display` form of the root of the
+/// error chain, as [`DataFusionError::find_root`] finds it, following a
+/// Ballista error carried inside a DataFusion one. Like `find_root`, this
+/// leaves out the messages of `Context` layers.
+fn root_message(e: &BallistaError) -> String {
+    match e {
+        BallistaError::DataFusionError(e) => {
+            let root = e.find_root();
+            match root {
+                DataFusionError::External(inner) => {
+                    match inner.downcast_ref::<BallistaError>() {
+                        Some(inner) => root_message(inner),
+                        None => root.to_string(),
+                    }
+                }
+                _ => root.to_string(),
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 impl From<BallistaError> for FailedTask {
     fn from(e: BallistaError) -> Self {
         if let Some(fetch_failed) = find_fetch_failed(&e) {
@@ -290,7 +312,7 @@ impl From<BallistaError> for FailedTask {
             },
             ref e if is_retryable_io(e) => {
                 FailedTask {
-                    error: format!("Task failed due to IO error: {e:?}"),
+                    error: format!("Task failed due to IO error: {}", root_message(e)),
                     // IO error is considered to be temporary and retryable
                     retryable: true,
                     count_to_failures: true,
@@ -298,7 +320,10 @@ impl From<BallistaError> for FailedTask {
                 }
             }
             other => FailedTask {
-                error: format!("Task failed due to runtime execution error: {other:?}"),
+                error: format!(
+                    "Task failed due to runtime execution error: {}",
+                    root_message(&other)
+                ),
                 retryable: false,
                 count_to_failures: false,
                 failed_reason: Some(FailedReason::ExecutionError(ExecutionError {})),
@@ -375,6 +400,17 @@ mod tests {
                 "{label} should classify as IoError",
             );
         }
+    }
+
+    #[test]
+    fn io_error_reports_the_root_message() {
+        let io = BallistaError::IoError(io::Error::other("connection reset"));
+        let task = FailedTask::from(wrap_in_shared_external(io));
+        assert!(task.retryable);
+        assert_eq!(
+            task.error,
+            "Task failed due to IO error: IO error: connection reset"
+        );
     }
 
     #[test]
@@ -496,6 +532,44 @@ mod tests {
         let e = wrap_in_context_external(fetch_failed("exec-3", 5, 9, "timeout"));
         let task = FailedTask::from(e);
         assert_fetch_partition_error(task, "exec-3", 5, 9, "timeout");
+    }
+
+    #[test]
+    fn execution_error_reports_the_root_message() {
+        let divide_by_zero =
+            || BallistaError::ArrowError(Box::new(ArrowError::DivideByZero));
+        let expected = "Task failed due to runtime execution error: Arrow error: Divide by zero error";
+        for e in [
+            wrap_in_external(divide_by_zero()),
+            wrap_in_shared_external(divide_by_zero()),
+            // A Ballista error wrapping a DataFusion error, carried across
+            // DataFusion again.
+            wrap_in_shared_external(BallistaError::DataFusionError(Box::new(
+                DataFusionError::Shared(Arc::new(divide_by_zero().into_datafusion())),
+            ))),
+        ] {
+            assert_eq!(FailedTask::from(e).error, expected);
+        }
+
+        // An external error that is not a Ballista one is reported as is.
+        let external = DataFusionError::External(Box::new(io::Error::other("disk gone")));
+        let task = FailedTask::from(BallistaError::DataFusionError(Box::new(
+            DataFusionError::Shared(Arc::new(external)),
+        )));
+        assert_eq!(
+            task.error,
+            "Task failed due to runtime execution error: External error: disk gone"
+        );
+
+        let df = DataFusionError::Shared(Arc::new(
+            DataFusionError::Execution("bad \"value\"".to_string())
+                .context("evaluating projection"),
+        ));
+        let task = FailedTask::from(BallistaError::DataFusionError(Box::new(df)));
+        assert_eq!(
+            task.error,
+            "Task failed due to runtime execution error: Execution error: bad \"value\""
+        );
     }
 
     #[test]
