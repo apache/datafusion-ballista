@@ -17,14 +17,16 @@
 
 //! Job-success lifecycle tests for the adaptive execution graph.
 
+use crate::api::dto_build::graph_to_job_response;
 use crate::state::aqe::AdaptiveExecutionGraph;
 use crate::state::aqe::SchedulerExtensions;
 use crate::state::aqe::test::{mock_batch, mock_context};
-use crate::state::execution_graph::ExecutionGraph;
+use crate::state::execution_graph::{ExecutionGraph, ExecutionGraphBox};
 use crate::state::execution_stage::ExecutionStage;
 use crate::test_utils::{
     mock_completed_task, mock_executor, revive_graph_and_complete_next_stage,
 };
+use ballista_api_types::dto::PlanFormat;
 use ballista_core::error::Result;
 use ballista_core::serde::protobuf::{OperatorMetricsSet, job_status};
 use ballista_core::utils::collect_plan_metrics;
@@ -89,6 +91,39 @@ fn assert_intermediate_excludes_only_final_stage(graph: &AdaptiveExecutionGraph)
     let mut intermediate = graph.intermediate_stage_ids();
     intermediate.sort_unstable();
     assert_eq!(intermediate, expected);
+}
+
+/// The job response of an adaptive job keeps the plan the job was first
+/// planned with next to the plan as last replanned, and counts the replans
+/// (#2422).
+#[tokio::test]
+async fn job_response_reports_the_submitted_plan_and_replans() -> Result<()> {
+    let mut graph = plan_job("select min(a), c from t group by c").await?;
+    let mut finished_stages = 0;
+    while !graph.is_successful() {
+        revive_graph_and_complete_next_stage(&mut graph)?;
+        finished_stages += 1;
+    }
+    let graph: ExecutionGraphBox = Box::new(graph);
+
+    let job = graph_to_job_response(&graph, PlanFormat::Default);
+    assert_eq!(job.adaptive, Some(true));
+    // Every stage but the last is followed by a replan; the last ends the job.
+    assert_eq!(job.replans, Some(finished_stages - 1));
+    let exchange = "ExchangeExec: partitioning=Hash([c@0], 2), plan_id=0";
+    let submitted = job.submitted_physical_plan.unwrap();
+    assert!(
+        submitted.contains(&format!(
+            "{exchange}, stage_id=pending, stage_resolved=false"
+        )),
+        "{submitted}"
+    );
+    let last = job.physical_plan.unwrap();
+    assert!(
+        last.contains(&format!("{exchange}, stage_id=0, stage_resolved=true")),
+        "{last}"
+    );
+    Ok(())
 }
 
 #[tokio::test]

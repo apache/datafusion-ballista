@@ -676,6 +676,9 @@ mod tests {
             logical_plan: None,
             physical_plan: None,
             stage_plan: None,
+            submitted_physical_plan: None,
+            adaptive: None,
+            replans: None,
         };
         assert_eq!(job.status, "Failed");
         assert_eq!(job.job_status, "Failed: division by zero");

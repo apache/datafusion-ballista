@@ -89,6 +89,9 @@ pub(crate) fn make_job(
         logical_plan: None,
         physical_plan: None,
         stage_plan: None,
+        submitted_physical_plan: None,
+        adaptive: None,
+        replans: None,
     }
 }
 

@@ -95,6 +95,9 @@ pub struct AdaptivePlanner {
     physical_planner: Arc<DefaultPhysicalPlanner>,
     /// physical plan representing given job
     pub(crate) plan: Arc<dyn ExecutionPlan>,
+    /// Number of replan passes after the initial optimization, whether or not
+    /// they changed the plan.
+    pub(crate) replans: u32,
     /// Stage boundaries and their executable shuffle output widths. AQE may
     /// change the width without changing the original boundary properties.
     runnable_stage_cache: HashMap<usize, CachedStage>,
@@ -175,6 +178,7 @@ impl AdaptivePlanner {
             session_state,
             physical_planner: DefaultPhysicalPlanner::default().into(),
             plan,
+            replans: 0,
             runnable_stage_cache: HashMap::new(),
             job_id,
             runnable_stage_output: HashMap::new(),
@@ -559,6 +563,9 @@ impl AdaptivePlanner {
         let overhead = changes.overhead();
         drop(changes);
         self.plan = plan;
+        if !matches!(pass, Pass::Initial) {
+            self.replans += 1;
+        }
 
         if overhead.is_zero() {
             debug!("Job {}: {pass} took {elapsed:?}", self.job_id);
