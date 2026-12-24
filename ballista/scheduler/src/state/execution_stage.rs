@@ -762,8 +762,11 @@ impl RunningStage {
         }
     }
 
-    /// Replace the plan before dispatch and refresh the expected task metrics shape.
-    pub(crate) fn replace_plan(&mut self, plan: Arc<dyn ExecutionPlan>) {
+    /// Replaces the plan before any of its tasks are dispatched, and updates the
+    /// number of metrics sets each task is expected to report. Setting `plan`
+    /// directly doesn't, so the stage would skip its tasks' metrics if the new
+    /// plan has a different number of them.
+    pub fn replace_plan(&mut self, plan: Arc<dyn ExecutionPlan>) {
         self.plan_metrics_len = collect_plan_metrics(plan.as_ref()).len();
         self.plan = plan;
     }
