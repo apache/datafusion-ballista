@@ -22,7 +22,7 @@
 //! is first executed it is materialized as *pinned* shuffle output on the
 //! executors (shuffle files that survive normal job cleanup). This registry
 //! records, per cache key, the schema and the shuffle
-//! [`PartitionLocation`](ballista_core::serde::scheduler::PartitionLocation)s of
+//! [`PartitionLocation`]s of
 //! that output so that a later job can read the data back over the existing
 //! shuffle path instead of recomputing the subplan.
 //!
@@ -32,7 +32,7 @@
 //!
 //! # Keying
 //!
-//! Entries are keyed by [`CacheKey`](crate::state::cache_registry::CacheKey) =
+//! Entries are keyed by [`CacheKey`] =
 //! `(session_id, cache_id)`, where `cache_id` is the per-`cache()`-call UUID
 //! stamped by `BallistaCacheFactory`. This gives reuse whenever the client
 //! holds on to the cached `DataFrame` (its logical plan keeps the same
@@ -52,7 +52,7 @@
 //! Transitions out of `Pending` are **job-id matched**: a late completion from a
 //! job that no longer owns the claim (because the entry was invalidated and
 //! re-claimed, or the session was removed) is reported
-//! [`CompleteOutcome::Stale`](crate::state::cache_registry::CompleteOutcome::Stale)
+//! [`CompleteOutcome::Stale`]
 //! and changes nothing, so stale output cannot resurrect a removed entry or
 //! overwrite a newer claim. Invalidation simply removes the entry; the next
 //! lookup is therefore a miss and the subplan is re-materialized. This
