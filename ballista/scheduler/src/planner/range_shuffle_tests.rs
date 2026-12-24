@@ -485,10 +485,11 @@ async fn consumer_of_a_range_shuffle_resolves_to_one_partition_per_range() -> Re
 /// Runs `graph` to completion, running every task the way an executor does and
 /// reporting its real operator metrics back. Checks that the metrics of every
 /// task merge into its stage and that each finished stage has one metrics set
-/// per operator of its plan. Returns `(stage id, tasks)` for each stage.
+/// per operator of its plan. Returns `(stage id, tasks, metrics sets)` for each
+/// stage.
 async fn run_graph_reporting_metrics(
     mut graph: StaticExecutionGraph,
-) -> Result<Vec<(usize, usize)>> {
+) -> Result<Vec<(usize, usize, usize)>> {
     let work_dir = TempDir::new()?;
     let executor = mock_executor("executor-0".to_string());
     let mut tasks: HashMap<usize, usize> = HashMap::new();
@@ -506,6 +507,7 @@ async fn run_graph_reporting_metrics(
         )
         .await?;
 
+        assert!(!metrics.is_empty(), "stage {stage_id} task {task_id}");
         // The graph skips metrics it can't merge, so merge them into a copy of
         // the stage first to fail on a skipped task, with the reason.
         let ExecutionStage::Running(stage) = &graph.stages()[&stage_id] else {
@@ -540,8 +542,9 @@ async fn run_graph_reporting_metrics(
                 panic!("stage {stage_id} is {}", stage.variant_name());
             };
             let plan_metrics = collect_plan_metrics(stage.plan.as_ref()).len();
+            assert!(plan_metrics > 0, "stage {stage_id}");
             assert_eq!(stage.stage_metrics.len(), plan_metrics, "stage {stage_id}");
-            (*stage_id, tasks[stage_id])
+            (*stage_id, tasks[stage_id], plan_metrics)
         })
         .collect();
     stages.sort();
@@ -556,15 +559,8 @@ async fn global_sort_tasks_report_metrics_that_match_the_stage_plan() -> Result<
 
     let stages = run_graph_reporting_metrics(graph).await?;
 
-    // The shape of the plan is DataFusion's business. The helper checked each
-    // task's metrics against its stage plan; here we only check that every
-    // stage ran and that the first stage had several tasks.
-    assert_eq!(stages.len(), 2, "stages: {stages:?}");
-    assert!(
-        stages.iter().all(|(_, tasks)| *tasks >= 1),
-        "stages: {stages:?}"
-    );
-    assert!(stages[0].1 > 1, "stages: {stages:?}");
+    // (stage id, tasks, metrics sets)
+    assert_eq!(stages, vec![(1, 4, 2), (2, 3, 3)]);
     Ok(())
 }
 
@@ -587,11 +583,13 @@ async fn join_aggregate_tasks_report_metrics_that_match_the_stage_plan() -> Resu
 
     let stages = run_graph_reporting_metrics(graph).await?;
 
-    assert_eq!(stages.len(), 4, "stages: {stages:?}");
+    // DataFusion decides how many exchanges the plan has. Every stage before
+    // the last, which merges the sorted partitions, runs several tasks.
+    assert!(stages.len() >= 2, "stages: {stages:?}");
+    let (_, before_last) = stages.split_last().unwrap();
     assert!(
-        stages.iter().all(|(_, tasks)| *tasks >= 1),
+        before_last.iter().all(|(_, tasks, _)| *tasks > 1),
         "stages: {stages:?}"
     );
-    assert!(stages[0].1 > 1, "stages: {stages:?}");
     Ok(())
 }
