@@ -68,6 +68,8 @@ type CancellableStageIds = HashSet<usize>;
 struct CachedStage {
     boundary: Arc<dyn ExecutionPlan>,
     output_partition_count: usize,
+    /// Set once `output_partition_count` has been read from the adapted plan.
+    adapted: bool,
 }
 
 impl CachedStage {
@@ -76,6 +78,7 @@ impl CachedStage {
         Self {
             boundary,
             output_partition_count,
+            adapted: false,
         }
     }
 }
@@ -502,6 +505,7 @@ impl AdaptivePlanner {
         let CachedStage {
             boundary,
             output_partition_count,
+            ..
         } = self.runnable_stage_cache.get(&stage_id).ok_or(
             datafusion::error::DataFusionError::Execution(
                 "Can't find active cache resolve".into(),
@@ -653,7 +657,12 @@ impl AdaptivePlanner {
                             self.job_id
                         );
                     };
-                    cached.output_partition_count = output_count;
+                    // Running stages are adapted again on every call, but their
+                    // tasks keep the first plan, so only use that count.
+                    if !cached.adapted {
+                        cached.output_partition_count = output_count;
+                        cached.adapted = true;
+                    }
                 }
 
                 let stages_to_cancel = self

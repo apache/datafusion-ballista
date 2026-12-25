@@ -196,11 +196,22 @@ impl BallistaAdapter {
                 )?)
             }
             (None, false) => {
-                // Ordered-writer path: when the child declared an output
+                // The reader only reads the partitions the exchange declares. A
+                // stage can resolve fewer, for example after a range
+                // repartition, but never more.
+                if partitions.len() > partitioning.partition_count() {
+                    return datafusion::common::internal_err!(
+                        "Exchange for stage {stage_id} declares {} output partitions \
+                         but its stage resolved {}",
+                        partitioning.partition_count(),
+                        partitions.len()
+                    );
+                }
+                // Ordered-writer path: when the exchange declares an output
                 // ordering, preserve it across the shuffle boundary with a
                 // k-way merge instead of the arrival-order concat that the
                 // regular reader does.
-                if let Some(ordering) = exchange.input().output_ordering() {
+                if let Some(ordering) = exchange.properties().output_ordering() {
                     Arc::new(
                         RangeShuffleReaderExec::try_new(
                             stage_id,
@@ -597,6 +608,28 @@ mod tests {
             out.downcast_ref::<RangeShuffleReaderExec>().is_some(),
             "expected RangeShuffleReaderExec but got {}",
             out.name()
+        );
+    }
+
+    /// A stage can't resolve more partitions than its exchange declares.
+    #[test]
+    fn rejects_an_exchange_declaring_fewer_partitions_than_resolved() {
+        let schema = f64_schema();
+        let empty: Vec<Vec<RecordBatch>> = vec![vec![]];
+        let source =
+            MemorySourceConfig::try_new_exec(&empty, schema.clone(), None).unwrap();
+
+        let exchange = ExchangeExec::new(source, None, 0);
+        exchange.set_stage_id(1);
+        exchange.resolve_shuffle_partitions(vec![vec![]; 4]);
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(exchange);
+
+        let mut adapter = BallistaAdapter::default();
+        let err = adapter.transform_children(plan).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("declares 1 output partitions but its stage resolved 4"),
+            "unexpected error: {err}"
         );
     }
 
