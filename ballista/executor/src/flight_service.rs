@@ -717,12 +717,31 @@ mod tests {
         }
     }
     use arrow_flight::decode::FlightRecordBatchStream;
-    use ballista_core::execution_plans::{PipelinedRegistry, PipelinedShuffleWriterExec};
+    use arrow_flight::flight_service_server::FlightServiceServer;
+    use ballista_core::execution_plans::{
+        PipelinedRegistry, PipelinedShuffleWriterExec, RangeShuffleReaderExec,
+        RangeShuffleWriterExec, WidenedBound,
+    };
+    use ballista_core::extension::SessionConfigExt;
     use ballista_core::serde::encode_protobuf;
+    use ballista_core::serde::protobuf::FailedTask;
+    use ballista_core::serde::protobuf::failed_task::FailedReason;
+    use ballista_core::serde::scheduler::{
+        ExecutorEndpoint, PartitionId, PartitionLocation, PartitionStats,
+    };
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::ScalarValue;
     use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_expr::expressions::col;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::prelude::{SessionConfig, SessionContext};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_stream::wrappers::TcpListenerStream;
 
     fn fetch_ticket(partition_id: usize) -> Ticket {
         let action = BallistaAction::FetchPipelinedPartition {
@@ -862,5 +881,124 @@ mod tests {
             .err()
             .expect("a pipelined fetch needs a registry");
         assert_eq!(status.code(), tonic::Code::Unimplemented);
+    }
+
+    /// Forwards connections to `port`, and breaks each off once `limit` bytes have
+    /// been sent back. Returns the port to connect to.
+    async fn break_off_connections(port: u16, limit: Arc<AtomicU64>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let breaking_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let limit = limit.load(Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut server =
+                        TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                    let (mut requests, mut to_client) = client.split();
+                    let (answers, mut to_server) = server.split();
+                    let mut answers = answers.take(limit);
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut requests, &mut to_server) => {}
+                        _ = tokio::io::copy(&mut answers, &mut to_client) => {}
+                    }
+                });
+            }
+        });
+        breaking_port
+    }
+
+    /// An executor may be lost at any point of a fetch. The scheduler reruns what
+    /// it held if the fetch fails, but fails the job for any other error.
+    #[tokio::test]
+    async fn an_ordered_read_that_breaks_off_is_a_failed_fetch() {
+        let values: Arc<_> = Int64Array::from_iter_values(0..1000).into();
+        let batch = RecordBatch::try_from_iter([("v", values as _)]).unwrap();
+        let schema = batch.schema();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], schema.clone(), None)
+                .unwrap();
+        let by_value = PhysicalSortExpr::new_default(col("v", &schema).unwrap());
+        let ordering = LexOrdering::new([by_value]).unwrap();
+        let input = Arc::new(SortExec::new(ordering.clone(), input));
+        let work_dir = tempfile::tempdir().unwrap();
+        let path = work_dir.path().to_str().unwrap().to_owned();
+        let config = SessionConfig::new_with_ballista()
+            .with_batch_size(100)
+            .set_str("ballista.client.io_retries_times", "1")
+            .set_str("ballista.client.io_retry_wait_time_ms", "0");
+        let ctx = SessionContext::new_with_config(config).task_ctx();
+        let writer =
+            RangeShuffleWriterExec::try_new("job".into(), 1, input, path.clone())
+                .unwrap();
+        let written = writer.execute(0, ctx.clone()).unwrap();
+        written.try_collect::<Vec<_>>().await.unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let service = FlightServiceServer::new(BallistaFlightService::new(path));
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let limit = Arc::new(AtomicU64::new(0));
+        let breaking_port = break_off_connections(port, Arc::clone(&limit)).await;
+        let read = async |port, bound: Option<WidenedBound>| {
+            let location = PartitionLocation {
+                map_partition_id: 0,
+                partition_id: PartitionId {
+                    job_id: "job".into(),
+                    stage_id: 1,
+                    partition_id: 0,
+                },
+                executor_meta: Arc::new(ExecutorEndpoint {
+                    id: "lost".to_owned(),
+                    host: "127.0.0.1".to_owned(),
+                    port,
+                }),
+                partition_stats: PartitionStats::default(),
+                file_id: Some(0),
+                is_sort_shuffle: false,
+            };
+            let mut reader = RangeShuffleReaderExec::try_new(
+                1,
+                vec![vec![location]],
+                schema.clone(),
+                ordering.clone(),
+            )?
+            .with_work_dir("elsewhere".to_owned());
+            if let Some(bound) = bound {
+                reader = reader.with_bounds(vec![bound])?;
+            }
+            let batches: Vec<_> = reader.execute(0, ctx.clone())?.try_collect().await?;
+            let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+            Ok::<_, BallistaError>(rows)
+        };
+
+        // The whole file, and then its index and the batches in a range of it.
+        let bound = [300, 700].map(|value| Some(ScalarValue::from(value as i64)));
+        for bound in [None, Some(bound.into())] {
+            let rows = read(port, bound.clone()).await.unwrap();
+            let mut failures = 0;
+            for bytes in (0..).step_by(200) {
+                limit.store(bytes, Ordering::Relaxed);
+                match read(breaking_port, bound.clone()).await {
+                    Ok(read) => {
+                        assert_eq!(read, rows);
+                        break;
+                    }
+                    Err(error) => {
+                        let reason = FailedTask::from(error).failed_reason;
+                        let Some(FailedReason::FetchPartitionError(failure)) = reason
+                        else {
+                            panic!("{reason:?} after {bytes} bytes, {bound:?}")
+                        };
+                        assert_eq!(failure.executor_id, "lost");
+                        failures += 1;
+                    }
+                }
+            }
+            assert!(failures > 10, "{failures}");
+        }
     }
 }
