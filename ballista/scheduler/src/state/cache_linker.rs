@@ -22,7 +22,7 @@
 //! until its builds finish. The read job is registered as queued, its id
 //! returned at once, and it is held here until the jobs it waits on finish.
 //!
-//! [`CacheLinker`](crate::state::cache_linker::CacheLinker) is the bookkeeping;
+//! [`CacheLinker`] is the bookkeeping;
 //! the [`SchedulerState`] methods below drive it.
 
 use std::collections::{HashMap, HashSet};

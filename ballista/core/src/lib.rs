@@ -89,7 +89,6 @@ pub mod kll;
 #[cfg(feature = "build-binary")]
 /// Object store configuration and utilities for distributed file access.
 pub mod object_store;
-/// Ballista-specific logical optimizer rules.
 pub mod optimizer;
 /// Query planning utilities for distributed execution.
 pub mod planner;
@@ -107,7 +106,6 @@ pub mod sort_key;
 pub mod test_utils;
 /// General utility functions for Ballista operations.
 pub mod utils;
-/// Version checks between Ballista clients and schedulers.
 pub mod version;
 
 ///
