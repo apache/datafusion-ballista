@@ -244,10 +244,10 @@ pub struct RunningStage {
     /// How many operator metrics sets `plan` has, which is how many a task
     /// of this stage reports. A task that reports a different number ran a
     /// plan of a different shape and its metrics can't be merged.
-    pub plan_metrics_len: usize,
+    pub(crate) plan_metrics_len: usize,
     /// Whether a task's skipped metrics were already logged as a warning, so
     /// that only the first skipped task of the stage warns.
-    pub skipped_metrics_warned: bool,
+    pub(crate) skipped_metrics_warned: bool,
     /// [SessionConfig] used for this stage
     pub session_config: Arc<SessionConfig>,
     /// Per-task runtime-stats reports collected from every successful task
@@ -762,8 +762,11 @@ impl RunningStage {
         }
     }
 
-    /// Replace the plan before dispatch and refresh the expected task metrics shape.
-    pub(crate) fn replace_plan(&mut self, plan: Arc<dyn ExecutionPlan>) {
+    /// Replaces the plan before any of its tasks are dispatched, and updates the
+    /// number of metrics sets each task is expected to report. Setting `plan`
+    /// directly doesn't, so the stage would skip its tasks' metrics if the new
+    /// plan has a different number of them.
+    pub fn replace_plan(&mut self, plan: Arc<dyn ExecutionPlan>) {
         self.plan_metrics_len = collect_plan_metrics(plan.as_ref()).len();
         self.plan = plan;
     }
