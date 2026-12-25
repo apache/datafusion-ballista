@@ -229,7 +229,6 @@ pub enum JoinSelectionAction {
     },
     Repartition(Arc<DynamicJoinSelectionExec>),
     CollectLeft(Arc<HashJoinExec>),
-    LateCollectLeft(Arc<HashJoinExec>),
     Hash(Arc<HashJoinExec>),
     Sort(Arc<SortMergeJoinExec>),
 }
@@ -401,12 +400,12 @@ impl DynamicJoinSelectionExec {
                 .to_hash_join(PartitionMode::CollectLeft)
                 .map(JoinSelectionAction::CollectLeft),
             // Null-aware anti joins require single-task `CollectLeft` even
-            // though both sides are already shuffled.
+            // though both sides are already partitioned on the join keys.
             (JoinInputState::Repartitioned, PartitionMode::CollectLeft)
                 if self.null_aware =>
             {
                 self.to_hash_join(PartitionMode::CollectLeft)
-                    .map(JoinSelectionAction::LateCollectLeft)
+                    .map(JoinSelectionAction::CollectLeft)
             }
             // Both inputs are already shuffled, so broadcasting would pay for
             // the shuffle and the broadcast. Decide hash-vs-sort on build fit.
@@ -453,7 +452,6 @@ impl DynamicJoinSelectionExec {
             JoinSelectionAction::StageBuildSide { .. } => "StageBuildSide",
             JoinSelectionAction::Repartition(_) => "Repartition",
             JoinSelectionAction::CollectLeft(_) => "CollectLeft(broadcast)",
-            JoinSelectionAction::LateCollectLeft(_) => "LateCollectLeft(broadcast)",
             JoinSelectionAction::Hash(_) => "Hash(Partitioned)",
             JoinSelectionAction::Sort(_) => "SortMerge(Partitioned)",
         };
@@ -1223,10 +1221,7 @@ mod tests {
     }
 
     fn is_collected(action: &JoinSelectionAction) -> bool {
-        matches!(
-            action,
-            JoinSelectionAction::CollectLeft(_) | JoinSelectionAction::LateCollectLeft(_)
-        )
+        matches!(action, JoinSelectionAction::CollectLeft(_))
     }
 
     // With equal-sized sides (no swap) the resolver must collect a small build
@@ -1892,9 +1887,6 @@ mod tests {
                 Arc::clone(exec) as Arc<dyn ExecutionPlan>
             }
             JoinSelectionAction::CollectLeft(exec) => {
-                Arc::clone(exec) as Arc<dyn ExecutionPlan>
-            }
-            JoinSelectionAction::LateCollectLeft(exec) => {
                 Arc::clone(exec) as Arc<dyn ExecutionPlan>
             }
             JoinSelectionAction::Hash(exec) => Arc::clone(exec) as Arc<dyn ExecutionPlan>,
