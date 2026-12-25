@@ -29,10 +29,7 @@ use crate::state::aqe::test::{
 };
 use crate::state::execution_graph::ExecutionGraph;
 use crate::test_utils::payload::{PayloadCodec, PayloadExec};
-use crate::test_utils::{
-    mock_executor, revive_graph_and_complete_next_stage,
-    revive_graph_and_complete_next_stage_with_executor,
-};
+use crate::test_utils::revive_graph_and_complete_next_stage;
 use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::protobuf::job_status;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -312,29 +309,6 @@ async fn a_copy_of_a_job_sharing_a_stage_runs_apart_from_it(
     );
 }
 
-// AQE does not yet rerun a finished stage whose output was lost (#1986,
-// #2539), with or without reuse, and fails the job instead. What reuse adds
-// is a stage with more than one reader; losing its output fails the same way.
-#[tokio::test]
-async fn losing_a_shared_stage_output_fails_the_rollback() {
-    let mut graph = graph(&context(true), UNION).await;
-    revive_graph_and_complete_next_stage_with_executor(
-        &mut graph,
-        &mock_executor("a".into()),
-    )
-    .unwrap();
-    graph.revive();
-
-    let err = graph.reset_stages_on_lost_executor("a").unwrap_err();
-
-    assert!(
-        err.to_string().contains(
-            "finished stage 0 was lost, and adaptive query execution cannot rerun"
-        ),
-        "{err}"
-    );
-}
-
 fn exchange(plan_id: usize) -> ExchangeExec {
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
     exchange_over(Arc::new(EmptyExec::new(schema)), plan_id)
@@ -487,6 +461,30 @@ fn a_repeat_of_a_dropped_stage_runs_its_own() {
     let stages = planner.identify_runnable_stages().unwrap().unwrap();
 
     assert_eq!(stage_ids(&stages), vec![Some(1)]);
+}
+
+// Nothing else needs the output that is lost, so no one would rerun it.
+#[test]
+fn a_repeat_of_a_finished_stage_that_lost_output_runs_its_own() {
+    let reader = exchange_over(Arc::new(exchange(0)), 2);
+    let repeat = exchange(1).with_inactive_stage(true);
+    let mut planner = planner_over(vec![reader, repeat], vec![]);
+    for stage_id in [0, 1] {
+        let stages = planner.identify_runnable_stages().unwrap().unwrap();
+        assert_eq!(stage_ids(&stages), vec![Some(stage_id)]);
+        planner
+            .finalise_stage_internal(stage_id, mock_partitions_with_statistics())
+            .unwrap();
+    }
+    planner.lose_output(0, "a");
+    assert!(planner.stages_to_rerun().is_empty());
+
+    release_held_back_exchanges(&mut planner);
+    let stages = planner.identify_runnable_stages().unwrap().unwrap();
+
+    // Not the final stage, which would read the lost output.
+    assert!(stages[0].is::<ExchangeExec>());
+    assert_eq!(stage_ids(&stages), vec![Some(2)]);
 }
 
 /// A planner over two identical exchanges of an embedder's operator, a

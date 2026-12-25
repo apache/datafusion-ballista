@@ -289,10 +289,23 @@ impl ExchangeExec {
         partitions.into_iter().flatten().collect()
     }
 
+    /// Takes the shuffle partitions back, which makes this exchange unresolved
+    /// again, for a stage that has to rerun after losing some of them.
+    pub(crate) fn take_shuffle_partitions(&self) -> Option<Vec<Vec<PartitionLocation>>> {
+        self.shuffle_partitions.lock().take()
+    }
+
     /// sets the stage id running this exchange
     pub fn set_stage_id(&self, id: usize) {
         self.stage_id
             .store(id as i64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Forgets the stage this exchange launched, so that it launches a new one
+    /// if its output is needed after all.
+    pub(crate) fn clear_stage_id(&self) {
+        self.stage_id
+            .store(-1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Returns the stage ID assigned to this exchange, or `None` if the
@@ -430,6 +443,13 @@ impl ExchangeExec {
     /// Returns the attached `CoalescePlan`, if `set_coalesce` was called.
     pub fn coalesce(&self) -> Option<Arc<CoalescePlan>> {
         self.coalesce.lock().clone()
+    }
+
+    /// Drops the decisions on how to read this exchange, which were made for
+    /// output that has been lost since.
+    pub(crate) fn clear_read_decisions(&self) {
+        self.coalesce.lock().take();
+        self.skew_join.lock().take();
     }
 
     /// Publishes range-repartition-recovered range boundaries on this

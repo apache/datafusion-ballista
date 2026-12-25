@@ -47,7 +47,9 @@ use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_plan::{
+    ExecutionPlan, ExecutionPlanProperties, replace_children_if_necessary,
+};
 use datafusion::physical_planner::DefaultPhysicalPlanner;
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use log::debug;
@@ -68,6 +70,12 @@ type CancellableStageIds = HashSet<usize>;
 struct CachedStage {
     boundary: Arc<dyn ExecutionPlan>,
     output_partition_count: usize,
+    /// Whether the stage's plan has been adapted, and `output_partition_count`
+    /// read from it. Not yet for a stage about to launch, and not any more for
+    /// one that starts over when it runs again.
+    adapted: bool,
+    /// The executors a finished stage has lost output with.
+    lost_on: HashSet<String>,
 }
 
 impl CachedStage {
@@ -76,6 +84,8 @@ impl CachedStage {
         Self {
             boundary,
             output_partition_count,
+            adapted: false,
+            lost_on: HashSet::new(),
         }
     }
 }
@@ -98,6 +108,10 @@ pub struct AdaptivePlanner {
     /// Stage boundaries and their executable shuffle output widths. AQE may
     /// change the width without changing the original boundary properties.
     runnable_stage_cache: HashMap<usize, CachedStage>,
+    /// Stages whose exchange has their output. One goes back to
+    /// `runnable_stage_cache` to rerun output it lost, see
+    /// [`Self::reopen_stage`].
+    finished_stages: HashMap<usize, CachedStage>,
     /// Unique identifier for the job, used to key this job's shuffle output.
     job_id: JobId,
 
@@ -176,6 +190,7 @@ impl AdaptivePlanner {
             physical_planner: DefaultPhysicalPlanner::default().into(),
             plan,
             runnable_stage_cache: HashMap::new(),
+            finished_stages: HashMap::new(),
             job_id,
             runnable_stage_output: HashMap::new(),
             reusable_stages: HashMap::new(),
@@ -334,7 +349,7 @@ impl AdaptivePlanner {
     ///
     /// The exchanges of a plan hold their stage's id and output in state they
     /// share with the exchanges a replan rebuilds, so a clone's plan would
-    /// change the original's. The copy's plan, runnable stages and reusable
+    /// change the original's. The copy's plan, runnable, finished and reusable
     /// stages hold copies of that state instead, linked to each other as the
     /// original's are. Its rules draw plan ids from a generator of their own,
     /// unless the planner was given its rules by
@@ -343,7 +358,11 @@ impl AdaptivePlanner {
         let mut state = DetachedState::default();
         let mut copy = self.clone();
         copy.plan = state.detach(&self.plan)?;
-        for stage in copy.runnable_stage_cache.values_mut() {
+        for stage in copy
+            .runnable_stage_cache
+            .values_mut()
+            .chain(copy.finished_stages.values_mut())
+        {
             stage.boundary = state.detach(&stage.boundary)?;
         }
         for exchange in copy.reusable_stages.values_mut() {
@@ -374,7 +393,13 @@ impl AdaptivePlanner {
     /// A `Result` indicating success or failure.
     pub fn cancel_stage(&mut self, stage_id: usize) -> common::Result<()> {
         // TODO consider marking cancelled stage
-        let _ = self.runnable_stage_cache.remove(&stage_id);
+        if let Some(stage) = self.runnable_stage_cache.remove(&stage_id)
+            && let Some(exchange) = stage.boundary.downcast_ref::<ExchangeExec>()
+        {
+            // A finished stage may read this one's output, and need it again
+            // if it reruns. The exchange then launches a new stage.
+            exchange.clear_stage_id();
+        }
         Ok(())
     }
 
@@ -416,6 +441,18 @@ impl AdaptivePlanner {
         Ok(())
     }
 
+    /// The boundaries `stage_id` was given by [`Self::set_repartition_routing`]
+    /// when it finished before, if it runs again since it lost output.
+    pub(super) fn repartition_routing(
+        &self,
+        stage_id: usize,
+    ) -> Option<RangeRepartitionRouting> {
+        let CachedStage { boundary, .. } = self.runnable_stage_cache.get(&stage_id)?;
+        boundary
+            .downcast_ref::<ExchangeExec>()?
+            .range_repartition_routing()
+    }
+
     /// Resolves a finished stage's exchange with its partitions and, when
     /// given, the per-column statistics of its output, then replans. The final
     /// stage is only resolved: nothing is left to plan after it.
@@ -429,22 +466,21 @@ impl AdaptivePlanner {
         // and it has to be removed from active stages cache.
         // Removing stage is important as this will help us to
         // identify stages to cancel.
+        let cached = self.runnable_stage_cache.remove(&stage_id);
 
-        match self
-            .runnable_stage_cache
-            .remove(&stage_id)
-            .as_ref()
-            .map(|stage| {
-                (
-                    stage.boundary.downcast_ref::<ExchangeExec>(),
-                    stage.boundary.downcast_ref::<AdaptiveDatafusionExec>(),
-                )
-            }) {
+        match cached.as_ref().map(|stage| {
+            (
+                stage.boundary.downcast_ref::<ExchangeExec>(),
+                stage.boundary.downcast_ref::<AdaptiveDatafusionExec>(),
+            )
+        }) {
             Some((Some(stage), None)) => {
                 if let Some(column_statistics) = column_statistics {
                     stage.resolve_column_statistics(column_statistics);
                 }
                 stage.resolve_shuffle_partitions(partitions);
+                self.finished_stages
+                    .extend(cached.map(|stage| (stage_id, stage)));
                 self.replan_stages(Pass::StageFinished(stage_id))?;
                 Ok(())
             }
@@ -490,6 +526,151 @@ impl AdaptivePlanner {
         }
     }
 
+    /// Notes that a finished stage has lost the output it has on `executor_id`.
+    pub(super) fn lose_output(&mut self, stage_id: usize, executor_id: &str) {
+        if let Some(stage) = self.finished_stages.get_mut(&stage_id) {
+            stage.lost_on.insert(executor_id.to_owned());
+        }
+    }
+
+    /// Whether the stage of `exchange` has finished, and lost no output since.
+    fn has_output(&self, exchange: &Arc<dyn ExecutionPlan>) -> bool {
+        as_exchange(exchange).shuffle_created()
+            && launched_stage_id(exchange)
+                .and_then(|stage_id| self.finished_stages.get(&stage_id))
+                .is_none_or(|stage| stage.lost_on.is_empty())
+    }
+
+    /// The exchanges whose output the rest of the job needs. Nothing below an
+    /// exchange that has its output is needed any more, and nothing at all once
+    /// the job has its own.
+    fn needed_exchanges(&self) -> Vec<Arc<dyn ExecutionPlan>> {
+        let mut needed = vec![];
+        let _ = self.plan.apply(|node| {
+            let has_output = if node.is::<ExchangeExec>() {
+                needed.push(Arc::clone(node));
+                self.has_output(node)
+            } else {
+                node.downcast_ref::<AdaptiveDatafusionExec>()
+                    .is_some_and(|root| root.shuffle_created())
+            };
+            Ok(if has_output {
+                TreeNodeRecursion::Jump
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        });
+        needed
+    }
+
+    /// The finished stages that have lost output which the rest of the job
+    /// needs, be it only for another of these stages to rerun its own.
+    pub(super) fn stages_to_rerun(&self) -> HashSet<usize> {
+        self.needed_exchanges()
+            .iter()
+            .filter(|exchange| {
+                as_exchange(exchange).shuffle_created() && !self.has_output(exchange)
+            })
+            .filter_map(launched_stage_id)
+            .collect()
+    }
+
+    /// The launched stages that can't go on, and have to start over: those that
+    /// wait for input, and those that were reopened after their input changed.
+    pub(super) fn stages_to_restart(&self) -> HashSet<usize> {
+        let mut stages = self.blocked_stages();
+        stages.extend(
+            self.runnable_stage_cache
+                .iter()
+                .filter(|(_, stage)| !stage.adapted)
+                .map(|(stage_id, _)| *stage_id),
+        );
+        stages
+    }
+
+    /// The launched stages that can't run, as an exchange below them has lost
+    /// its output. They launch again once it has all of it.
+    fn blocked_stages(&self) -> HashSet<usize> {
+        let runnable = self.runnable_exchanges();
+        if runnable.is_empty() {
+            // Every exchange has its output, so the final stage can run.
+            return HashSet::new();
+        }
+        let runnable: HashSet<usize> =
+            runnable.iter().filter_map(launched_stage_id).collect();
+        self.needed_exchanges()
+            .iter()
+            .filter(|exchange| {
+                let exchange = as_exchange(exchange);
+                !exchange.shuffle_created() && !exchange.inactive_stage
+            })
+            .chain([&self.plan])
+            .filter_map(launched_stage_id)
+            .filter(|stage_id| !runnable.contains(stage_id))
+            .collect()
+    }
+
+    /// Takes the output of a finished stage back, for the stage to finish again
+    /// once it has rerun what it lost. Returns the executors it lost it with.
+    pub(super) fn reopen_stage(
+        &mut self,
+        stage_id: usize,
+    ) -> common::Result<HashSet<String>> {
+        let Some(mut stage) = self.finished_stages.remove(&stage_id) else {
+            return internal_err!(
+                "job {}: stage {stage_id} to rerun is not in the planner's finished \
+                 stages",
+                self.job_id
+            );
+        };
+        let lost_on = std::mem::take(&mut stage.lost_on);
+        let partitions = as_exchange(&stage.boundary)
+            .take_shuffle_partitions()
+            .unwrap_or_default();
+        let mut remaining = StageOutput::new();
+        // A range-repartitioned file is in every partition whose range it
+        // overlaps, and the tasks reported it once.
+        let mut files = HashSet::new();
+        for location in partitions.into_iter().flatten() {
+            if !lost_on.contains(&location.executor_meta.id)
+                && files.insert((
+                    location.map_partition_id,
+                    location.partition_id.partition_id,
+                    location.file_id,
+                ))
+            {
+                remaining.add_partition(location);
+            }
+        }
+        self.runnable_stage_output.insert(stage_id, remaining);
+        self.runnable_stage_cache.insert(stage_id, stage);
+        // The plans of the stages that have read this output name files that are
+        // gone, and may split partitions by them.
+        for reader in self.finished_stages.values_mut() {
+            let mut inputs = stage_inputs(&reader.boundary).into_iter();
+            if inputs.any(|input| launched_stage_id(&input) == Some(stage_id)) {
+                reader.adapted = false;
+            }
+        }
+        Ok(lost_on)
+    }
+
+    /// Makes a launched stage start over when it can run again, dropping the
+    /// output it has so far.
+    pub(super) fn restart_stage(&mut self, stage_id: usize) -> common::Result<()> {
+        let Some(stage) = self.runnable_stage_cache.get_mut(&stage_id) else {
+            return internal_err!(
+                "job {}: stage {stage_id} to restart is not in the planner's \
+                 runnable stages",
+                self.job_id
+            );
+        };
+        stage.adapted = false;
+        self.runnable_stage_output
+            .insert(stage_id, StageOutput::new());
+        Ok(())
+    }
+
     /// Once all tasks have completed, pop the accumulated stage output as a
     /// K-shaped `Vec<Vec<PartitionLocation>>` (or the broadcast-shape variant)
     /// *without* parking it on the ExchangeExec. Caller can post-process
@@ -502,6 +683,7 @@ impl AdaptivePlanner {
         let CachedStage {
             boundary,
             output_partition_count,
+            ..
         } = self.runnable_stage_cache.get(&stage_id).ok_or(
             datafusion::error::DataFusionError::Execution(
                 "Can't find active cache resolve".into(),
@@ -653,13 +835,19 @@ impl AdaptivePlanner {
                             self.job_id
                         );
                     };
-                    cached.output_partition_count = output_count;
+                    // Launched stages are adapted again on every call, but
+                    // their tasks keep the plan they launched with.
+                    if !cached.adapted {
+                        cached.output_partition_count = output_count;
+                        cached.adapted = true;
+                    }
                 }
 
+                let blocked = self.blocked_stages();
                 let stages_to_cancel = self
                     .runnable_stage_cache
                     .keys()
-                    .filter(|s| !stage_ids.contains(s))
+                    .filter(|s| !stage_ids.contains(s) && !blocked.contains(s))
                     .cloned()
                     .collect::<HashSet<_>>();
 
@@ -763,10 +951,8 @@ impl AdaptivePlanner {
     /// that is still running or has finished, rather than one a replan
     /// dropped. A recorded exchange without a stage launches in this call.
     fn stage_is_readable(&self, exchange: &Arc<dyn ExecutionPlan>) -> bool {
-        let exchange = as_exchange(exchange);
-        exchange.shuffle_created()
-            || exchange
-                .stage_id()
+        self.has_output(exchange)
+            || launched_stage_id(exchange)
                 .is_some_and(|id| self.runnable_stage_cache.contains_key(&id))
     }
 
@@ -833,7 +1019,7 @@ impl AdaptivePlanner {
                         runnable.push(exec);
                     }
                     Some(_) => {
-                        runnable.push(exec);
+                        runnable.push(self.relaunch(exec)?);
                     }
                     None => exec_err!("It is not a exchange")?,
                 }
@@ -848,7 +1034,7 @@ impl AdaptivePlanner {
             } else if root.stage_id().is_some() {
                 // root schema has stage id attached
                 // previously
-                Ok(Some(vec![self.plan.clone()]))
+                Ok(Some(vec![self.relaunch(self.plan.clone())?]))
             } else {
                 debug_assert!(!is_external_stage_id(self.stage_id_generator));
                 root.set_stage_id(self.stage_id_generator);
@@ -869,6 +1055,30 @@ impl AdaptivePlanner {
             exec_err!("Plan root is not a AdaptiveDatafusionExec")
         }
     }
+
+    /// The plan to run the launched stage that `node`, from the current plan,
+    /// ends. It is `node` itself, except for a stage that starts over
+    /// ([`Self::restart_stage`]): it runs the current input under the node it
+    /// first launched, as `node` may broadcast what that one partitions.
+    fn relaunch(
+        &mut self,
+        node: Arc<dyn ExecutionPlan>,
+    ) -> common::Result<Arc<dyn ExecutionPlan>> {
+        let Some(stage) = launched_stage_id(&node)
+            .and_then(|stage_id| self.runnable_stage_cache.get_mut(&stage_id))
+            .filter(|stage| !stage.adapted)
+        else {
+            return Ok(node);
+        };
+        let input = node.children().into_iter().cloned().collect();
+        let boundary = replace_children_if_necessary(Arc::clone(&stage.boundary), input)?;
+        for input in stage_inputs(&boundary) {
+            as_exchange(&input).clear_read_decisions();
+        }
+        *stage = CachedStage::new(Arc::clone(&boundary));
+        Ok(boundary)
+    }
+
     /// Returns the default set of physical optimizer rules.
     ///
     /// # Returns
@@ -1081,6 +1291,22 @@ fn launched_stage_id(root: &Arc<dyn ExecutionPlan>) -> Option<usize> {
             .downcast_ref::<AdaptiveDatafusionExec>()
             .and_then(|adaptive| adaptive.stage_id()),
     }
+}
+
+/// The exchanges read by the stage whose plan starts at `root`.
+fn stage_inputs(root: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
+    let mut inputs = vec![];
+    for child in root.children() {
+        let _ = child.apply(|node| {
+            Ok(if node.is::<ExchangeExec>() {
+                inputs.push(Arc::clone(node));
+                TreeNodeRecursion::Jump
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        });
+    }
+    inputs
 }
 
 fn as_exchange(plan: &Arc<dyn ExecutionPlan>) -> &ExchangeExec {

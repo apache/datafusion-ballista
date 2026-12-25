@@ -58,7 +58,10 @@ impl RuntimeFilterRegistry {
         plan: &dyn ExecutionPlan,
         probes: Vec<ProbeBinding>,
     ) {
-        if !probes.is_empty() {
+        // Replaces those of a rolled-back stage, which its new plan may not fit.
+        if probes.is_empty() {
+            self.probes.remove(&stage_id);
+        } else {
             self.probes.insert(stage_id, probes);
         }
         self.register_builds(stage_id, plan);
@@ -605,6 +608,20 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(plan.children()[0], &probe));
         assert_eq!(keys(plan.children()[1].clone()).await, [2, 3]);
+
+        // The new plan of a stage that starts over may not probe any more.
+        hub.register(4, probe.as_ref(), vec![binding.clone()]);
+        hub.register(4, probe.as_ref(), vec![]);
+        let unbound = hub
+            .prepare(
+                4,
+                probe.clone(),
+                &stages,
+                &Default::default(),
+                &BallistaPhysicalExtensionCodec::default(),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&unbound, &probe));
 
         // A changed scan column must not receive the completed filter.
         hub.register(4, probe.as_ref(), vec![binding]);

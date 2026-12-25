@@ -270,6 +270,53 @@ async fn routing_parks_when_range_repartition_has_a_parent()
     Ok(())
 }
 
+/// A stage that reruns lost output keeps its cuts, as the filters above its
+/// exchange may have taken them. A file that is left is in every partition it
+/// overlaps, and has to be cut as one file again.
+#[tokio::test]
+async fn reopened_stage_keeps_its_cuts_and_has_each_file_once()
+-> datafusion::error::Result<()> {
+    let config = SessionConfig::new_with_ballista();
+    let mut planner = AdaptivePlanner::try_from_plan(
+        &config,
+        stats_over_urre_with_parent(),
+        "reopen-job".into(),
+    )?;
+    let stages = planner.runnable_stages()?.expect("a runnable stage");
+    let stage_id = stages[0].plan.stage_id();
+    let cuts = vec![ScalarValue::Float64(Some(15.0))];
+    let routing = RangeRepartitionRouting {
+        cuts: cuts.clone(),
+        nulls_first: true,
+        routing_expr: col("v", v_schema().as_ref()).unwrap(),
+    };
+    planner.set_repartition_routing(stage_id, routing)?;
+    let straddler = location(0, 7, 3);
+    planner.resolve_stage_partitions(
+        stage_id,
+        vec![vec![straddler.clone(), location(1, 8, 1)], vec![straddler]],
+        vec![],
+    )?;
+
+    planner.lose_output(stage_id, "exec-8");
+    planner.reopen_stage(stage_id)?;
+
+    let kept = planner.repartition_routing(stage_id).map(|kept| kept.cuts);
+    assert_eq!(kept, Some(cuts));
+    let files: Vec<_> = planner
+        .take_stage_output_partitions(stage_id)?
+        .into_iter()
+        .map(|files| {
+            files
+                .into_iter()
+                .map(|file| file.file_id)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(files, [vec![Some(7)], vec![]]);
+    Ok(())
+}
+
 /// A producer report whose key was NULL in every row. The sketch retains no
 /// values, so its NULL count is all that crosses the wire.
 fn all_null_report(nulls_per_sub_part: Vec<usize>) -> RuntimeStatsReport {
