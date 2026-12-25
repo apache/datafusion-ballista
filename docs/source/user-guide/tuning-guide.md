@@ -436,7 +436,7 @@ currently implemented:
 
 When an executor is lost, so is the stage output it held. AQE reruns the tasks
 that wrote the part the job still needs. The stages that read it start over once
-it is back, planned again from its new statistics, and the other stages carry on.
+it is back, and the other stages carry on.
 
 Retries are limited, so that a query that takes its executors down does not run
 forever. The job fails once:

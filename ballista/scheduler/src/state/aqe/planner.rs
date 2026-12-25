@@ -624,9 +624,7 @@ impl AdaptivePlanner {
             );
         };
         let lost_on = std::mem::take(&mut stage.lost_on);
-        let partitions = as_exchange(&stage.boundary)
-            .take_shuffle_partitions()
-            .unwrap_or_default();
+        let partitions = as_exchange(&stage.boundary).take_shuffle_partitions()?;
         let mut remaining = StageOutput::new();
         // A range-repartitioned file is in every partition whose range it
         // overlaps, and the tasks reported it once.

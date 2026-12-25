@@ -133,16 +133,20 @@ impl Executors {
     }
 }
 
-/// What happens to the executor of a task once that is done.
+/// What happens once a task is done.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Loss {
-    /// It is lost, and with it the files of all its tasks.
+    /// Its executor is lost, and with it the files of all its tasks.
     Executor,
-    /// It is lost, and had run no other task.
+    /// Its executor is lost, and had run no other task.
     NewExecutor,
-    /// It restarts without its files. The scheduler learns of it from tasks
-    /// that can't fetch them.
+    /// Its executor restarts without its files. The scheduler learns of it from
+    /// tasks that can't fetch them.
     Files,
+    /// The executor of the job's first task is lost, and had run no other. All
+    /// later tasks report files of 1000 times their size, so that the rest of
+    /// the job may be planned differently.
+    FirstExecutor,
 }
 
 struct JobRun {
@@ -171,17 +175,29 @@ async fn run_job(
     let mut tasks = 0;
     while !graph.is_successful() {
         tasks += 1;
-        let loss = loss
-            .filter(|(task, _)| *task == tasks)
-            .map(|(_, loss)| loss);
         let executor = match loss {
-            Some(Loss::NewExecutor) => "c",
+            Some((task, Loss::NewExecutor)) if task == tasks => "c",
+            Some((_, Loss::FirstExecutor)) if tasks == 1 => "c",
             _ => ["a", "b"][tasks % 2],
         };
         let task = graph.pop_next_task(executor)?.expect("a task to run");
-        let status = executors.run(task, executor).await?;
+        let mut status = executors.run(task, executor).await?;
+        if let Some((after, Loss::FirstExecutor)) = loss
+            && tasks > after
+            && let Some(task_status::Status::Successful(task)) = &mut status.status
+        {
+            task.partitions
+                .iter_mut()
+                .for_each(|file| file.num_bytes *= 1000);
+        }
         graph.update_task_status(&Executors::metadata(executor), vec![status], 1, 4)?;
-        if let Some(loss) = loss {
+        if let Some((after, loss)) = loss
+            && tasks == after
+        {
+            let executor = match loss {
+                Loss::FirstExecutor => "c",
+                _ => executor,
+            };
             executors.lose_files(executor);
             if loss != Loss::Files {
                 graph.reset_stages_on_lost_executor(executor)?;
@@ -269,6 +285,17 @@ fn context(config: SessionConfig) -> SessionContext {
     &[("ballista.planner.runtime_filter.enabled", "true")],
     &["broadcast: true", "RuntimeFilterApplyExec: id=0, key=id@0, ready=true"]
 )]
+// The join that is finished first is not run again when the stage is that both
+// read, and has more partitions than that.
+#[case::joins_that_share_a_stage(
+    "with x as (select id from t where v < 5), \
+     y as (select id from t union all select id from t) \
+     select l.n, r.n as m from \
+     (select count(*) as n from x cross join y where x.id + y.id < 3000) l cross join \
+     (select count(*) as n from x cross join y where x.id + y.id < 2000) r",
+    &[],
+    &["upstream_stage: 0, partitioning: UnknownPartitioning(3)", "upstream_stage: 1, partitioning: UnknownPartitioning(6)"]
+)]
 #[case::range_window(
     "select id, sum(v) over (order by id range between 9 preceding and 9 following) \
      from t",
@@ -306,7 +333,8 @@ async fn losing_output_does_not_change_the_result(
     #[case] sql: &str,
     #[case] options: &[(&str, &str)],
     #[case] features: &[&str],
-    #[values(Loss::Executor, Loss::NewExecutor, Loss::Files)] loss: Loss,
+    #[values(Loss::Executor, Loss::NewExecutor, Loss::Files, Loss::FirstExecutor)]
+    loss: Loss,
 ) -> Result<()> {
     let mut config = SessionConfig::new_with_ballista()
         .with_target_partitions(3)
@@ -330,8 +358,10 @@ async fn losing_output_does_not_change_the_result(
     for task in 1..undisturbed.tasks {
         let recovered = run_job(&ctx, &plan, Some((task, loss))).await?;
         assert_eq!(recovered.rows, expected, "after task {task}");
-        assert_eq!(recovered.stages, stages, "after task {task}");
-        assert!(recovered.tasks > undisturbed.tasks, "after task {task}");
+        if loss != Loss::FirstExecutor {
+            assert_eq!(recovered.stages, stages, "after task {task}");
+            assert!(recovered.tasks > undisturbed.tasks, "after task {task}");
+        }
     }
     Ok(())
 }
