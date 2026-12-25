@@ -275,6 +275,16 @@ fn context(config: SessionConfig) -> SessionContext {
     &[("ballista.planner.parallel_window.enabled", "true")],
     &["RangeShuffleReaderExec", "halo=[9, 9]"]
 )]
+#[case::range_window_over_a_join(
+    "select x.id, sum(x.v) over (order by x.id range between 9 preceding \
+     and 9 following) from t x join t y on x.k = y.id",
+    &[
+        ("ballista.optimizer.broadcast_join_threshold_bytes", "0"),
+        ("ballista.optimizer.broadcast_join_threshold_rows", "0"),
+        ("ballista.planner.parallel_window.enabled", "true"),
+    ],
+    &["OrderedRangeRepartitionExec", "HashJoinExec", "halo=[9, 9]"]
+)]
 #[case::running_sum(
     "select id, sum(v) over (order by id rows between unbounded preceding \
      and current row) from t",
