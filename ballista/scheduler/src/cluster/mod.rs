@@ -24,6 +24,7 @@ use crate::state::cache_registry::{
     BeginOutcome, CacheKey, CompleteOutcome, MaterializedCache,
 };
 use crate::state::execution_graph::{ExecutionGraphBox, TaskDescription};
+use crate::state::native_graph::{is_native, plan_width};
 use crate::state::session_manager::share_file_statistics_cache;
 use crate::state::task_manager::{JobInfoCache, JobOverview};
 use ballista_core::config::BallistaConfig;
@@ -608,6 +609,12 @@ pub(crate) fn stage_has_input_collapse(plan_root: &Arc<dyn ExecutionPlan>) -> bo
 ///   tasks run in parallel on the remaining vcores. Correctness still
 ///   requires packing the entire pending queue into one bind (a split
 ///   collapse would produce partial results downstream can't merge).
+///
+/// - **Native stage** (`ballista.execution.mode = native`): one task runs the
+///   whole job's plan, exchanges included, and the stage has one unit of work
+///   for it. It keeps as many threads busy as its widest operator has
+///   partitions, so it reserves that many vcores, or all the executor has free
+///   if fewer.
 fn bind_one(
     running_stage: &mut crate::state::execution_stage::RunningStage,
     session_id: &str,
@@ -642,7 +649,11 @@ fn bind_one(
     // single output partition, so only 1 thread is ever active for the
     // whole pipeline no matter how many inputs the task packs — reserve
     // one vcore and leave the rest for other stages' tasks on this executor.
-    let vcores_consumed = if is_collapse {
+    let vcores_consumed = if is_native(&running_stage.session_config) {
+        u32::try_from(plan_width(&running_stage.plan))
+            .unwrap_or(u32::MAX)
+            .min(budget.vcores)
+    } else if is_collapse {
         1
     } else {
         input_partition_ids.len() as u32

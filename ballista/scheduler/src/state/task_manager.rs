@@ -32,6 +32,9 @@ use crate::state::execution_graph::{
 use crate::state::execution_stage::ExecutionStage;
 use crate::state::executor_manager::ExecutorManager;
 use crate::state::holds_vcores;
+use crate::state::native_graph::{
+    NativeExecutionGraph, is_native, native_output_partition_ids, native_session_context,
+};
 use crate::state::pipelined_graph::PipelinedExecutionGraph;
 use crate::state::pipelined_join_selection::{
     PipelinedJoinSelection, create_pipelined_physical_plan,
@@ -307,12 +310,13 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         let session_config = session_state.config();
         let pipelined = session_config.ballista_execution_mode()?
             == ballista_core::config::ExecutionMode::Pipelined;
+        let native = is_native(session_config);
 
         // Semi join reduction needs the size of each candidate dimension, so it
         // runs here, before planning, rather than as an optimizer rule.
         let reduced_plan;
         let plan = match plan {
-            SubmitPlan::Logical(logical_plan) => {
+            SubmitPlan::Logical(logical_plan) if !native => {
                 reduced_plan = SubmitPlan::Logical(
                     ballista_core::optimizer::apply_semi_join_reduction(
                         &session_state,
@@ -322,10 +326,45 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                 );
                 &reduced_plan
             }
-            SubmitPlan::Physical(_) => plan,
+            // A native job runs the plan DataFusion makes on its own.
+            _ => plan,
         };
 
         let mut graph = match plan {
+            // Neither AQE nor the distributed planner applies to a native job:
+            // it is one stage, and runs DataFusion's own plan.
+            _ if native => {
+                debug!("Using DataFusion's own plan for native job");
+                let (physical_plan, logical_plan) = match plan {
+                    SubmitPlan::Logical(logical_plan) => {
+                        let ctx = native_session_context(&ctx);
+                        let physical_plan =
+                            ctx.state().create_physical_plan(logical_plan).await?;
+                        let physical_plan = handle_explain_plan(
+                            job_id,
+                            &ctx,
+                            logical_plan,
+                            physical_plan,
+                        )
+                        .await?;
+                        (
+                            physical_plan,
+                            Some(logical_plan.display_indent().to_string()),
+                        )
+                    }
+                    SubmitPlan::Physical(physical_plan) => (physical_plan.clone(), None),
+                };
+                Box::new(NativeExecutionGraph::new(
+                    &self.scheduler_id,
+                    job_id,
+                    job_name,
+                    &ctx.session_id(),
+                    physical_plan,
+                    queued_at,
+                    Arc::new(ctx.copied_config()),
+                    logical_plan,
+                )?) as ExecutionGraphBox
+            }
             // A pipelined job plans with the static planner whatever the AQE
             // setting: AQE plans a stage only once the stages it reads have
             // finished, and a pipelined job runs them all at once.
@@ -1105,11 +1144,41 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         }
     }
 
+    /// The plan `task` runs, and the ids of the partitions it writes.
+    ///
+    /// The plan is the stage's, with its leaves (Scan file_groups,
+    /// ShuffleReader partitions) restricted to the task's partitions, or the
+    /// stage's whole plan for a native job, which has only the one task.
+    ///
+    /// Fails if the plan holds a leaf that cannot be restricted.
+    fn task_plan(
+        &self,
+        task: &TaskDescription,
+    ) -> Result<(Arc<dyn ExecutionPlan>, Vec<u32>)> {
+        let (plan, output_partition_ids) = if is_native(&task.session_config) {
+            (task.plan.clone(), native_output_partition_ids(&task.plan))
+        } else {
+            let restricted = restrict_plan_to_partitions(
+                task.plan.clone(),
+                &task.global_input_partition_ids,
+                self.partition_sliceable_resolver.as_deref(),
+            )?;
+            let ids = compute_global_output_partition_ids(
+                &task.plan,
+                &task.global_input_partition_ids,
+            );
+            (restricted, ids)
+        };
+        let output_partition_ids = output_partition_ids
+            .into_iter()
+            .map(|pid| pid as u32)
+            .collect();
+        Ok((plan, output_partition_ids))
+    }
+
     /// Prepares a task definition for a single task to be sent to an executor.
     ///
-    /// The task's plan is rewritten to restrict leaves (Scan file_groups,
-    /// ShuffleReader partitions) to this task's assigned slice, then encoded
-    /// fresh. No shared-plan cache — each task gets its own bytes because
+    /// The task's plan (see `task_plan`) is encoded fresh. No shared-plan cache — each task gets its own bytes because
     /// each task's plan is different.
     ///
     /// Fails if the plan holds a leaf that cannot be restricted to the slice.
@@ -1123,14 +1192,10 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         let stage_id = task.key.stage_id;
 
         if self.active_job_cache.get(&job_id).is_some() {
-            let restricted = restrict_plan_to_partitions(
-                task.plan.clone(),
-                &task.global_input_partition_ids,
-                self.partition_sliceable_resolver.as_deref(),
-            )?;
+            let (task_plan, output_partition_ids) = self.task_plan(&task)?;
             let mut plan_buf: Vec<u8> = vec![];
             let plan_proto = PhysicalPlanNode::try_from_physical_plan(
-                restricted,
+                task_plan,
                 self.codec.physical_extension_codec(),
             )?;
             plan_proto.try_encode(&mut plan_buf)?;
@@ -1148,13 +1213,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                     .unwrap()
                     .as_millis() as u64,
                 props: task.session_config.to_key_value_pairs(),
-                global_output_partition_ids: compute_global_output_partition_ids(
-                    &task.plan,
-                    &task.global_input_partition_ids,
-                )
-                .into_iter()
-                .map(|pid| pid as u32)
-                .collect(),
+                global_output_partition_ids: output_partition_ids,
                 vcores_consumed: task.vcores_consumed,
             };
             Ok(task_definition)
@@ -1244,24 +1303,14 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         let props = first_task.session_config.to_key_value_pairs();
         let mut multi_tasks = Vec::with_capacity(tasks.len());
         for task in tasks {
-            let restricted = restrict_plan_to_partitions(
-                task.plan.clone(),
-                &task.global_input_partition_ids,
-                self.partition_sliceable_resolver.as_deref(),
-            )?;
+            let (task_plan, output_partition_ids) = self.task_plan(&task)?;
             let mut plan_buf: Vec<u8> = vec![];
-            let plan_proto = PhysicalPlanNode::try_from_physical_plan(restricted, codec)?;
+            let plan_proto = PhysicalPlanNode::try_from_physical_plan(task_plan, codec)?;
             plan_proto.try_encode(&mut plan_buf)?;
             let task_ids = vec![TaskId {
                 task_id: task.key.task_id as u32,
                 task_attempt_num: task.task_attempt as u32,
-                global_output_partition_ids: compute_global_output_partition_ids(
-                    &task.plan,
-                    &task.global_input_partition_ids,
-                )
-                .into_iter()
-                .map(|p| p as u32)
-                .collect(),
+                global_output_partition_ids: output_partition_ids,
                 vcores_consumed: task.vcores_consumed,
             }];
             multi_tasks.push(MultiTaskDefinition {

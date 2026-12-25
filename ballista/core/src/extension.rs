@@ -345,13 +345,14 @@ pub trait SessionConfigExt {
     /// Sets the tail-merge factor for the skew-join sub-shard bin-packer.
     fn with_ballista_skew_join_small_partition_factor(self, factor: f64) -> Self;
 
-    /// Returns how a job's stages exchange data, as an [`ExecutionMode`].
+    /// Returns how a job is executed, as an [`ExecutionMode`].
     ///
     /// Returns an error if `ballista.execution.mode` is not a valid value.
     fn ballista_execution_mode(&self) -> datafusion::error::Result<ExecutionMode>;
-    /// Sets how a job's stages exchange data. Defaults to [`ExecutionMode::Staged`].
+    /// Sets how a job is executed. Defaults to [`ExecutionMode::Staged`].
     ///
     /// [`ExecutionMode::Pipelined`] requires a push-staged scheduler.
+    /// [`ExecutionMode::Native`] works with either scheduling policy.
     fn with_ballista_execution_mode(self, execution_mode: ExecutionMode) -> Self;
 }
 

@@ -248,8 +248,8 @@ pub const BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK: &str =
 pub const BALLISTA_SCHEDULER_SHARE_FILE_STATISTICS_CACHE: &str =
     "ballista.scheduler.share_file_statistics_cache";
 
-/// Configuration key selecting how a job's stages exchange data. See
-/// [`ExecutionMode`] for the values.
+/// Configuration key selecting how a job is executed: whether it is split into
+/// stages, and how those exchange data. See [`ExecutionMode`] for the values.
 pub const BALLISTA_EXECUTION_MODE: &str = "ballista.execution.mode";
 
 /// Configuration key for how many batches each output partition of a
@@ -663,14 +663,17 @@ static CONFIG_ENTRIES: LazyLock<HashMap<String, ConfigEntry>> = LazyLock::new(||
         ),
         ConfigEntry::new(
             BALLISTA_EXECUTION_MODE.to_string(),
-            "How a job's stages exchange data. `staged` runs stages one after \
+            "How a job is executed. `staged` runs stages one after \
              another and passes data between them through shuffle files. \
              `pipelined` (experimental) places every task of the job up front \
              and streams record batches between stages over Arrow Flight. It \
              has lower latency, but a failed task fails the job instead of \
              being retried, and a job waits until it can reserve the vcores \
              of its widest stage all at once. `pipelined` requires push-staged \
-             scheduling."
+             scheduling. `native` (experimental) does not split the job into \
+             stages: one task runs the whole DataFusion plan on one executor, \
+             as DataFusion would in a single process, and writes the result to \
+             shuffle files."
                 .to_string(),
             DataType::Utf8,
             Some(ExecutionMode::Staged.to_string()),
@@ -1171,7 +1174,7 @@ impl BallistaConfig {
         }
     }
 
-    /// Returns how a job's stages exchange data.
+    /// Returns how a job is executed.
     pub fn execution_mode(&self) -> std::result::Result<ExecutionMode, DataFusionError> {
         self.get_string_setting(BALLISTA_EXECUTION_MODE).parse()
     }
@@ -1408,7 +1411,7 @@ impl datafusion::config::ConfigExtension for BallistaConfig {
 
 // an enum used to configure the scheduler policy
 
-/// How a job's stages exchange data, set per session with
+/// How a job is executed, set per session with
 /// [`BALLISTA_EXECUTION_MODE`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1421,6 +1424,10 @@ pub enum ExecutionMode {
     /// batches to each other over Arrow Flight while they run. Requires
     /// push-staged scheduling. A failed task fails the job.
     Pipelined,
+    /// The job is not split into stages. A single task runs the whole
+    /// DataFusion plan on one executor, as DataFusion would in a single
+    /// process, and writes the result to shuffle files.
+    Native,
 }
 
 impl Display for ExecutionMode {
@@ -1428,6 +1435,7 @@ impl Display for ExecutionMode {
         match self {
             ExecutionMode::Staged => f.write_str("staged"),
             ExecutionMode::Pipelined => f.write_str("pipelined"),
+            ExecutionMode::Native => f.write_str("native"),
         }
     }
 }
@@ -1439,9 +1447,10 @@ impl std::str::FromStr for ExecutionMode {
         match s.trim().to_lowercase().as_str() {
             "staged" => Ok(ExecutionMode::Staged),
             "pipelined" => Ok(ExecutionMode::Pipelined),
+            "native" => Ok(ExecutionMode::Native),
             other => Err(DataFusionError::Configuration(format!(
                 "Got an invalid execution mode {other}: \
-                Valid options are: staged and pipelined"
+                Valid options are: staged, pipelined and native"
             ))),
         }
     }
@@ -1580,7 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn execution_mode_defaults_to_staged_and_parses_pipelined() {
+    fn execution_mode_defaults_to_staged_and_parses_the_others() {
         use crate::extension::SessionConfigExt;
         use datafusion::prelude::SessionConfig;
 
@@ -1601,10 +1610,19 @@ mod tests {
 
         config
             .options_mut()
+            .set(BALLISTA_EXECUTION_MODE, "native")
+            .unwrap();
+        let mode = config.ballista_config().execution_mode().unwrap();
+        assert_eq!(mode, ExecutionMode::Native);
+        assert_eq!(mode.to_string().parse::<ExecutionMode>().unwrap(), mode);
+
+        config
+            .options_mut()
             .set(BALLISTA_EXECUTION_MODE, "streaming")
             .unwrap();
         let err = config.ballista_config().execution_mode().unwrap_err();
         assert!(err.to_string().contains("invalid execution mode streaming"));
+        assert!(err.to_string().contains("staged, pipelined and native"));
     }
 
     #[test]
