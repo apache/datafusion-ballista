@@ -52,7 +52,7 @@ use datafusion::physical_plan::{
 use log::debug;
 
 use crate::physical_optimizer::join_selection::{
-    collect_left_broadcast_safe, should_swap_join_order,
+    collect_left_broadcast_safe, ordering_allows_swap, should_swap_join_order,
 };
 use crate::state::task_builder::branch_splits;
 
@@ -603,10 +603,12 @@ impl DefaultDistributedPlanner {
 
         let left_under = Self::broadcast_size_under_threshold(&**left, threshold_bytes)
             .unwrap_or(false);
-        let right_under = Self::broadcast_size_under_threshold(&**right, threshold_bytes)
-            .unwrap_or(false);
+        // Broadcasting the right side swaps it onto the build side.
+        let right_under = ordering_allows_swap(hash_join)
+            && Self::broadcast_size_under_threshold(&**right, threshold_bytes)
+                .unwrap_or(false);
         if !left_under && !right_under {
-            debug!("broadcast check: neither side under threshold, skipping promotion");
+            debug!("broadcast check: neither side can be broadcast, skipping promotion");
             return Ok(plan);
         }
 
@@ -1711,6 +1713,33 @@ order by
                 }
             }
         }
+
+        Ok(())
+    }
+
+    // Regression for https://github.com/apache/datafusion-ballista/issues/3147
+    //
+    // With `join_reordering` off, `small` stays on the probe side, sorted for the
+    // ORDER BY. Broadcasting it would make it the build side.
+    #[tokio::test]
+    async fn sorted_probe_side_is_not_broadcast() -> Result<(), BallistaError> {
+        let (ctx, options) = make_broadcast_test_ctx(1024, 1, true)?;
+        // A join with a dynamic filter can't be swapped. Ballista turns them off.
+        for option in ["join_reordering", "enable_dynamic_filter_pushdown"] {
+            ctx.sql(&format!("set datafusion.optimizer.{option} = false"))
+                .await?;
+        }
+        let sql =
+            "select small.k from big join small on big.k = small.k order by small.k";
+        let stages = stages_for_sql(&ctx, &options, sql).await?;
+
+        assert_plan!(stages[0].as_ref(), @"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(1)
+          HashJoinExec: mode=Partitioned, join_type=Inner, on=[(k@0, k@0)], projection=[k@1]
+            DataSourceExec: partitions=1, partition_sizes=[1]
+            SortExec: expr=[k@0 ASC NULLS LAST], preserve_partitioning=[false]
+              DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
 
         Ok(())
     }

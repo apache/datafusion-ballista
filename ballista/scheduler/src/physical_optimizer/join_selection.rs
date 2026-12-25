@@ -93,6 +93,14 @@ pub(crate) fn should_swap_join_order(
     }
 }
 
+/// Whether `hash_join`'s inputs can be swapped without losing its output order.
+///
+/// That order comes from the probe side, and later operators may rely on it.
+/// Shuffle readers report no order, so one from an earlier stage is missed.
+pub(crate) fn ordering_allows_swap(hash_join: &HashJoinExec) -> bool {
+    hash_join.properties().output_ordering().is_none()
+}
+
 fn supports_collect_by_thresholds(
     plan: &dyn ExecutionPlan,
     threshold_byte_size: usize,
@@ -232,6 +240,7 @@ pub(crate) fn try_collect_left(
             // Don't swap null-aware anti joins as they have specific side requirements
             if hash_join.join_type().supports_swap()
                 && !hash_join.null_aware
+                && ordering_allows_swap(hash_join)
                 && right_one_partition
                 && should_swap_join_order(&**left, &**right)?
             {
@@ -255,6 +264,7 @@ pub(crate) fn try_collect_left(
             // Don't swap null-aware anti joins as they have specific side requirements
             if hash_join.join_type().supports_swap()
                 && !hash_join.null_aware
+                && ordering_allows_swap(hash_join)
                 && right_one_partition
             {
                 hash_join.swap_inputs(PartitionMode::CollectLeft).map(Some)
@@ -278,6 +288,7 @@ pub(crate) fn partitioned_hash_join(
     // Don't swap null-aware anti joins as they have specific side requirements
     if hash_join.join_type().supports_swap()
         && !hash_join.null_aware
+        && ordering_allows_swap(hash_join)
         && should_swap_join_order(&**left, &**right)?
     {
         hash_join.swap_inputs(PartitionMode::Partitioned)
@@ -334,6 +345,7 @@ fn statistical_join_selection_subrule(
                 // for lowering it to a single-task CollectLeft join.
                 if hash_join.join_type().supports_swap()
                     && !hash_join.null_aware
+                    && ordering_allows_swap(hash_join)
                     && should_swap_join_order(&**left, &**right)?
                 {
                     hash_join
@@ -608,16 +620,25 @@ fn apply_subrules(
 mod test {
     use std::sync::Arc;
 
-    use super::collect_left_broadcast_safe;
+    use super::{JoinSelection, collect_left_broadcast_safe};
     use datafusion::{
         arrow::datatypes::{DataType, Field, Schema},
-        common::{ColumnStatistics, JoinSide, JoinType, Statistics, stats::Precision},
+        common::{
+            ColumnStatistics, JoinSide, JoinType, NullEquality, Statistics,
+            stats::Precision,
+        },
         config::ConfigOptions,
         logical_expr::Operator,
+        physical_expr::PhysicalSortExpr,
+        physical_optimizer::PhysicalOptimizerRule,
         physical_plan::{
             ExecutionPlan,
             expressions::{BinaryExpr, Column},
-            joins::utils::{ColumnIndex, JoinFilter},
+            joins::{
+                HashJoinExec, PartitionMode,
+                utils::{ColumnIndex, JoinFilter},
+            },
+            sorts::sort::SortExec,
             test::exec::StatisticsExec,
         },
     };
@@ -1002,6 +1023,42 @@ mod test {
              with a multi-partition reader on the build side, which violates \
              CollectLeft's invariant",
         );
+    }
+
+    // Regression for https://github.com/apache/datafusion-ballista/issues/3147
+    //
+    // The small probe side would become the build side if it weren't sorted.
+    #[rstest::rstest]
+    fn sorted_probe_side_is_not_swapped(
+        #[values(
+            PartitionMode::Partitioned,
+            PartitionMode::CollectLeft,
+            PartitionMode::Auto
+        )]
+        mode: PartitionMode,
+    ) {
+        let (big, small) = create_big_and_small();
+        let big_col = Arc::new(Column::new("big_col", 0)) as _;
+        let small_col = Arc::new(Column::new("small_col", 0)) as _;
+        let sort_key = PhysicalSortExpr::new_default(Arc::clone(&small_col));
+        let join = HashJoinExec::try_new(
+            big,
+            Arc::new(SortExec::new([sort_key].into(), small)),
+            vec![(big_col, small_col)],
+            None,
+            &JoinType::Inner,
+            None,
+            mode,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap();
+
+        let optimized = JoinSelection::new()
+            .optimize(Arc::new(join), &ConfigOptions::new())
+            .unwrap();
+
+        assert!(optimized.properties().output_ordering().is_some());
     }
 
     /// Create join filter for NLJoinExec with expression `big_col > small_col`
