@@ -25,6 +25,7 @@ use ballista_core::JobId;
 use ballista_core::config::BallistaConfig;
 use ballista_core::error::{BallistaError, Result};
 use ballista_core::execution_plans::ShuffleWriter;
+use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
 use ballista_core::execution_plans::sort_shuffle::{ShuffleRouting, SortShuffleConfig};
 use ballista_core::{
     execution_plans::{
@@ -85,6 +86,9 @@ pub struct DefaultDistributedPlanner {
     /// Optimizer rule for re-enforcing distribution and sort requirements after
     /// stage splitting.
     optimizer_ensure_requirements: EnsureRequirements,
+    /// Resolver for nodes Ballista does not know, used when deciding whether a
+    /// union branch can stay in the union's stage.
+    partition_sliceable_resolver: Option<Arc<dyn PartitionSliceableResolver>>,
 }
 
 impl DefaultDistributedPlanner {
@@ -96,7 +100,20 @@ impl DefaultDistributedPlanner {
             // thus stage re-optimisation is needed to adjust sort information
             optimizer_ensure_requirements:
                 datafusion::physical_optimizer::ensure_requirements::EnsureRequirements::default(),
+            partition_sliceable_resolver: None,
         }
+    }
+
+    /// Sets the resolver for restricting nodes Ballista does not know.
+    ///
+    /// The planner asks it whether a `UnionExec` branch can be split across
+    /// tasks before giving the branch a stage of its own.
+    pub fn with_partition_sliceable_resolver(
+        mut self,
+        resolver: impl Into<Option<Arc<dyn PartitionSliceableResolver>>>,
+    ) -> Self {
+        self.partition_sliceable_resolver = resolver.into();
+        self
     }
 }
 
@@ -267,7 +284,7 @@ impl DefaultDistributedPlanner {
         // the collapse in its own stage where it sees its whole input.
         if execution_plan.is::<UnionExec>() {
             for child in &mut children {
-                if can_stay_inline(child) {
+                if can_stay_inline(child, self.partition_sliceable_resolver.as_deref()) {
                     continue;
                 }
                 let writer = create_shuffle_writer_with_config(
@@ -736,17 +753,21 @@ impl DefaultDistributedPlanner {
 /// rather than to a list of operators, so it stays correct as the rewriter's
 /// handling of collapses, broadcast readers and leaf types evolves.
 ///
-/// The rewriter is asked without the scheduler's resolver, so a branch over a
+/// The rewriter is asked with the scheduler's resolver, so a branch over a
 /// leaf of several partitions that only a resolver can restrict, such as a
-/// scan over a source of your own, gets a stage of its own. So does a node
-/// over a shuffle of several partitions, which the planner sees before it is
-/// resolved. A branch over a one-partition leaf stays inline: only the task
-/// that owns its partition runs it, whole.
-fn can_stay_inline(plan: &Arc<dyn ExecutionPlan>) -> bool {
+/// scan over a source of your own, stays inline when the resolver restricts
+/// it; without one it gets a stage of its own. So does a node over a shuffle
+/// of several partitions, which the planner sees before it is resolved. A
+/// branch over a one-partition leaf stays inline: only the task that owns
+/// its partition runs it, whole.
+fn can_stay_inline(
+    plan: &Arc<dyn ExecutionPlan>,
+    resolver: Option<&dyn PartitionSliceableResolver>,
+) -> bool {
     if plan.is::<UnresolvedShuffleExec>() {
         return true;
     }
-    !holds_a_broadcast(plan) && branch_splits(plan)
+    !holds_a_broadcast(plan) && branch_splits(plan, resolver)
 }
 
 /// Whether `plan` contains a broadcast input or a `CollectLeft` join.
@@ -961,7 +982,7 @@ mod range_shuffle_tests;
 mod test {
     use super::{can_stay_inline, holds_a_broadcast};
     use crate::planner::{DefaultDistributedPlanner, DistributedPlanner};
-    use crate::test_utils::payload::PayloadExec;
+    use crate::test_utils::payload::{PayloadExec, payload_resolver};
     use crate::test_utils::{datafusion_test_context, scan_with_file_groups};
     use ballista_core::assert_plan;
     use ballista_core::error::BallistaError;
@@ -998,7 +1019,7 @@ mod test {
     /// the union's stage and needs no extra shuffle.
     #[test]
     fn plain_union_branch_stays_inline() {
-        assert!(can_stay_inline(&scan_with_file_groups(4)));
+        assert!(can_stay_inline(&scan_with_file_groups(4), None));
     }
 
     /// A branch over an unknown leaf of several partitions gets a stage of its
@@ -1007,7 +1028,16 @@ mod test {
     #[test]
     fn multi_partition_unknown_leaf_below_a_node_needs_its_own_stage() {
         let branch = project_leading_columns(PayloadExec::leaf(&["p0", "p1"]), 1);
-        assert!(!can_stay_inline(&branch));
+        assert!(!can_stay_inline(&branch, None));
+    }
+
+    /// A branch over an unknown node of several partitions stays inline when
+    /// the scheduler's resolver can restrict it.
+    #[test]
+    fn multi_partition_unknown_leaf_stays_inline_with_a_resolver() {
+        let branch = project_leading_columns(PayloadExec::leaf(&["p0", "p1"]), 1);
+        let resolver = payload_resolver();
+        assert!(can_stay_inline(&branch, Some(resolver.as_ref())));
     }
 
     /// A node over a shuffle, such as the final aggregate of a union of
@@ -1026,7 +1056,7 @@ mod test {
             project_leading_columns(reader, 1)
         };
         assert_eq!(
-            [4, 1].map(|partitions| can_stay_inline(&over_shuffle(partitions))),
+            [4, 1].map(|partitions| can_stay_inline(&over_shuffle(partitions), None)),
             [false, true]
         );
     }
@@ -1069,6 +1099,33 @@ mod test {
         Ok(())
     }
 
+    /// A union branch over a multi-partition unknown leaf stays in the union's
+    /// stage when the planner has a resolver that can restrict it.
+    #[test]
+    fn union_over_a_multi_partition_unknown_leaf_stays_inline_with_a_resolver()
+    -> Result<(), BallistaError> {
+        let union = UnionExec::try_new(vec![
+            scan_with_file_groups(3),
+            PayloadExec::leaf(&["p0", "p1"]),
+        ])?;
+        let stages = DefaultDistributedPlanner::new()
+            .with_partition_sliceable_resolver(payload_resolver())
+            .plan_query_stages(
+                &"job".into(),
+                union,
+                &datafusion::config::ConfigOptions::default(),
+            )?;
+
+        assert_eq!(stages.len(), 1);
+        assert_plan!(stages[0].as_ref(), @r#"
+        ShuffleWriterExec: partitioning: UnknownPartitioning(5)
+          UnionExec
+            DataSourceExec: file_groups={3 groups: [[file0.parquet], [file1.parquet], [file2.parquet]]}, projection=[a], file_type=parquet
+            PayloadExec: payloads=["p0", "p1"]
+        "#);
+        Ok(())
+    }
+
     /// A union branch over a one-partition unknown leaf stays in the union's
     /// stage: only the task that owns its partition runs it.
     #[test]
@@ -1099,7 +1156,7 @@ mod test {
             schema,
             Partitioning::UnknownPartitioning(4),
         ));
-        assert!(can_stay_inline(&reader));
+        assert!(can_stay_inline(&reader, None));
     }
 
     /// A branch that collapses internally reports one partition whatever its
@@ -1113,7 +1170,7 @@ mod test {
             1
         );
         assert!(
-            !can_stay_inline(&branch),
+            !can_stay_inline(&branch, None),
             "a collapsing branch cannot be restricted away"
         );
     }

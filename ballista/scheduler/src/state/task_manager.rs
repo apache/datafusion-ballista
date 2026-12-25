@@ -302,7 +302,8 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         queued_at: u64,
         subscriber: Option<JobStatusSubscriber>,
     ) -> Result<()> {
-        let mut planner = DefaultDistributedPlanner::new();
+        let mut planner = DefaultDistributedPlanner::new()
+            .with_partition_sliceable_resolver(self.partition_sliceable_resolver.clone());
         let session_state = ctx.state();
         let session_config = session_state.config();
         let pipelined = session_config.ballista_execution_mode()?
@@ -461,6 +462,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         SchedulerExtensions {
             physical_codec: self.codec.physical_extension_codec_arc(),
             adaptive_rules: self.adaptive_rules.clone(),
+            partition_sliceable_resolver: self.partition_sliceable_resolver.clone(),
         }
     }
 

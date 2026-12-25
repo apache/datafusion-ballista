@@ -82,8 +82,13 @@ async fn should_keep_submitted_shuffle_under_extension_operator()
     })
     .await?;
 
-    let planner =
-        AdaptivePlanner::try_new_from_physical(&ctx, plan, "test_job".into(), None)?;
+    let planner = AdaptivePlanner::try_new_from_physical(
+        &ctx,
+        plan,
+        "test_job".into(),
+        None,
+        None,
+    )?;
 
     assert_plan!(planner.plan.as_ref(), @ r"
     AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
@@ -123,8 +128,13 @@ async fn should_keep_submitted_range_shuffle_under_extension_operator()
     let plan: Arc<dyn ExecutionPlan> =
         Arc::new(PassThroughExec::new("OpaqueExec", shuffle));
 
-    let planner =
-        AdaptivePlanner::try_new_from_physical(&ctx, plan, "test_job".into(), None)?;
+    let planner = AdaptivePlanner::try_new_from_physical(
+        &ctx,
+        plan,
+        "test_job".into(),
+        None,
+        None,
+    )?;
 
     assert_plan!(planner.plan.as_ref(), @ r"
     AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
@@ -148,8 +158,13 @@ async fn should_not_coalesce_shuffle_feeding_extension_operator()
     })
     .await?;
 
-    let mut planner =
-        AdaptivePlanner::try_new_from_physical(&ctx, plan, "test_job".into(), None)?;
+    let mut planner = AdaptivePlanner::try_new_from_physical(
+        &ctx,
+        plan,
+        "test_job".into(),
+        None,
+        None,
+    )?;
 
     let _ = planner.runnable_stages()?.unwrap();
     // 8 partitions of 50 bytes against a 200-byte target packs to K=2, which
@@ -190,6 +205,7 @@ async fn should_run_an_embedders_rules_on_a_submitted_plan()
         plan,
         "test_job".into(),
         Some(Arc::new(embedder)),
+        None,
     )?;
 
     assert_eq!(seen.preparation_runs.load(Ordering::Relaxed), 1);
@@ -335,6 +351,7 @@ fn next_stage_after_coalescing(
         plan,
         "test_job".into(),
         Some(Arc::new(embedder)),
+        None,
     )?;
     let _ = planner.runnable_stages()?.unwrap();
     planner.finalise_stage_internal(0, partitions_with_byte_sizes(&[50; 8]))?;

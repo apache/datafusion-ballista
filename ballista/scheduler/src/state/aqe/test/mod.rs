@@ -117,7 +117,7 @@ impl AdaptivePlanner {
         rules: Option<Arc<dyn AdaptiveRules>>,
     ) -> datafusion::common::Result<Self> {
         let plan = ctx.sql(sql).await?.into_optimized_plan()?;
-        Self::try_new(ctx, &plan, "test_job".into(), rules).await
+        Self::try_new(ctx, &plan, "test_job".into(), rules, None).await
     }
 
     /// The stages that can run now, or `None` if no more stages can run.
