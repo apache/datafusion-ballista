@@ -54,6 +54,7 @@ use ballista_core::utils::collect_plan_metrics;
 
 use crate::display::DisplayableBallistaExecutionPlan;
 use crate::state::execution_graph::{TaskDescription, create_task_info};
+use crate::state::native_graph::is_native;
 
 /// A stage in the ExecutionGraph representing a set of tasks that can be executed concurrently.
 ///
@@ -545,6 +546,30 @@ impl UnresolvedStage {
             &input_locations,
         )?;
 
+        // A native job runs the plan DataFusion made, as it is.
+        let plan = if is_native(&self.session_config) {
+            plan
+        } else {
+            Self::reoptimize(plan, options)?
+        };
+
+        Ok(ResolvedStage::new(
+            self.stage_id,
+            self.stage_attempt_num,
+            plan,
+            self.output_links.clone(),
+            self.inputs.clone(),
+            self.last_attempt_failure_reasons.clone(),
+            self.session_config.clone(),
+        ))
+    }
+
+    /// Optimizes a stage's plan again, now that the sizes of its inputs are
+    /// known.
+    fn reoptimize(
+        plan: Arc<dyn ExecutionPlan>,
+        options: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         // ballista specific JoinSelection, as datafusion rule can't be used here.
         // Datafusion JoinSelection may produce plans which need change of partitions
         // in order to be valid.
@@ -557,17 +582,7 @@ impl UnresolvedStage {
         let plan = optimize_join.optimize(plan, options)?;
 
         let optimize_aggregate = AggregateStatistics::new();
-        let plan = optimize_aggregate.optimize(plan, options)?;
-
-        Ok(ResolvedStage::new(
-            self.stage_id,
-            self.stage_attempt_num,
-            plan,
-            self.output_links.clone(),
-            self.inputs.clone(),
-            self.last_attempt_failure_reasons.clone(),
-            self.session_config.clone(),
-        ))
+        Ok(optimize_aggregate.optimize(plan, options)?)
     }
 }
 
@@ -598,7 +613,13 @@ impl ResolvedStage {
         last_attempt_failure_reasons: HashSet<String>,
         session_config: Arc<SessionConfig>,
     ) -> Self {
-        let partitions = stage_input_partitions(&plan);
+        // A native job's one task runs the whole plan, so its stage is a single
+        // unit of work that can't be split between tasks.
+        let partitions = if is_native(&session_config) {
+            1
+        } else {
+            stage_input_partitions(&plan)
+        };
 
         Self {
             stage_id,

@@ -37,6 +37,7 @@ use datafusion::physical_plan::unnest::{ListUnnest, UnnestExec};
 use datafusion::prelude::SessionContext;
 
 use crate::state::execution_graph::ExecutionStage;
+use crate::state::native_graph::{NativePlanner, is_native};
 use crate::{
     planner::{DefaultDistributedPlanner, DistributedPlanner},
     state::execution_graph::ExecutionStageBuilder,
@@ -51,7 +52,11 @@ pub(crate) async fn generate_distributed_explain_plan(
 
     let plan = session_ctx.state().create_physical_plan(&plan).await?;
 
-    let mut planner = DefaultDistributedPlanner::new();
+    let mut planner: Box<dyn DistributedPlanner + Send> = if is_native(&session_config) {
+        Box::new(NativePlanner::default())
+    } else {
+        Box::new(DefaultDistributedPlanner::new())
+    };
     let shuffle_stages =
         planner.plan_query_stages(job_id, plan, session_config.options())?;
     let builder = ExecutionStageBuilder::new(session_config.clone());
