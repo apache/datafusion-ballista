@@ -34,9 +34,11 @@
 //! [`apply_semi_join_reduction`]
 //! before physical planning.
 
+mod partition_pruning;
 mod semi_join_pushdown;
 mod semi_join_reduction;
 
+pub use partition_pruning::apply_dynamic_partition_pruning;
 pub use semi_join_pushdown::SemiJoinPushdown;
 pub use semi_join_reduction::{SemiJoinReduction, apply_semi_join_reduction};
 
