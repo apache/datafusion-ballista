@@ -285,8 +285,8 @@ fn context(config: SessionConfig) -> SessionContext {
     &[("ballista.planner.runtime_filter.enabled", "true")],
     &["broadcast: true", "RuntimeFilterApplyExec: id=0, key=id@0, ready=true"]
 )]
-// The join that is finished first is not run again when the stage is that both
-// read, and has more partitions than that.
+// Both joins read stage 0. The one that finishes first has more partitions than
+// that stage, and does not run again when that one does.
 #[case::joins_that_share_a_stage(
     "with x as (select id from t where v < 5), \
      y as (select id from t union all select id from t) \

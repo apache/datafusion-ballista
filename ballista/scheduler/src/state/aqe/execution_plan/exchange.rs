@@ -95,9 +95,9 @@ pub struct ExchangeExec {
 
     /// The statistics of the stage's first output, kept once the stage has to
     /// rerun. A rerun writes the same rows, but not always as many bytes. With
-    /// new numbers, a rule could plan a stage that has finished anew, and for
-    /// example swap the sides of its join, though its exchange still has the
-    /// output of the old plan.
+    /// new numbers, a rule could change the plan of a stage that has already
+    /// finished, for example swap the sides of its join, while the exchange of
+    /// that stage still has the output of the old plan.
     first_statistics: Arc<Mutex<Option<Arc<Statistics>>>>,
 
     /// Per-stage coalesce decision attached to this Exchange by

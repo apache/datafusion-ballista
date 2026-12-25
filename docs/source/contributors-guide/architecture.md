@@ -318,10 +318,10 @@ takes a stage to be runnable once every exchange below it has its output:
   launched to read it are blocked until it is complete again, and are rolled back.
 - The rerun stage then finishes like any other: the rest of the plan is re-optimized, and the blocked stages
   launch from the result, under their old stage ids and the next attempt number.
-- Its exchange keeps the statistics of the first output, except for the sizes of single partitions, by which
-  small ones are merged and skewed ones split. A rerun writes the same rows, but not always as many bytes, and
-  a rule that chose differently for the new number, such as which side of a join to build from, would change
-  the plan of stages that have finished, which tells how to read what they wrote.
+- Its exchange keeps the statistics of the first output, though. A rerun writes the same rows, but not always
+  as many bytes. With new numbers, a rule could change the plan of a stage that has already finished, for
+  example swap the sides of its join, and that plan tells how to read what the stage wrote. Only the sizes of
+  single partitions, by which small ones are merged and skewed ones split, are the new ones.
 - A finished stage that reruns some of its tasks keeps the plan it launched with, since that plan wrote the
   output it has left. If its own input has been rerun since, that plan names files that are gone, so the stage
   starts over with a new one, like a stage that was rolled back.
