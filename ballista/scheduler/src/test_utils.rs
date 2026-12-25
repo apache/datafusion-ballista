@@ -59,6 +59,7 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::{CsvReadOptions, JoinType, col};
 use datafusion::test_util::scan_empty_with_partitions;
+use tonic::Code;
 
 use crate::cluster::{BallistaCluster, CacheState, JobStateEventStream};
 use crate::scheduler_server::event::QueryStageSchedulerEvent;
@@ -402,10 +403,10 @@ impl TaskLauncher for BlackholeTaskLauncher {
 pub struct VirtualTaskLauncher {
     sender: Sender<(String, Vec<TaskStatus>)>,
     executors: HashMap<String, VirtualExecutor>,
-    /// Executors whose launches must fail, as if the process had died between
-    /// binding and launch. Shared with the owning [`SchedulerTest`], which adds
-    /// to it through [`SchedulerTest::make_launches_fail`].
-    unreachable: Arc<Mutex<HashSet<String>>>,
+    /// Executors whose launches must fail, with the status they fail with.
+    /// Shared with the owning [`SchedulerTest`], which adds to it through
+    /// [`SchedulerTest::make_launches_fail`].
+    failing: Arc<Mutex<HashMap<String, Code>>>,
 }
 
 #[async_trait::async_trait]
@@ -416,11 +417,9 @@ impl TaskLauncher for VirtualTaskLauncher {
         tasks: Vec<MultiTaskDefinition>,
         _executor_manager: &ExecutorManager,
     ) -> Result<HashSet<JobId>> {
-        if self.unreachable.lock().contains(&executor.id) {
-            return Err(BallistaError::Internal(format!(
-                "test: executor {} is unreachable",
-                executor.id
-            )));
+        if let Some(code) = self.failing.lock().get(&executor.id) {
+            let message = format!("test: launch on executor {} fails", executor.id);
+            return Err(tonic::Status::new(*code, message).into());
         }
 
         let virtual_executor = self.executors.get(&executor.id).ok_or_else(|| {
@@ -485,7 +484,7 @@ pub struct SchedulerTest {
     scheduler: SchedulerServer<LogicalPlanNode, PhysicalPlanNode>,
     session_config: SessionConfig,
     status_receiver: Option<Receiver<(String, Vec<TaskStatus>)>>,
-    unreachable_executors: Arc<Mutex<HashSet<String>>>,
+    failing_executors: Arc<Mutex<HashMap<String, Code>>>,
 }
 
 /// Registers an executor with `vcores` free vcores, host `""` and no ports.
@@ -598,13 +597,13 @@ impl SchedulerTest {
 
         let (status_sender, status_receiver) = channel(1000);
 
-        let unreachable_executors: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let failing_executors: Arc<Mutex<HashMap<String, Code>>> = Arc::default();
 
         let launcher = launcher.unwrap_or_else(|| {
             Arc::new(VirtualTaskLauncher {
                 sender: status_sender,
                 executors: executors.clone(),
-                unreachable: unreachable_executors.clone(),
+                failing: failing_executors.clone(),
             })
         });
 
@@ -632,7 +631,7 @@ impl SchedulerTest {
             scheduler,
             session_config,
             status_receiver: Some(status_receiver),
-            unreachable_executors,
+            failing_executors,
         })
     }
 
@@ -837,9 +836,14 @@ impl SchedulerTest {
     /// discovers the loss through the failing launch rather than through
     /// heartbeat expiry.
     pub fn make_launches_fail(&self, executor_id: &str) {
-        self.unreachable_executors
+        self.make_launches_fail_with(executor_id, Code::Unavailable);
+    }
+
+    /// Makes every subsequent task launch onto `executor_id` fail with `code`.
+    pub fn make_launches_fail_with(&self, executor_id: &str, code: Code) {
+        self.failing_executors
             .lock()
-            .insert(executor_id.to_owned());
+            .insert(executor_id.to_owned(), code);
     }
 
     /// Returns the current status of a job, if known.

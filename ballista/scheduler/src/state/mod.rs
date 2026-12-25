@@ -537,6 +537,24 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T,
                                 let err_msg = format!("Failed to launch new task: {e}");
                                 error!("{}", err_msg.clone());
 
+                                // The tasks never started, so losing the executor is
+                                // no failure of theirs. But a launch that is too large
+                                // has to count as one: it would fail on any executor.
+                                let too_large = matches!(
+                                    &e,
+                                    BallistaError::GrpcError(status)
+                                        if status.code() == tonic::Code::OutOfRange
+                                );
+                                if !too_large {
+                                    state
+                                        .task_manager
+                                        .reset_unlaunched_tasks(
+                                            &executor_id,
+                                            &reservations,
+                                        )
+                                        .await;
+                                }
+
                                 // It's OK to remove executor aggressively,
                                 // since if the executor is in healthy state, it will be registered again.
                                 state

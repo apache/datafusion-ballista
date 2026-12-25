@@ -329,7 +329,8 @@ It differs from the static graph in two ways:
   other stage wrote there. However many inputs a stage has on an executor that is gone, it costs the stage one
   attempt.
 - The loss of an executor counts as a failure of the tasks that were running on it, or as a failed attempt of
-  their stage if that starts over. A task that takes its executors down thus fails the job in the end.
+  their stage if that starts over. A task that takes its executors down thus fails the job in the end. Tasks
+  that never started there, as their launch failed, don't count, unless they were too large to launch.
 
 ### Code layout
 
