@@ -391,7 +391,7 @@ impl PendingPartitions {
 }
 
 /// Information about a task's execution lifecycle and current status.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct TaskInfo {
     /// Unique task identifier within the execution graph.
     pub task_id: usize,
@@ -1028,8 +1028,9 @@ impl RunningStage {
     /// `task_id` so downstream stages can address individual producer files.
     /// Consumed at final-success by
     /// `ballista_core::execution_plans::log_merged_runtime_stats` and by the
-    /// step-3 overlap router (`compute_overlapping_locations`); each stage
-    /// attempt starts with an empty accumulator.
+    /// step-3 overlap router (`compute_overlapping_locations`); a stage attempt
+    /// starts with an empty accumulator, unless it only reruns the lost output
+    /// of a finished one ([`SuccessfulStage::to_running`]).
     pub fn append_runtime_stats_reports(
         &mut self,
         producer_task_id: usize,
@@ -1332,6 +1333,20 @@ impl RunningStage {
         reset
     }
 
+    /// Reset the completed tasks on a given executor, whose output cannot be
+    /// fetched. Unlike [`Self::reset_tasks`], leave the tasks running there:
+    /// the executor may well be alive.
+    pub(crate) fn reset_successful_tasks(&mut self, executor: &str) {
+        for task_id in 0..self.task_infos.len() {
+            if let task_status::Status::Successful(task) =
+                &self.task_infos[task_id].task_status
+                && task.executor_id == executor
+            {
+                self.reset_task_info(task_id);
+            }
+        }
+    }
+
     /// Remove input partitions from an input stage on a given executor.
     /// Return the HashSet of removed map partition ids
     pub fn remove_input_partitions(
@@ -1415,7 +1430,7 @@ impl SuccessfulStage {
         } else {
             Some(self.stage_metrics.clone())
         };
-        RunningStage {
+        let mut stage = RunningStage {
             stage_id: self.stage_id,
             stage_attempt_num: self.stage_attempt_num + 1,
             partitions: self.partitions,
@@ -1434,11 +1449,35 @@ impl SuccessfulStage {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis(),
-            // Fresh attempt: previous attempt's stats are irrelevant.
-            // Merged-cut logging fires per-attempt on final success.
             runtime_stats_reports: Vec::new(),
             window_state_reports: Vec::new(),
+        };
+        // The stage's reports cover all its output, so they include those of
+        // the tasks that don't run again.
+        for task in &self.task_infos {
+            if let task_status::Status::Successful(status) = &task.task_status {
+                stage.append_runtime_stats_reports(
+                    task.task_id,
+                    status.runtime_stats.clone(),
+                );
+                stage.append_window_state_reports(
+                    task.task_id,
+                    status.window_state.clone(),
+                );
+            }
         }
+        stage
+    }
+
+    /// Whether a task of the stage has written output on `executor`.
+    pub(crate) fn has_output_on(&self, executor: &str) -> bool {
+        self.task_infos.iter().any(|task| {
+            matches!(
+                &task.task_status,
+                task_status::Status::Successful(task)
+                    if task.executor_id == executor && !task.partitions.is_empty()
+            )
+        })
     }
 
     /// Mark successful tasks on a lost executor as `Failed(ResultLost)` so
@@ -2579,5 +2618,36 @@ mod tests {
         // Only executor-2's producer survives.
         assert_eq!(stage.runtime_stats_reports.len(), 1);
         assert_eq!(stage.runtime_stats_reports[0].producer_task_id, 2);
+    }
+
+    /// A finished stage that reruns its lost output still has the output of its
+    /// other tasks, so it must keep their reports: the stage reading it is
+    /// given all the output, and what the reports say about all of it.
+    #[test]
+    fn test_rerun_keeps_the_reports_of_tasks_with_output() {
+        let mut stage = make_running_stage(2);
+        for (task_id, executor) in ["executor-1", "executor-2"].iter().enumerate() {
+            append_running_task(&mut stage, task_id, executor, vec![task_id]);
+            stage.task_infos[task_id].task_status =
+                task_status::Status::Successful(SuccessfulTask {
+                    executor_id: executor.to_string(),
+                    runtime_stats: vec![make_report(task_id as u32)],
+                    window_state: vec![make_window_state(task_id as u32)],
+                    ..Default::default()
+                });
+        }
+        let mut stage = stage.to_successful();
+        assert_eq!(stage.reset_tasks("executor-1"), 1);
+
+        let stage = stage.to_running();
+
+        let [stats] = &stage.runtime_stats_reports[..] else {
+            panic!("{:?}", stage.runtime_stats_reports);
+        };
+        let [window_state] = &stage.window_state_reports[..] else {
+            panic!("{:?}", stage.window_state_reports);
+        };
+        assert_eq!(stats.producer_task_id, 1);
+        assert_eq!(window_state.producer_task_id, 1);
     }
 }

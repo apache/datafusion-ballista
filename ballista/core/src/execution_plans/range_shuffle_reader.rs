@@ -37,7 +37,8 @@
 //!   throttle naturally.
 //! - No mid-body fetch retry. `fetch_partition_remote` streams directly
 //!   without buffering the whole source, so a transport error mid-body
-//!   fails the merged stream; the task-level retry re-executes.
+//!   fails the merged stream with a fetch failure; the scheduler reruns
+//!   what is lost, and the task.
 //! - No coalesce or broadcast variants. Ordered outputs come from
 //!   `OrderedRangeRepartitionExec`, which is one-to-one and never fanned
 //!   into a broadcast.
@@ -55,10 +56,11 @@
 //! [`RangeShuffleWriterExec`]: super::RangeShuffleWriterExec
 
 use crate::client_pool::BallistaClientPool;
+use crate::error::BallistaError;
 use crate::execution_plans::range_filter::WidenedBound;
 use crate::execution_plans::range_shuffle::{is_ipc_file, open_ipc_file_range};
 use crate::execution_plans::shuffle_reader::{
-    LocalShuffleStream, fetch_partition_local, fetch_partition_remote,
+    LocalShuffleStream, fetch_failed, fetch_partition_local, fetch_partition_remote,
     fetch_range_remote, local_remote_read_split, stats_for_partition,
 };
 use crate::extension::SessionConfigExt;
@@ -373,8 +375,8 @@ impl ExecutionPlan for RangeShuffleReaderExec {
 
                 // Lazy connect: the first poll from the merge triggers the
                 // remote fetch; subsequent polls stream batches directly. No
-                // buffering, no retry — task-level retry covers transport
-                // failures.
+                // buffering, no retry — a transport failure is reported as a
+                // fetch failure, and the scheduler reruns what is lost.
                 //
                 // With a range to narrow to, the fetch is two round trips —
                 // index, then the bytes it points at — and the searching
@@ -382,7 +384,7 @@ impl ExecutionPlan for RangeShuffleReaderExec {
                 let bound = bound.cloned();
                 let fetch_schema = schema.clone();
                 let lazy = futures::stream::once(async move {
-                    match bound {
+                    let body = match bound {
                         Some(bound) => {
                             fetch_range_remote(
                                 &loc,
@@ -405,7 +407,10 @@ impl ExecutionPlan for RangeShuffleReaderExec {
                             .await
                         }
                     }
-                    .map_err(|e| DataFusionError::External(Box::new(e)))
+                    .map_err(BallistaError::into_datafusion)?;
+                    Ok::<_, DataFusionError>(body.map_err(move |e| {
+                        fetch_failed(&loc, e.to_string()).into_datafusion()
+                    }))
                 })
                 .try_flatten();
 

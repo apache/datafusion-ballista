@@ -263,8 +263,8 @@ There are two implementations, selected by configuration when a job is submitted
   `DistributedPlanner`, which returns a static list of stages.
 - **`AdaptiveExecutionGraph`** — the default. It is driven by the `AdaptivePlanner`, which runs
   a set of pluggable physical optimizer rules after each stage completes and returns only the stages that are
-  currently runnable. Because decisions are deferred, stages come back already resolved, so the
-  `UnResolved` stage state used by the static path is not needed here.
+  currently runnable. Because decisions are deferred, stages come back already resolved. A stage is only
+  `UnResolved` here while it waits for lost input to be rerun.
 
 Keeping the two graphs side by side lets the adaptive implementation mature without destabilizing the static
 path.
@@ -304,6 +304,37 @@ The adaptive optimizations implemented today are:
 - **Parallel windows** — bounded `RANGE`-frame windows are rewritten into a distributed range shuffle.
   Off by default; see `ballista.planner.parallel_window.enabled`.
 
+### Recovering lost shuffle output
+
+When an executor is lost, or a task can't fetch from one, the adaptive graph recovers much as the static one
+does (see [Failures cost a task, not a query](shuffle.md#failures-cost-a-task-not-a-query)): it reruns the tasks
+whose output is lost and still needed, and rolls back the stages that read it. The planner has to follow, as it
+takes a stage to be runnable once every exchange below it has its output:
+
+- `AdaptivePlanner::lose_output` notes what a finished stage has lost, whether or not anything still needs it.
+  `AdaptivePlanner::stages_to_rerun` then walks down the plan, and on past any output that is lost, to find all
+  the stages that have to rerun.
+- `AdaptivePlanner::reopen_stage` takes the output of such a stage back from its exchange. The stages that were
+  launched to read it are blocked until it is complete again, and are rolled back.
+- The rerun stage then finishes like any other: the rest of the plan is re-optimized, and the blocked stages
+  launch from the result, under their old stage ids and the next attempt number.
+- Its exchange keeps the statistics of the first output, though. A rerun writes the same rows, but not always
+  as many bytes. With new numbers, a rule could change the plan of a stage that has already finished, for
+  example swap the sides of its join, and that plan tells how to read what the stage wrote. Only the sizes of
+  single partitions, by which small ones are merged and skewed ones split, are the new ones.
+- A finished stage that reruns some of its tasks keeps the plan it launched with, since that plan wrote the
+  output it has left. If its own input has been rerun since, that plan names files that are gone, so the stage
+  starts over with a new one, like a stage that was rolled back.
+
+It differs from the static graph in two ways:
+
+- After a failed fetch, everything the stage reads from that executor is taken for lost, not only what one
+  other stage wrote there. However many inputs a stage has on an executor that is gone, it costs the stage one
+  attempt.
+- The loss of an executor counts as a failure of the tasks that were running on it, or as a failed attempt of
+  their stage if that starts over. A task that takes its executors down thus fails the job in the end. Tasks
+  that never started there, as their launch failed, don't count, unless they were too large to launch.
+
 ### Code layout
 
 The adaptive scheduler code lives under [`ballista/scheduler/src/state/aqe`], with the
@@ -312,9 +343,8 @@ The adaptive scheduler code lives under [`ballista/scheduler/src/state/aqe`], wi
 
 ### Current limitations
 
-The adaptive path currently covers the happy path only. Known gaps, each with a tracking issue:
+Known gaps in the adaptive path, each with a tracking issue:
 
-- Executor failure handling on the AQE path ([#1986])
 - Switching from hash join to sort-merge join based on runtime statistics ([#1988])
 - Switching from streaming aggregation to hash aggregation based on runtime statistics ([#1989])
 
@@ -323,6 +353,5 @@ Design and progress are tracked in the AQE epic ([#1359]). See also the
 
 [`ballista/scheduler/src/state/aqe`]: https://github.com/apache/datafusion-ballista/tree/main/ballista/scheduler/src/state/aqe
 [#1359]: https://github.com/apache/datafusion-ballista/issues/1359
-[#1986]: https://github.com/apache/datafusion-ballista/issues/1986
 [#1988]: https://github.com/apache/datafusion-ballista/issues/1988
 [#1989]: https://github.com/apache/datafusion-ballista/issues/1989

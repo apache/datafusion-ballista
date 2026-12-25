@@ -432,6 +432,22 @@ currently implemented:
   subplans, are never shared. Enabled by default; set
   `ballista.planner.reuse_exchange.enabled` to `false` to run each copy.
 
+### Lost executors
+
+When an executor is lost, so is the stage output it held. AQE reruns the tasks
+that wrote the part the job still needs. The stages that read it start over once
+it is back, and the other stages carry on.
+
+Retries are limited, so that a query that takes its executors down does not run
+forever. The job fails once:
+
+- a task has failed `--task-max-failures` times, which includes being lost with
+  its executor, or
+- a stage has had `--stage-max-failures` failed attempts: ones that could not
+  fetch their input, or that lost input and running tasks with an executor.
+
+Both are scheduler options, and 4 by default.
+
 ### Debugging AQE decisions
 
 The scheduler logs how AQE changes each job's plan at the `debug` level. Turn
@@ -484,12 +500,11 @@ line that times each pass leaves that time out and gives it separately.
 
 ### Current limitations
 
-The implementation covers the happy path only. The following are known to be
-missing or incomplete:
+The following are known to be missing or incomplete:
 
-- Executor failure handling on the AQE path ([#1986](https://github.com/apache/datafusion-ballista/issues/1986)):
-  a job that loses the output of a stage that has already finished fails
-  instead of rerunning the stage
+- Rebuilding `DataFrame::cache()` data that a running query loses with an
+  executor: the query fails, and retrying it rebuilds the cache (see
+  [Caching DataFrames](#caching-dataframes))
 - Switching from hash join to sort-merge join based on runtime statistics ([#1988](https://github.com/apache/datafusion-ballista/issues/1988))
 - Switching from streaming aggregation to hash aggregation based on runtime statistics ([#1989](https://github.com/apache/datafusion-ballista/issues/1989))
 

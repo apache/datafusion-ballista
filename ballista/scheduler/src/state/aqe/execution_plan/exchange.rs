@@ -22,7 +22,8 @@ use ballista_core::execution_plans::{
 use ballista_core::serde::scheduler::PartitionLocation;
 use datafusion::common::{ColumnStatistics, ScalarValue};
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_plan::Statistics;
+use datafusion::physical_plan::statistics::StatisticsContext;
+use datafusion::physical_plan::{Statistics, StatisticsArgs};
 use datafusion::{
     common::tree_node::TreeNodeRecursion,
     error::{DataFusionError, Result},
@@ -91,6 +92,13 @@ pub struct ExchangeExec {
     /// wrote, one entry per output column. Set alongside `shuffle_partitions`
     /// when the stage completes, and shared with clones the same way.
     column_statistics: Arc<Mutex<Option<Vec<ColumnStatistics>>>>,
+
+    /// The statistics of the stage's first output, kept once the stage has to
+    /// rerun. A rerun writes the same rows, but not always as many bytes. With
+    /// new numbers, a rule could change the plan of a stage that has already
+    /// finished, for example swap the sides of its join, while the exchange of
+    /// that stage still has the output of the old plan.
+    first_statistics: Arc<Mutex<Option<Arc<Statistics>>>>,
 
     /// Per-stage coalesce decision attached to this Exchange by
     /// `CoalescePartitionsRule` before adapter conversion.
@@ -173,7 +181,7 @@ impl ExchangeExec {
     /// This exchange as a broadcast, which every partition of the stage that
     /// reads it reads whole, sharing its stage's state.
     pub fn to_broadcast(&self, plan_id: usize) -> Self {
-        Self::new_with_details(
+        let mut exchange = Self::new_with_details(
             self.input.clone(),
             None,
             plan_id,
@@ -184,7 +192,9 @@ impl ExchangeExec {
             self.range_repartition_routing.clone(),
             true,
             self.inactive_stage,
-        )
+        );
+        exchange.first_statistics = self.first_statistics.clone();
+        exchange
     }
 
     /// Creates a new `ExchangeExec` with explicitly-provided stage ID and
@@ -229,6 +239,7 @@ impl ExchangeExec {
             stage_id,
             shuffle_partitions: stage_partitions,
             column_statistics,
+            first_statistics: Arc::new(Mutex::new(None)),
             partitioning,
             coalesce,
             skew_join: Arc::new(Mutex::new(None)),
@@ -289,10 +300,26 @@ impl ExchangeExec {
         partitions.into_iter().flatten().collect()
     }
 
+    /// Takes the shuffle partitions back, which makes this exchange unresolved
+    /// again, for a stage that has to rerun after losing some of them.
+    pub(crate) fn take_shuffle_partitions(&self) -> Result<Vec<Vec<PartitionLocation>>> {
+        let statistics =
+            StatisticsContext::new().compute(self, &StatisticsArgs::new())?;
+        self.first_statistics.lock().replace(statistics);
+        Ok(self.shuffle_partitions.lock().take().unwrap_or_default())
+    }
+
     /// sets the stage id running this exchange
     pub fn set_stage_id(&self, id: usize) {
         self.stage_id
             .store(id as i64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Forgets the stage this exchange launched, so that it launches a new one
+    /// if its output is needed after all.
+    pub(crate) fn clear_stage_id(&self) {
+        self.stage_id
+            .store(-1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Returns the stage ID assigned to this exchange, or `None` if the
@@ -358,6 +385,7 @@ impl ExchangeExec {
             self.broadcast,
             inactive,
         );
+        exchange.first_statistics = self.first_statistics.clone();
         exchange.skew_join = self.skew_join.clone();
         exchange
     }
@@ -367,13 +395,13 @@ impl ExchangeExec {
     /// and both read the same shuffle output.
     ///
     /// What the stage writes is taken from `canonical`: its input, its
-    /// partitioning, and the shared stage id, shuffle partitions, column
-    /// statistics and range routing. How each consumer reads that output is
+    /// partitioning, and the shared stage id, shuffle partitions, statistics
+    /// and range routing. How each consumer reads that output is
     /// its own: this exchange keeps its `plan_id` and inactive flag, and gets
     /// fresh coalesce and skew-join slots, since each consuming stage decides
     /// those for its own alignment group.
     pub(crate) fn share_stage_of(&self, canonical: &ExchangeExec) -> Self {
-        Self::new_with_details(
+        let mut exchange = Self::new_with_details(
             canonical.input.clone(),
             canonical.partitioning.clone(),
             self.plan_id,
@@ -384,7 +412,9 @@ impl ExchangeExec {
             canonical.range_repartition_routing.clone(),
             canonical.broadcast,
             self.inactive_stage,
-        )
+        );
+        exchange.first_statistics = canonical.first_statistics.clone();
+        exchange
     }
 
     /// This exchange, over its input, with copies of its stage's state
@@ -404,6 +434,7 @@ impl ExchangeExec {
             self.broadcast,
             self.inactive_stage,
         );
+        exchange.first_statistics = state.first_statistics.of(&self.first_statistics);
         exchange.skew_join = state.skew_join.of(&self.skew_join);
         exchange
     }
@@ -430,6 +461,13 @@ impl ExchangeExec {
     /// Returns the attached `CoalescePlan`, if `set_coalesce` was called.
     pub fn coalesce(&self) -> Option<Arc<CoalescePlan>> {
         self.coalesce.lock().clone()
+    }
+
+    /// Drops the decisions on how to read this exchange, which were made for
+    /// output that has been lost since.
+    pub(crate) fn clear_read_decisions(&self) {
+        self.coalesce.lock().take();
+        self.skew_join.lock().take();
     }
 
     /// Publishes range-repartition-recovered range boundaries on this
@@ -580,6 +618,7 @@ impl ExecutionPlan for ExchangeExec {
                 self.inactive_stage,
             );
 
+            new_exec.first_statistics = self.first_statistics.clone();
             new_exec.skew_join = self.skew_join.clone();
             Ok(Arc::new(new_exec))
         } else {
@@ -600,6 +639,11 @@ impl ExecutionPlan for ExchangeExec {
     }
 
     fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
+        if partition.is_none()
+            && let Some(statistics) = self.first_statistics.lock().deref()
+        {
+            return Ok(Arc::clone(statistics));
+        }
         let schema = self.input.schema();
         match self.shuffle_partitions.lock().deref() {
             //
@@ -845,11 +889,8 @@ mod column_statistics_tests {
     // Rules rebuild exchanges with `with_new_children`, turn them into
     // broadcasts with `to_broadcast` and hold their stage back with
     // `with_inactive_stage`; all of them must keep the statistics.
-    #[test]
-    fn rebuilt_broadcast_and_inactive_exchanges_keep_the_column_statistics() {
-        let exchange = resolved(null_count_statistics(&[3, 0]));
-
-        let rebuilt = Arc::clone(&exchange)
+    fn copies(exchange: &Arc<ExchangeExec>) -> [Arc<dyn ExecutionPlan>; 3] {
+        let rebuilt = Arc::clone(exchange)
             .replace_children(
                 vec![source()],
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
@@ -857,14 +898,44 @@ mod column_statistics_tests {
             .unwrap();
         let broadcast = exchange.to_broadcast(1);
         let inactive = exchange.with_inactive_stage(true);
+        [rebuilt, Arc::new(broadcast), Arc::new(inactive)]
+    }
 
-        for plan in [
-            rebuilt,
-            Arc::new(broadcast) as Arc<dyn ExecutionPlan>,
-            Arc::new(inactive),
-        ] {
+    #[test]
+    fn rebuilt_broadcast_and_inactive_exchanges_keep_the_column_statistics() {
+        let exchange = resolved(null_count_statistics(&[3, 0]));
+
+        for plan in copies(&exchange) {
             let stats = stats_of(plan.as_ref(), None);
             assert_eq!(null_count_of(&stats, 0), Precision::Exact(3));
+        }
+    }
+
+    #[test]
+    fn a_rerun_does_not_change_the_statistics() {
+        let exchange = resolved(null_count_statistics(&[3, 0]));
+        let first = stats_of(exchange.as_ref(), None);
+        let mut plans = copies(&exchange).to_vec();
+        plans.push(Arc::new(
+            ExchangeExec::new(source(), None, 2).share_stage_of(&exchange),
+        ));
+
+        exchange.take_shuffle_partitions().unwrap();
+        for plan in &plans {
+            assert_eq!(stats_of(plan.as_ref(), None), first);
+        }
+        exchange.resolve_column_statistics(null_count_statistics(&[4, 0]));
+        exchange.resolve_shuffle_partitions(
+            [
+                mock_partitions_with_size(10, 90),
+                mock_partitions_with_size(20, 180),
+            ]
+            .concat(),
+        );
+        let exchange: Arc<dyn ExecutionPlan> = exchange;
+        plans.push(DetachedState::default().detach(&exchange).unwrap());
+        for plan in &plans {
+            assert_eq!(stats_of(plan.as_ref(), None), first);
         }
     }
 }

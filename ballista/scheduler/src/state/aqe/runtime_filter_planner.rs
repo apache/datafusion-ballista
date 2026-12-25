@@ -71,18 +71,24 @@ impl RuntimeFilterPlanner {
     /// Independent shuffle consumers can be bound now: filtering either input
     /// is safe for the supported join types, even if the join later swaps.
     pub fn discover(&mut self, plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
+        // A reader below a finished exchange counts too: it runs again if it
+        // loses its output.
         let mut seen = HashSet::new();
         let mut shared = HashSet::new();
         plan.apply(|node| {
-            if let Some(exchange) = node.downcast_ref::<ExchangeExec>() {
-                if exchange.shuffle_created() {
-                    return Ok(TreeNodeRecursion::Jump);
-                }
-                if let Some(id) = exchange.stage_id()
-                    && !seen.insert(id)
-                {
-                    shared.insert(id);
-                }
+            if let Some(exchange) = node.downcast_ref::<ExchangeExec>()
+                && let Some(id) = exchange.stage_id()
+                && !seen.insert(id)
+            {
+                shared.insert(id);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        plan.apply(|node| {
+            if let Some(exchange) = node.downcast_ref::<ExchangeExec>()
+                && exchange.shuffle_created()
+            {
+                return Ok(TreeNodeRecursion::Jump);
             }
             let (left, right, on, kind, null_aware) = if let Some(join) =
                 node.downcast_ref::<HashJoinExec>()
@@ -431,12 +437,19 @@ mod tests {
             )
             .unwrap(),
         );
-        let mut filters = RuntimeFilterPlanner::default();
-        filters.discover(&join).unwrap();
-        assert!(filters.filters_shuffle_output(1));
-        let shared = UnionExec::try_new(vec![join, probe]).unwrap();
-        filters.discover(&shared).unwrap();
-        assert!(!filters.filters_shuffle_output(1));
+        // The other reader may also have finished, and run again later.
+        let finished = Arc::new(ExchangeExec::new(probe.clone(), None, 2));
+        finished.set_stage_id(2);
+        finished.resolve_shuffle_partitions(vec![]);
+        let readers: [Arc<dyn ExecutionPlan>; 2] = [probe, finished];
+        for reader in readers {
+            let mut filters = RuntimeFilterPlanner::default();
+            filters.discover(&join).unwrap();
+            assert!(filters.filters_shuffle_output(1));
+            let shared = UnionExec::try_new(vec![join.clone(), reader]).unwrap();
+            filters.discover(&shared).unwrap();
+            assert!(!filters.filters_shuffle_output(1));
+        }
     }
 
     #[test]

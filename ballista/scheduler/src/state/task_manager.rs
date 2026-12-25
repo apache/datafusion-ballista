@@ -456,11 +456,14 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         Ok(())
     }
 
-    /// What this scheduler adds to planning a job adaptively.
+    /// What this scheduler adds to planning a job adaptively and to recovering
+    /// it.
     fn scheduler_extensions(&self) -> SchedulerExtensions {
         SchedulerExtensions {
             physical_codec: self.codec.physical_extension_codec_arc(),
             adaptive_rules: self.adaptive_rules.clone(),
+            task_max_failures: self.task_max_failures,
+            stage_max_failures: self.stage_max_failures,
         }
     }
 
@@ -1964,6 +1967,70 @@ mod tests {
                 .any(|stage| matches!(stage, ExecutionStage::UnResolved(_))),
             "survivor job's second stage should roll back to unresolved"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn executor_lost_fails_adaptive_job_at_the_configured_limits() -> Result<()> {
+        // Each time, the second stage loses a task, and its input if it is on
+        // the same executor.
+        let task_limit = SchedulerConfig {
+            task_max_failures: 2,
+            stage_max_failures: 1,
+            ..Default::default()
+        };
+        let stage_limit = SchedulerConfig {
+            stage_max_failures: 2,
+            ..Default::default()
+        };
+        for (config, lose_input, expected) in [
+            (task_limit, false, "in Stage 1 failed 2 times"),
+            (stage_limit, true, "Stage 1 has failed 2 times"),
+        ] {
+            let manager = TestTaskManager::new(
+                Arc::new(BlockingJobState::new()),
+                BallistaCodec::default(),
+                "test-scheduler".to_string(),
+                "localhost:50050".to_string(),
+                Arc::new(config),
+            );
+            let session = SessionConfig::new_with_ballista()
+                .with_ballista_adaptive_query_planner(true)
+                .with_target_partitions(2);
+            let ctx = Arc::new(SessionContext::new_with_config(session));
+            let sql = "select a, count(*) from (values (1), (2)) as t (a) group by a";
+            let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+            let job_id = "adaptive-job".into();
+            manager.queue_job(&job_id, "", 0)?;
+            manager.submit_job(&job_id, "", ctx, &plan, 0, None).await?;
+            let graph = manager.get_active_execution_graph(&job_id).unwrap();
+
+            let mut failed_jobs = vec![];
+            for dead in ["executor-1", "executor-2"] {
+                assert!(failed_jobs.is_empty(), "{failed_jobs:?}");
+                let mut graph = graph.write().await;
+                let first = if lose_input { dead } else { "executor-3" };
+                if graph.completed_stages() == 0 {
+                    let executor = mock_executor(first.to_string());
+                    revive_graph_and_complete_next_stage_with_executor(
+                        graph.as_mut(),
+                        &executor,
+                    )?;
+                }
+                graph.revive();
+                while let Some(task) = graph.pop_next_task(dead)? {
+                    assert_eq!(task.key.stage_id, 1);
+                }
+                drop(graph);
+                failed_jobs = manager.executor_lost(dead).await?.failed_jobs;
+            }
+
+            let [(failed, reason, _)] = &failed_jobs[..] else {
+                panic!("{failed_jobs:?}");
+            };
+            assert_eq!(*failed, job_id);
+            assert!(reason.contains(expected), "{reason}");
+        }
         Ok(())
     }
 

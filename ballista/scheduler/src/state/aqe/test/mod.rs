@@ -40,12 +40,16 @@ mod plan_to_stages;
 /// Regression tests for range-repartition planning end-to-end
 /// through `AdaptivePlanner` (DER → routing park → filter injection).
 mod range_repartition;
+/// Results of jobs that lose shuffle output, with every task run for real
+mod recovery_results;
 /// A subplan read more than once runs its stage once
 mod reuse_exchange;
 /// Functional tests for the OptimizeSkewedJoinRule end-to-end through the planner
 mod skew_join_rule;
 /// Multi-pass coverage for staging a join's build side before deciding the join
 mod stage_build_side;
+/// Rerunning what a lost executor took with it, finished stages included
+mod stage_recovery;
 /// Failed stage transitions leave the stage in the graph
 mod stage_transitions;
 /// A table whose statistics are declared rather than measured

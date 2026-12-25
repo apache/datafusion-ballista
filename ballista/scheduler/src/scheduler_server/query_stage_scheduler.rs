@@ -996,9 +996,10 @@ mod tests {
     use ballista_core::serde::protobuf::{ExecutorRegistration, PollWorkParams};
 
     use futures::StreamExt;
+    use rstest::rstest;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use tonic::Request;
+    use tonic::{Code, Request};
 
     #[tokio::test]
     async fn test_pending_job_metric() -> Result<()> {
@@ -1292,6 +1293,44 @@ mod tests {
             test.job_status(&job_id).await?
         );
 
+        Ok(())
+    }
+
+    /// Tasks that never started on an executor have not failed there. Only a
+    /// launch that is too large counts, as it would fail on any executor.
+    #[rstest]
+    #[case::unreachable(Code::Unavailable, true)]
+    #[case::too_large(Code::OutOfRange, false)]
+    #[tokio::test]
+    async fn test_failed_launches_count_only_if_too_large(
+        #[case] code: Code,
+        #[case] succeeds: bool,
+    ) -> Result<()> {
+        let config = SchedulerConfig::default()
+            .with_scheduler_policy(TaskSchedulingPolicy::PushStaged);
+        let failing = config.task_max_failures + 1;
+        let metrics_collector = Arc::new(TestMetricsCollector::default());
+        let mut test =
+            SchedulerTest::new(config, metrics_collector, failing + 1, 1, None).await?;
+        test.set_adaptive_planner(true);
+        // These have more free vcores than the last executor, so the only task
+        // is launched on each of them first.
+        for executor in 0..failing {
+            let executor = format!("virtual-executor-{executor}");
+            test.lose_executor(&executor).await?;
+            test.register_executor(&executor, 2).await?;
+            test.make_launches_fail_with(&executor, code);
+        }
+
+        let plan = aggregation_logical_plan(1);
+        let job = tokio::time::timeout(Duration::from_secs(20), test.run("", &plan));
+        let (status, _) = job.await.expect("the job should end")?;
+        let status = status.status.unwrap();
+        assert_eq!(
+            matches!(status, job_status::Status::Successful(_)),
+            succeeds,
+            "{status:?}"
+        );
         Ok(())
     }
 

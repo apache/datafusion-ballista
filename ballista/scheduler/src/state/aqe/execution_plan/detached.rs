@@ -23,7 +23,7 @@ use ballista_core::serde::scheduler::PartitionLocation;
 use datafusion::common::ColumnStatistics;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::Result;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{ExecutionPlan, Statistics};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -83,6 +83,7 @@ pub(crate) struct DetachedState {
     pub(super) final_flags: SlotCopies<AtomicBool>,
     pub(super) shuffle_partitions: SlotCopies<Mutex<Option<Vec<Vec<PartitionLocation>>>>>,
     pub(super) column_statistics: SlotCopies<Mutex<Option<Vec<ColumnStatistics>>>>,
+    pub(super) first_statistics: SlotCopies<Mutex<Option<Arc<Statistics>>>>,
     pub(super) coalesce: SlotCopies<Mutex<Option<Arc<CoalescePlan>>>>,
     pub(super) skew_join: SlotCopies<Mutex<Option<Arc<SkewJoinPlan>>>>,
     pub(super) range_repartition_routing:

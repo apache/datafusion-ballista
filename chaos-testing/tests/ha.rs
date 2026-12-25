@@ -575,11 +575,13 @@ async fn scheduler_finishes_its_running_job_before_exiting() {
 /// the kill of a map-side executor lands once some of them have pushed output
 /// to the sorted merge. The rest fail to fetch, the stage re-runs every task,
 /// and the merge must not read the earlier attempt's output as well. As in
-/// Scenario E, a 60s executor timeout makes the loss a fetch failure. Static
-/// planner only: the adaptive graph fails such a job instead of re-running it.
+/// Scenario E, a 60s executor timeout makes the loss a fetch failure.
+#[rstest]
+#[case::aqe_off(false)]
+#[case::aqe_on(true)]
 #[tokio::test]
-async fn stage_losing_input_after_partial_success_is_recovered() {
-    let mut run = ChaosRun::start_with(false, 2, 60).await;
+async fn stage_losing_input_after_partial_success_is_recovered(#[case] aqe: bool) {
+    let mut run = ChaosRun::start_with(aqe, 2, 60).await;
     let expected = run.local_sql(Fixture::partial_reduce_query()).await;
     run.sql("SET datafusion.execution.target_partitions = 16")
         .await
@@ -591,15 +593,17 @@ async fn stage_losing_input_after_partial_success_is_recovered() {
         async move { ctx.sql(&sql).await?.collect().await }
     });
 
-    // Static planning: stage 1 is the partial aggregate, stage 2 the final one.
+    // The first stage is the partial aggregate, the second the final one. AQE
+    // numbers stages from 0, static planning from 1.
+    let (partial_stage_id, final_stage_id) = if aqe { (0, 1) } else { (1, 2) };
     let job_id = run.cluster.running_job_id().await.expect("job must appear");
     run.cluster
-        .await_stage_task_successful(&job_id, 2)
+        .await_stage_task_successful(&job_id, final_stage_id)
         .await
         .expect("a final-aggregate task must succeed before the kill");
     let victim = run
         .cluster
-        .executor_with_shuffle_output(&job_id, 1)
+        .executor_with_shuffle_output(&job_id, partial_stage_id)
         .expect("an executor must hold map output");
     run.cluster.kill_executor(victim).expect("kill executor");
 
@@ -626,8 +630,8 @@ async fn stage_losing_input_after_partial_success_is_recovered() {
 /// stage reading it starts, with a 60s executor timeout so the scheduler still
 /// lists the dead executor: the query hits the cache, and its read must fail.
 /// Under the static planner the job rebuilds the cache and returns the
-/// baseline result. The adaptive planner cannot resume a rolled-back stage, so
-/// there the query must fail with a clear error instead of hanging, and the
+/// baseline result. The adaptive planner cannot wait for a cache to be rebuilt,
+/// so there the query must fail with a clear error instead of hanging, and the
 /// next query rebuilds the cache and returns the baseline result.
 #[rstest]
 #[case::aqe_off(false)]
