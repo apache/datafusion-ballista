@@ -39,7 +39,9 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion::physical_plan::StatisticsArgs;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
+use datafusion::physical_plan::joins::{
+    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
+};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -749,7 +751,9 @@ fn can_stay_inline(plan: &Arc<dyn ExecutionPlan>) -> bool {
     !holds_a_broadcast(plan) && branch_splits(plan)
 }
 
-/// Whether `plan` contains a broadcast input or a `CollectLeft` join.
+/// Whether `plan` contains a broadcast input, a `CollectLeft` join, or a
+/// nested-loop or cross join, whose sides `JoinSelection` can swap after stage
+/// planning.
 ///
 /// Asking the rewriter alone is not enough here. A `CollectLeft` join's build
 /// and probe sides can still be swapped after stage planning — `JoinSelection`
@@ -758,7 +762,10 @@ fn can_stay_inline(plan: &Arc<dyn ExecutionPlan>) -> bool {
 /// input), while a broadcast input is never pruned at all. So a branch that
 /// looks restrictable now can stop being restrictable by the time the task is
 /// built, which is exactly the case that left TPC-DS q5's catalog branch
-/// running in every task.
+/// running in every task. `JoinSelection` can also swap a nested-loop or cross
+/// join whose right side has one partition, taking the `CoalescePartitionsExec`
+/// over its left side to the right, where it keeps one partition however the
+/// task is restricted (#2958).
 ///
 /// Treat any such branch as needing its own stage. The cost is one extra
 /// stage; the alternative is a silently inflated result.
@@ -768,7 +775,9 @@ fn holds_a_broadcast(plan: &Arc<dyn ExecutionPlan>) -> bool {
         .is_some_and(|u| u.broadcast)
         || plan
             .downcast_ref::<HashJoinExec>()
-            .is_some_and(|j| *j.partition_mode() == PartitionMode::CollectLeft);
+            .is_some_and(|j| *j.partition_mode() == PartitionMode::CollectLeft)
+        || plan.is::<NestedLoopJoinExec>()
+        || plan.is::<CrossJoinExec>();
     here || plan.children().iter().any(|c| holds_a_broadcast(c))
 }
 
@@ -980,7 +989,10 @@ mod test {
 
     use datafusion::physical_plan::filter::FilterExec;
 
-    use datafusion::physical_plan::joins::HashJoinExec;
+    use datafusion::common::JoinType;
+    use datafusion::physical_plan::joins::{
+        CrossJoinExec, HashJoinExec, NestedLoopJoinExec,
+    };
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -1141,6 +1153,33 @@ mod test {
             holds_a_broadcast(&buried),
             "the guard must search the branch, not just its root"
         );
+    }
+
+    /// A nested-loop join needs its own stage whatever its sides. This one has
+    /// the shape `JoinSelection` can swap: a one-partition right side.
+    #[test]
+    fn nested_loop_join_branch_needs_its_own_stage() -> Result<(), BallistaError> {
+        let join: Arc<dyn ExecutionPlan> = Arc::new(NestedLoopJoinExec::try_new(
+            Arc::new(CoalescePartitionsExec::new(scan_with_file_groups(3))),
+            scan_with_file_groups(1),
+            None,
+            &JoinType::Inner,
+            None,
+        )?);
+        assert!(holds_a_broadcast(&join));
+        assert!(!can_stay_inline(&join));
+        Ok(())
+    }
+
+    /// So does a cross join, built here in the same swappable shape.
+    #[test]
+    fn cross_join_branch_needs_its_own_stage() {
+        let join: Arc<dyn ExecutionPlan> = Arc::new(CrossJoinExec::new(
+            Arc::new(CoalescePartitionsExec::new(scan_with_file_groups(3))),
+            scan_with_file_groups(1),
+        ));
+        assert!(holds_a_broadcast(&join));
+        assert!(!can_stay_inline(&join));
     }
 
     macro_rules! downcast_exec {

@@ -92,6 +92,15 @@ mod split_union {
         // too.
         "SELECT column1 AS id FROM (VALUES (10), (11)) WHERE column1 > 10 \
          UNION ALL SELECT id FROM test",
+        // A nested-loop join, whose sides can be swapped once its stage is
+        // resolved, moving the collapse of its build side to its probe side.
+        "SELECT a.o_id FROM orders a LEFT JOIN orders b \
+           ON b.o_id < a.o_id AND b.o_id < 2 WHERE a.o_id < 3 \
+         UNION ALL SELECT o_id FROM orders WHERE o_id < 3",
+        // A cross join, which swaps the same way when its right side, here
+        // the one-file `test`, has one partition.
+        "SELECT a.o_id FROM orders a CROSS JOIN test t WHERE a.o_id < 300 \
+         UNION ALL SELECT o_id FROM orders WHERE o_id < 3",
     ];
 
     async fn register(ctx: &SessionContext, dir: &Path) {
