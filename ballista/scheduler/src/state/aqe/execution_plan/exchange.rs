@@ -564,9 +564,15 @@ impl ExecutionPlan for ExchangeExec {
         }
     }
 
-    /// An exchange that keeps its input's partitioning also keeps its order, so
-    /// require the order the input has. Otherwise `EnsureRequirements` moves a
-    /// sort on an expression above the exchange on every replan.
+    /// An exchange that keeps its input's partitioning also keeps its order, and
+    /// consumers such as `SortPreservingMergeExec` rely on that, so require the
+    /// order the input has.
+    ///
+    /// Without it `EnsureRequirements` treats a sort below the exchange as
+    /// redundant on every replan and moves it above, although the stage may have
+    /// already run with it. It pushes the sort back only when all of its keys are
+    /// plain columns. For an expression such as `ORDER BY a + 1` the sort would
+    /// stay above, get an exchange of its own, and replanning would never finish.
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
         let ordering = match self.partitioning {
             None if !self.broadcast => self.input.output_ordering(),

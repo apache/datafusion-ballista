@@ -66,7 +66,8 @@ mod coalesce {
         // A union sorted only because the sort key is a constant in each
         // branch: the final merge reads the branches' partitions unsorted.
         "select k from t1 where k = 2 union all select k from t1 where k = 1 order by k",
-        // Sorts on expressions over aggregates after adaptive replanning.
+        // Sorts on an expression over an aggregate. The sort's stage must keep
+        // its sort when the plan is optimized again after it ran.
         "select k, sum(v) as s from t1 group by k order by -sum(v), k",
         "select k, sum(v) as s from t1 group by k order by s + 1, k",
     ];
