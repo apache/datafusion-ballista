@@ -21,7 +21,7 @@ use ballista_core::execution_plans::{
 };
 use ballista_core::serde::scheduler::PartitionLocation;
 use datafusion::common::{ColumnStatistics, ScalarValue};
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::{OrderingRequirements, PhysicalExpr};
 use datafusion::physical_plan::Statistics;
 use datafusion::{
     common::tree_node::TreeNodeRecursion,
@@ -562,6 +562,17 @@ impl ExecutionPlan for ExchangeExec {
             Some(_) => vec![false; self.children().len()],
             None => vec![true; self.children().len()],
         }
+    }
+
+    /// An exchange that keeps its input's partitioning also keeps its order, so
+    /// require the order the input has. Otherwise `EnsureRequirements` moves a
+    /// sort on an expression above the exchange on every replan.
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        let ordering = match self.partitioning {
+            None if !self.broadcast => self.input.output_ordering(),
+            _ => None,
+        };
+        vec![ordering.cloned().map(OrderingRequirements::from)]
     }
 
     fn with_new_children(

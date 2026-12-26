@@ -595,96 +595,94 @@ async fn should_coalesce_the_readers_of_a_shared_stage() -> datafusion::error::R
     Ok(())
 }
 
-/// Expression-based ORDER BY after aggregation must not cause AQE
-/// to repeatedly recreate stages when an upstream shuffle completes.
-#[tokio::test]
-async fn should_replan_aggregate_with_expression_order_by()
--> datafusion::error::Result<()> {
-    for (query, expected_sort) in [
-        (
-            "SELECT k, sum(v) AS s FROM t GROUP BY k ORDER BY -sum(v)",
-            "SortPreservingMergeExec: [(- s@1) ASC NULLS LAST]",
-        ),
-        (
-            "SELECT k, sum(v) AS s FROM t GROUP BY k ORDER BY s + 1",
-            "SortPreservingMergeExec: [s@1 + 1 ASC NULLS LAST]",
-        ),
-    ] {
-        let ctx = coalesce_context(8, true);
+/// Runs every stage of an aggregate query over a two-partition table to
+/// completion, failing if AQE keeps creating new stages.
+async fn run_aggregate_to_completion(
+    query: &str,
+) -> datafusion::error::Result<AdaptivePlanner> {
+    let ctx = coalesce_context(8, true);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 1, 2])),
+            Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+        ],
+    )?;
+    let table = MemTable::try_new(schema, vec![vec![batch.clone()], vec![batch]])?;
+    ctx.register_table("t", Arc::new(table))?;
 
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("k", DataType::Int32, false),
-            Field::new("v", DataType::Int64, false),
-        ]));
-
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int32Array::from(vec![1, 2, 1, 2])),
-                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
-            ],
-        )?;
-
-        let table = MemTable::try_new(schema, vec![vec![batch.clone()], vec![batch]])?;
-        ctx.register_table("t", Arc::new(table))?;
-
-        let mut planner = AdaptivePlanner::from_physical_sql(&ctx, query).await?;
-
-        let mut completed_stages = 0;
-
-        while let Some(mut stages) = planner.runnable_stages()? {
-            stages.sort_by_key(|stage| stage.plan.stage_id());
-
-            for stage in stages {
-                let stage_id = stage.plan.stage_id();
-                let output_count = stage
-                    .plan
-                    .shuffle_output_partitioning()
-                    .map(|partitioning| partitioning.partition_count())
-                    .unwrap_or_else(|| stage.plan.input_partition_count());
-
-                assert!(
-                    completed_stages < 20,
-                    "AQE created too many stages for {query}"
-                );
-
-                planner.finalise_stage_internal(
-                    stage_id,
-                    partitions_with_byte_sizes(&vec![64; output_count]),
-                )?;
-
-                completed_stages += 1;
-            }
+    let mut planner = AdaptivePlanner::from_physical_sql(&ctx, query).await?;
+    let mut completed_stages = 0;
+    while let Some(mut stages) = planner.runnable_stages()? {
+        stages.sort_by_key(|stage| stage.plan.stage_id());
+        for stage in stages {
+            let output_count = stage
+                .plan
+                .shuffle_output_partitioning()
+                .map(|partitioning| partitioning.partition_count())
+                .unwrap_or_else(|| stage.plan.input_partition_count());
+            assert!(
+                completed_stages < 20,
+                "AQE created too many stages for {query}"
+            );
+            planner.finalise_stage_internal(
+                stage.plan.stage_id(),
+                partitions_with_byte_sizes(&vec![64; output_count]),
+            )?;
+            completed_stages += 1;
         }
-
-        let final_plan = datafusion::physical_plan::displayable(planner.current_plan())
-            .indent(true)
-            .to_string();
-
-        assert!(
-            final_plan.contains("is_final=true"),
-            "expected a final adaptive plan for {query}:\n{final_plan}"
-        );
-        assert!(
-            final_plan.contains(expected_sort),
-            "expected sort expression `{expected_sort}` in final plan for {query}:\n{final_plan}"
-        );
-        assert_eq!(
-            final_plan.matches("ExchangeExec:").count(),
-            1,
-            "expected exactly one exchange in final plan for {query}:\n{final_plan}"
-        );
-        assert!(
-            final_plan.contains("AggregateExec: mode=FinalPartitioned"),
-            "expected final aggregate in plan for {query}:\n{final_plan}"
-        );
-        assert!(
-            final_plan.contains("AggregateExec: mode=Partial"),
-            "expected partial aggregate in plan for {query}:\n{final_plan}"
-        );
-
-        assert!(completed_stages > 0, "expected stages for: {query}");
     }
+    Ok(planner)
+}
+
+/// Expression-based ORDER BY after aggregation must not keep adding stages.
+#[tokio::test]
+async fn should_replan_aggregate_ordered_by_negated_aggregate()
+-> datafusion::error::Result<()> {
+    let planner = run_aggregate_to_completion(
+        "SELECT k, sum(v) AS s FROM t GROUP BY k ORDER BY -sum(v)",
+    )
+    .await?;
+
+    assert_plan!(planner.current_plan(),  @ r"
+    AdaptiveDatafusionExec: is_final=true, plan_id=1, stage_id=2, stage_resolved=true
+      SortPreservingMergeExec: [(- s@1) ASC NULLS LAST]
+        ExchangeExec: partitioning=None, plan_id=2, stage_id=1, stage_resolved=true
+          SortExec: expr=[(- s@1) ASC NULLS LAST], preserve_partitioning=[true]
+            ProjectionExec: expr=[k@0 as k, sum(t.v)@1 as s]
+              AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(t.v)]
+                ExchangeExec: partitioning=Hash([k@0], 8), plan_id=0, stage_id=0, stage_resolved=true, coalesce=3 of 8
+                  AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(t.v)]
+                    DataSourceExec: partitions=2, partition_sizes=[1, 1]
+    ");
+
+    Ok(())
+}
+
+/// Same, with the sort expression built on the alias.
+#[tokio::test]
+async fn should_replan_aggregate_ordered_by_alias_expression()
+-> datafusion::error::Result<()> {
+    let planner = run_aggregate_to_completion(
+        "SELECT k, sum(v) AS s FROM t GROUP BY k ORDER BY s + 1",
+    )
+    .await?;
+
+    assert_plan!(planner.current_plan(),  @ r"
+    AdaptiveDatafusionExec: is_final=true, plan_id=1, stage_id=2, stage_resolved=true
+      SortPreservingMergeExec: [s@1 + 1 ASC NULLS LAST]
+        ExchangeExec: partitioning=None, plan_id=2, stage_id=1, stage_resolved=true
+          SortExec: expr=[s@1 + 1 ASC NULLS LAST], preserve_partitioning=[true]
+            ProjectionExec: expr=[k@0 as k, sum(t.v)@1 as s]
+              AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(t.v)]
+                ExchangeExec: partitioning=Hash([k@0], 8), plan_id=0, stage_id=0, stage_resolved=true, coalesce=3 of 8
+                  AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(t.v)]
+                    DataSourceExec: partitions=2, partition_sizes=[1, 1]
+    ");
 
     Ok(())
 }
