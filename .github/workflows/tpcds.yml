@@ -45,7 +45,7 @@ jobs:
       matrix:
         include:
           - label: "1 partition per task"
-            task_args: ""
+            task_args: "-c ballista.scheduler.max_partitions_per_task=1"
             slug: "mpt1"
           # 4 rather than a larger cap because the scheduler clamps the slice to
           # the executor's free vcores (`budget.vcores.min(cap)`), and the
