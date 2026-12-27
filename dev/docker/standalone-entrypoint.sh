@@ -35,7 +35,7 @@ stop() {
 }
 
 echo "Starting scheduler"
-/root/ballista-scheduler &
+/root/ballista-scheduler "$@" &
 scheduler=$!
 trap stop TERM INT
 

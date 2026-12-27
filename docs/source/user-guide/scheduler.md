@@ -100,6 +100,22 @@ The scheduler also provides a REST API that allows jobs to be monitored.
 > These endpoints require the scheduler's `rest-api` feature, which is enabled by default. Start the
 > scheduler with `--disable-rest-api` to turn them off at runtime.
 
+The API has no authentication, and it can cancel jobs. It is therefore served on its own address,
+which only the scheduler's own machine can reach by default, and not on the port that executors and
+clients connect to:
+
+| Option                 | Description                                                                          |
+| ---------------------- | ------------------------------------------------------------------------------------ |
+| `--rest-api-bind-host` | Host name or IP address to serve the REST API on. The default is `127.0.0.1`.        |
+| `--rest-api-port`      | Port to serve the REST API on. The default is `50080`. Each scheduler needs its own. |
+
+To reach the API from other machines, bind it to an address they can reach, and use a firewall or a
+network policy to let in only the ones you trust:
+
+```bash
+ballista-scheduler --rest-api-bind-host 0.0.0.0
+```
+
 | API                                    | Method | Description                                                       |
 | -------------------------------------- | ------ | ----------------------------------------------------------------- |
 | /api/openapi.json                      | GET    | Return OpenAPI v3 specification document for the REST API.        |
@@ -117,7 +133,7 @@ The scheduler also provides a REST API that allows jobs to be monitored.
 | /api/job/{job_id}/stage/{stage_id}/dot | GET    | Produces stage plan in DOT (graphviz) format                      |
 | /api/metrics                           | GET    | Return current scheduler metric set                               |
 
-Two probe endpoints are always mounted, whether or not the `rest-api` feature is enabled:
+Two probe endpoints are always served on the scheduler's gRPC port (`--bind-port`), whether or not the `rest-api` feature is enabled:
 
 | API      | Method | Description                                                                                                                         |
 | -------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------- |
@@ -134,7 +150,7 @@ When the Scheduler is built with the `rest-api` feature, several command-line op
 | `--cors-allowed-origins` | Comma-separated list of allowed CORS origins. By default, `http://localhost:8080` and `https://nightlies.apache.org` are allowed. |
 | `--cors-allowed-methods` | Comma-separated list of allowed CORS methods. By default, `GET`, `PATCH`, and `OPTIONS` are allowed.                              |
 
-For example, to expose the Web TUI redirect at `http://localhost:50050/tui`:
+For example, to expose the Web TUI redirect at `http://localhost:50080/tui`:
 
 ```bash
 ballista-scheduler --web-tui-route /tui

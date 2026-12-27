@@ -20,9 +20,11 @@ services:
     build:
       dockerfile: dev/docker/ballista-scheduler.Dockerfile
       context: .
-    command: "--bind-host 0.0.0.0 --external-host ballista-scheduler"
+    command: "--bind-host 0.0.0.0 --external-host ballista-scheduler --rest-api-bind-host 0.0.0.0"
     ports:
       - "50050:50050"
+      # The REST API has no authentication, so publish it to this machine only.
+      - "127.0.0.1:50080:50080"
     environment:
       - RUST_LOG=ballista=info
     volumes:

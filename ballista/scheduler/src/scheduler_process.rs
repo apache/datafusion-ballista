@@ -38,6 +38,7 @@ use ballista_core::serde::protobuf::scheduler_grpc_server::SchedulerGrpcServer;
 use ballista_core::serde::{
     BallistaCodec, BallistaLogicalExtensionCodec, BallistaPhysicalExtensionCodec,
 };
+use ballista_core::shutdown::Shutdown;
 use ballista_core::utils::{serve_until_shutdown, tcp_keepalive, wait_until_idle};
 use datafusion::DATAFUSION_VERSION;
 use datafusion_proto::logical_plan::AsLogicalPlan;
@@ -113,7 +114,8 @@ fn with_version_headers(router: axum::Router) -> axum::Router {
         ))
 }
 
-/// Exposes scheduler grpc service on `address`.
+/// Exposes scheduler grpc service on `address`, and the REST API on its own
+/// address, see [`start_grpc_service_with_listener`].
 pub async fn start_grpc_service<
     T: 'static + AsLogicalPlan,
     U: 'static + AsExecutionPlan,
@@ -133,6 +135,11 @@ pub async fn start_grpc_service<
 /// Use this when the caller needs the bound address before the service starts,
 /// such as binding port 0 in tests, or when the listener comes from a socket
 /// activation mechanism.
+///
+/// The REST API is served separately, on
+/// [`SchedulerConfig::rest_api_bind_host`] and
+/// [`SchedulerConfig::rest_api_port`], unless
+/// [`SchedulerConfig::disable_rest_api`] is set or the `rest-api` feature is off.
 pub async fn start_grpc_service_with_listener<
     T: 'static + AsLogicalPlan,
     U: 'static + AsExecutionPlan,
@@ -140,7 +147,56 @@ pub async fn start_grpc_service_with_listener<
     listener: tokio::net::TcpListener,
     scheduler: SchedulerServer<T, U>,
 ) -> ballista_core::error::Result<()> {
-    let mut shutdown = scheduler.subscribe_for_shutdown();
+    #[cfg(feature = "rest-api")]
+    let rest_api = bind_rest_api(&scheduler.state.config)
+        .await?
+        .map(|listener| (listener, get_routes(Arc::new(scheduler.clone()))));
+    #[cfg(not(feature = "rest-api"))]
+    let rest_api = None;
+
+    serve(listener, rest_api, scheduler).await
+}
+
+/// Binds the REST API's own address, or returns `None` if the API is disabled.
+#[cfg(feature = "rest-api")]
+async fn bind_rest_api(
+    config: &SchedulerConfig,
+) -> ballista_core::error::Result<Option<tokio::net::TcpListener>> {
+    if config.disable_rest_api {
+        return Ok(None);
+    }
+    let (host, port) = (config.rest_api_bind_host.as_str(), config.rest_api_port);
+    let bind = async {
+        let listener = tokio::net::TcpListener::bind((host, port)).await?;
+        let address = listener.local_addr()?;
+        Ok::<_, std::io::Error>((listener, address))
+    };
+    let (listener, address) = bind.await.map_err(|e| {
+        BallistaError::Configuration(format!(
+            "Failed to serve the REST API on {host}:{port}: {e}. Change \
+             --rest-api-bind-host or --rest-api-port, or pass --disable-rest-api"
+        ))
+    })?;
+
+    info!("REST API listening on {address:?}");
+    if !address.ip().is_loopback() {
+        warn!(
+            "The REST API has no authentication: anyone who can reach {address:?} can \
+             list and cancel jobs. Restrict network access to it."
+        );
+    }
+    Ok(Some(listener))
+}
+
+/// Serves the gRPC services and health probes on `listener`, and `rest_api`, if
+/// given, on its own listener, until the scheduler shuts down.
+async fn serve<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan>(
+    listener: tokio::net::TcpListener,
+    rest_api: Option<(tokio::net::TcpListener, axum::Router)>,
+    scheduler: SchedulerServer<T, U>,
+) -> ballista_core::error::Result<()> {
+    let grpc_shutdown = scheduler.subscribe_for_shutdown();
+    let rest_api_shutdown = scheduler.subscribe_for_shutdown();
     let config = scheduler.state.config.clone();
     let scheduler_grpc_server = SchedulerGrpcServer::new(scheduler.clone())
         .max_encoding_message_size(config.grpc_server_max_encoding_message_size as usize)
@@ -201,37 +257,51 @@ pub async fn start_grpc_service_with_listener<
 
     let tonic = tonic_builder.routes().into_axum_router();
 
-    // registering default handler for unmatched requests
-    let tonic =
-        tonic.fallback(|| async { SchedulerErrorResponse::new(StatusCode::NOT_FOUND) });
-
-    let health = health_routes(scheduler.clone());
-
-    #[cfg(feature = "rest-api")]
-    let merged = if config.disable_rest_api {
-        tonic
-            .merge(route_disabled(
-                "REST API has been disabled at startup".to_string(),
-            ))
-            .merge(health)
+    // Tells clients of the REST API why it isn't here.
+    let no_rest_api = if cfg!(not(feature = "rest-api")) {
+        "REST API has been disabled at compile time"
+    } else if rest_api.is_none() {
+        "REST API has been disabled at startup"
     } else {
-        let axum = get_routes(scheduler);
-        axum.merge(tonic).merge(health)
+        "REST API is not served on this port, see the scheduler's \
+         --rest-api-bind-host and --rest-api-port options"
     };
 
-    #[cfg(not(feature = "rest-api"))]
-    let merged = tonic
-        .merge(route_disabled(
-            "REST API has been disabled at compile time".to_string(),
-        ))
-        .merge(health);
-
-    let final_route =
-        with_version_headers(merged).into_make_service_with_connect_info::<SocketAddr>();
+    let health = health_routes(scheduler);
+    let grpc = tonic
+        .merge(route_disabled(no_rest_api.to_string()))
+        .merge(health.clone());
 
     let keepalive = tcp_keepalive(config.grpc_server_tcp_keepalive_seconds);
+    let grpc = serve_routes(listener, grpc, keepalive, grpc_shutdown);
+    let rest_api = async {
+        match rest_api {
+            // The API's OpenAPI document lists the probes, so serve them here too.
+            Some((listener, routes)) => {
+                let routes = routes.merge(health);
+                serve_routes(listener, routes, keepalive, rest_api_shutdown).await
+            }
+            None => Ok(()),
+        }
+    };
+    tokio::try_join!(grpc, rest_api).map(|_| ())
+}
+
+/// Serves `routes` on `listener` until `shutdown`, then drains the connections.
+async fn serve_routes(
+    listener: tokio::net::TcpListener,
+    routes: axum::Router,
+    keepalive: Option<Duration>,
+    mut shutdown: Shutdown,
+) -> ballista_core::error::Result<()> {
+    // registering default handler for unmatched requests
+    let routes =
+        routes.fallback(|| async { SchedulerErrorResponse::new(StatusCode::NOT_FOUND) });
+    let routes =
+        with_version_headers(routes).into_make_service_with_connect_info::<SocketAddr>();
+
     let listener = listener.tap_io(move |tcp| configure_connection(tcp, keepalive));
-    axum::serve(listener, final_route)
+    axum::serve(listener, routes)
         .with_graceful_shutdown(async move { shutdown.recv().await })
         .await
         .map_err(BallistaError::from)
@@ -327,7 +397,6 @@ pub async fn start_server_with_shutdown<Signal: Future>(
 mod tests {
     use super::*;
     use axum::routing::get;
-    use ballista_core::shutdown::Shutdown;
     use std::sync::Mutex;
     use tokio::io::AsyncWriteExt;
     use tokio::sync::{broadcast, oneshot};
@@ -380,6 +449,117 @@ mod tests {
             response.headers().get("x-powered-by").unwrap(),
             &format!("datafusion/{DATAFUSION_VERSION}")[..],
         );
+    }
+
+    /// Sends one HTTP/1.1 request and returns the raw response.
+    #[cfg(feature = "rest-api")]
+    async fn send(address: SocketAddr, method: &str, path: &str) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    /// Starts a scheduler serving gRPC and the REST API on ports of their own.
+    /// Returns it with both addresses and the task that serves them.
+    #[cfg(feature = "rest-api")]
+    async fn start_with_rest_api() -> (
+        SchedulerServer<LogicalPlanNode, PhysicalPlanNode>,
+        [SocketAddr; 2],
+        tokio::task::JoinHandle<ballista_core::error::Result<()>>,
+    ) {
+        use crate::test_utils::{test_cluster_context, test_scheduler_server};
+
+        let config = SchedulerConfig {
+            rest_api_port: 0,
+            ..Default::default()
+        };
+        let rest_api = bind_rest_api(&config).await.unwrap().unwrap();
+        let grpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addresses = [grpc.local_addr().unwrap(), rest_api.local_addr().unwrap()];
+        let scheduler = test_scheduler_server(test_cluster_context(), config)
+            .await
+            .unwrap();
+        let routes = get_routes(Arc::new(scheduler.clone()));
+        let server =
+            tokio::spawn(serve(grpc, Some((rest_api, routes)), scheduler.clone()));
+        (scheduler, addresses, server)
+    }
+
+    /// Executors need the gRPC port, so it is usually open to the whole cluster.
+    /// The REST API has no authentication and can cancel jobs.
+    #[cfg(feature = "rest-api")]
+    #[tokio::test]
+    async fn grpc_port_does_not_serve_the_rest_api() {
+        let (_scheduler, [grpc, rest_api], _server) = start_with_rest_api().await;
+
+        for (method, path) in [("GET", "/api/jobs"), ("PATCH", "/api/job/some-job")] {
+            let response = send(grpc, method, path).await;
+            assert!(
+                response.starts_with("HTTP/1.1 404")
+                    && response.contains("not served on this port"),
+                "{method} {path}: {response}"
+            );
+        }
+
+        let response = send(rest_api, "GET", "/api/jobs").await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        // Kubernetes probes keep using the gRPC port.
+        for address in [grpc, rest_api] {
+            let response = send(address, "GET", "/healthz").await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
+    }
+
+    #[cfg(feature = "rest-api")]
+    #[tokio::test]
+    async fn shutdown_stops_both_listeners() {
+        let (scheduler, addresses, server) = start_with_rest_api().await;
+        for address in addresses {
+            send(address, "GET", "/healthz").await;
+        }
+
+        scheduler.trigger_shutdown();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("both servers should stop")
+            .unwrap()
+            .unwrap();
+        for address in addresses {
+            // Binding again works only once the server has let go of the port.
+            tokio::net::TcpListener::bind(address).await.unwrap();
+        }
+    }
+
+    #[cfg(feature = "rest-api")]
+    #[tokio::test]
+    async fn disabled_rest_api_binds_nothing() {
+        let config = SchedulerConfig {
+            disable_rest_api: true,
+            ..Default::default()
+        };
+        assert!(bind_rest_api(&config).await.unwrap().is_none());
+    }
+
+    /// Two schedulers on one machine can't share the default port, so the error
+    /// has to say what to change.
+    #[cfg(feature = "rest-api")]
+    #[tokio::test]
+    async fn rest_api_port_in_use_names_the_options_to_change() {
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = SchedulerConfig {
+            rest_api_port: taken.local_addr().unwrap().port(),
+            ..Default::default()
+        };
+        let error = bind_rest_api(&config).await.unwrap_err().to_string();
+        assert!(error.contains("--rest-api-port"), "{error}");
+        assert!(error.contains("--disable-rest-api"), "{error}");
     }
 
     /// A one-shot [`axum::serve::Listener`] backed by an in-memory duplex

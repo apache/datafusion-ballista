@@ -58,7 +58,7 @@ data_reload_interval_ms: 2000
 repaint_interval_ms: 50
 
 scheduler:
-    url: "http://localhost:50050"
+    url: "http://localhost:50080"
 
 http:
     timeout: 2000
@@ -92,7 +92,7 @@ impl Settings {
                         .required(false),
                 )
                 // Add in settings from the environment (with a prefix of `BALLISTA`.)
-                // E.g. `BALLISTA__SCHEDULER__URL=http://localhost:50051 ballista_cli`
+                // E.g. `BALLISTA__SCHEDULER__URL=http://localhost:50081 ballista_cli`
                 // would set the scheduler url key
                 .add_source(Environment::with_prefix("BALLISTA").separator("__"))
         };
@@ -114,7 +114,7 @@ mod web {
         pub(super) fn parse() -> File<FileSourceString, FileFormat> {
             let mut data_reload_interval_ms = 2000;
             let mut repaint_interval_ms = 50;
-            let mut scheduler_url = String::from("http://localhost:50050");
+            let mut scheduler_url = String::from("http://localhost:50080");
             let mut http_timeout_ms = 2000;
             let mut theme_name = String::from("dark");
             let mut theme_app_background_bg = String::from("black");

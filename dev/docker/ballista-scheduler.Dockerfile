@@ -41,5 +41,8 @@ COPY target/${RELEASE_FLAG}/ballista-scheduler /root/ballista-scheduler
 # Expose Ballista Scheduler gRPC port
 EXPOSE 50050
 
+# Ballista Scheduler REST API, reachable only with --rest-api-bind-host 0.0.0.0
+EXPOSE 50080
+
 COPY dev/docker/scheduler-entrypoint.sh /root/scheduler-entrypoint.sh
 ENTRYPOINT ["/root/scheduler-entrypoint.sh"]

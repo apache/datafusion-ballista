@@ -39,6 +39,9 @@ RUN chmod a+x /root/ballista-scheduler && \
 # Expose Ballista Scheduler gRPC port
 EXPOSE 50050
 
+# Ballista Scheduler REST API, reachable only with --rest-api-bind-host 0.0.0.0
+EXPOSE 50080
+
 # Expose Ballista Executor gRPC port
 EXPOSE 50051
 

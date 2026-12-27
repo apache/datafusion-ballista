@@ -59,6 +59,11 @@ async fn start_cluster() -> Result<String> {
     let config = SchedulerConfig::default()
         .with_scheduler_policy(TaskSchedulingPolicy::PullStaged)
         .with_flight_sql(true);
+    #[cfg(feature = "rest-api")]
+    let config = SchedulerConfig {
+        disable_rest_api: true,
+        ..config
+    };
 
     let cluster = BallistaCluster::new_memory(
         "localhost:50050",
@@ -105,6 +110,11 @@ async fn start_pipelined_cluster() -> Result<String> {
     let config = SchedulerConfig::default()
         .with_scheduler_policy(TaskSchedulingPolicy::PushStaged)
         .with_flight_sql(true);
+    #[cfg(feature = "rest-api")]
+    let config = SchedulerConfig {
+        disable_rest_api: true,
+        ..config
+    };
 
     // Bound before the scheduler is built, because push-staged executors
     // report task status to the address the scheduler gives as its own.
