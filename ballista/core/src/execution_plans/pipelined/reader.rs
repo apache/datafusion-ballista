@@ -162,6 +162,7 @@ impl PipelinedShuffleReaderExec {
             Partitioning::Hash(exprs, _) => {
                 Partitioning::Hash(exprs.clone(), selected.len())
             }
+            Partitioning::Custom(layout) => layout.select_partitions(partitions)?,
             Partitioning::RoundRobinBatch(_) => {
                 Partitioning::RoundRobinBatch(selected.len())
             }
