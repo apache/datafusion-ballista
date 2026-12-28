@@ -58,7 +58,10 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::{convert::TryInto, io::Cursor};
 
-use crate::execution_plans::runtime_filter::RuntimeFilterBloomExpr;
+use crate::execution_plans::runtime_filter::{
+    PendingFilterKind, PendingRuntimeFilterExpr, RuntimeFilterBloomExpr,
+    RuntimeFilterSource,
+};
 use crate::execution_plans::sort_shuffle::{ShuffleRouting, SortShuffleConfig};
 use crate::execution_plans::{
     BufferExec, BufferMode, ChaosExec, CoalescePlan, FinalizedPartitionState, InputOrder,
@@ -621,6 +624,15 @@ fn scalar_to_proto(
 }
 
 const RUNTIME_BLOOM_EXPR_TAG: u8 = 1;
+const PENDING_RUNTIME_FILTER_TAG: u8 = 2;
+
+#[derive(prost::Message)]
+struct PendingRuntimeFilterProto {
+    #[prost(uint64, tag = "1")]
+    filter_id: u64,
+    #[prost(enumeration = "PendingFilterKind", tag = "2")]
+    kind: i32,
+}
 
 impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
     fn try_decode_expr(
@@ -629,14 +641,37 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
         inputs: &[Arc<dyn PhysicalExpr>],
         ctx: &PhysicalExprDecodeCtx<'_>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let [RUNTIME_BLOOM_EXPR_TAG, payload @ ..] = buf else {
+        let [
+            tag @ (RUNTIME_BLOOM_EXPR_TAG | PENDING_RUNTIME_FILTER_TAG),
+            payload @ ..,
+        ] = buf
+        else {
             return self.default_codec.try_decode_expr(buf, inputs, ctx);
         };
         let [key] = inputs else {
             return datafusion::common::internal_err!(
-                "Runtime Bloom predicate expects one key"
+                "Runtime filter predicate expects one key"
             );
         };
+        if *tag == PENDING_RUNTIME_FILTER_TAG {
+            let pending =
+                PendingRuntimeFilterProto::decode(payload).map_err(|error| {
+                    DataFusionError::Internal(format!(
+                        "Could not decode pending runtime filter predicate: {error}"
+                    ))
+                })?;
+            let predicate = PendingRuntimeFilterExpr::new(
+                key.clone(),
+                pending.filter_id,
+                pending.kind(),
+            );
+            if let Some(source) = ctx.session::<TaskContext>().and_then(|task| {
+                task.session_config().get_extension::<RuntimeFilterSource>()
+            }) {
+                return Ok(predicate.bind(&source, ctx.schema()));
+            }
+            return Ok(Arc::new(predicate));
+        }
         let payload =
             protobuf::RuntimeFilterPayload::decode(payload).map_err(|error| {
                 DataFusionError::Internal(format!(
@@ -655,13 +690,22 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
         buf: &mut Vec<u8>,
         ctx: &PhysicalExprEncodeCtx<'_>,
     ) -> Result<()> {
-        let Some(bloom) = node.downcast_ref::<RuntimeFilterBloomExpr>() else {
+        let encoded = if let Some(bloom) = node.downcast_ref::<RuntimeFilterBloomExpr>() {
+            buf.push(RUNTIME_BLOOM_EXPR_TAG);
+            bloom.payload().encode(buf)
+        } else if let Some(pending) = node.downcast_ref::<PendingRuntimeFilterExpr>() {
+            buf.push(PENDING_RUNTIME_FILTER_TAG);
+            PendingRuntimeFilterProto {
+                filter_id: pending.filter_id(),
+                kind: pending.kind() as i32,
+            }
+            .encode(buf)
+        } else {
             return self.default_codec.try_encode_expr(node, buf, ctx);
         };
-        buf.push(RUNTIME_BLOOM_EXPR_TAG);
-        bloom.payload().encode(buf).map_err(|error| {
+        encoded.map_err(|error| {
             DataFusionError::Internal(format!(
-                "Could not encode runtime Bloom predicate: {error}"
+                "Could not encode runtime filter predicate: {error}"
             ))
         })
     }

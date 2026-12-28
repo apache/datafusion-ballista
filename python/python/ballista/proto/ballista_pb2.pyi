@@ -1619,3 +1619,17 @@ class RunningTaskInfo(_message.Message):
     job_id: str
     stage_id: int
     def __init__(self, task_id: _Optional[int] = ..., job_id: _Optional[str] = ..., stage_id: _Optional[int] = ...) -> None: ...
+
+class FetchRuntimeFilterParams(_message.Message):
+    __slots__ = ("job_id", "filter_id")
+    JOB_ID_FIELD_NUMBER: _ClassVar[int]
+    FILTER_ID_FIELD_NUMBER: _ClassVar[int]
+    job_id: str
+    filter_id: int
+    def __init__(self, job_id: _Optional[str] = ..., filter_id: _Optional[int] = ...) -> None: ...
+
+class FetchRuntimeFilterResult(_message.Message):
+    __slots__ = ("payload",)
+    PAYLOAD_FIELD_NUMBER: _ClassVar[int]
+    payload: RuntimeFilterPayload
+    def __init__(self, payload: _Optional[_Union[RuntimeFilterPayload, _Mapping]] = ...) -> None: ...

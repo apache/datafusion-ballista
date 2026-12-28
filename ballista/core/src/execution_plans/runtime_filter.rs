@@ -21,9 +21,9 @@
 //! Missing/partial reports are never interpreted as empty filters. The scheduler
 //! unions all successful producer tasks before specializing a probe stage.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::fmt::{self, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use datafusion::arrow::array::{ArrayRef, AsArray, BooleanArray, RecordBatch};
 use datafusion::arrow::buffer::BooleanBuffer;
@@ -36,6 +36,7 @@ use datafusion::execution::TaskContext;
 use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion::logical_expr::{Accumulator, ColumnarValue};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::metrics::{
     ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
@@ -45,8 +46,10 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
     SendableRecordBatchStream,
 };
+use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
+use tokio::{sync::watch, task::JoinHandle};
 
 use crate::serde::protobuf::RuntimeFilterPayload;
 
@@ -509,8 +512,99 @@ impl ExecutionPlan for RuntimeFilterBuildExec {
     }
 }
 
-/// Probe-side filtering. A missing payload passes through without evaluating
-/// the key; a complete payload is fixed for the lifetime of the task.
+struct FilterDelivery {
+    result: watch::Receiver<Option<Arc<RuntimeFilter>>>,
+    fetch: JoinHandle<()>,
+}
+
+/// Executor-side handle for a job's runtime filter. Only its id crosses the wire.
+#[derive(Clone)]
+struct RuntimeFilterHandle {
+    id: u64,
+    ready: OnceLock<Arc<RuntimeFilter>>,
+    delivery: Option<Arc<FilterDelivery>>,
+}
+
+impl RuntimeFilterHandle {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            ready: OnceLock::new(),
+            delivery: None,
+        }
+    }
+
+    fn subscribe(mut self, source: &RuntimeFilterSource) -> Self {
+        self.delivery = Some(source.subscribe(self.id));
+        self
+    }
+
+    /// Look up the complete summary without waiting. Cache its first publication.
+    fn received(&self) -> Option<&RuntimeFilter> {
+        if let Some(filter) = self.ready.get() {
+            return Some(filter);
+        }
+        let arrived = self.delivery.as_ref()?.result.borrow().clone()?;
+        Some(self.ready.get_or_init(|| arrived))
+    }
+}
+
+impl Drop for FilterDelivery {
+    fn drop(&mut self) {
+        self.fetch.abort();
+    }
+}
+type FetchFilter =
+    dyn Fn(u64) -> BoxFuture<'static, Option<RuntimeFilterPayload>> + Send + Sync;
+
+/// Task-scoped delivery of late filters, shared by all its input partitions.
+pub struct RuntimeFilterSource {
+    fetch: Box<FetchFilter>,
+    filters: Mutex<HashMap<u64, Arc<FilterDelivery>>>,
+}
+
+impl RuntimeFilterSource {
+    /// Create a source that fetches a complete filter or returns no filter.
+    pub fn new(
+        fetch: impl Fn(u64) -> BoxFuture<'static, Option<RuntimeFilterPayload>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            fetch: Box::new(fetch),
+            filters: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn subscribe(&self, id: u64) -> Arc<FilterDelivery> {
+        self.filters
+            .lock()
+            .entry(id)
+            .or_insert_with(|| {
+                let delivery = (self.fetch)(id);
+                let (send, result) = watch::channel(None);
+                let fetch = tokio::spawn(async move {
+                    if let Some(payload) = delivery.await {
+                        match RuntimeFilter::from_proto(&payload) {
+                            Ok(filter) => {
+                                send.send_replace(Some(Arc::new(filter)));
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    "Could not apply runtime filter {id}: {error}"
+                                );
+                            }
+                        }
+                    }
+                });
+                Arc::new(FilterDelivery { result, fetch })
+            })
+            .clone()
+    }
+}
+
+/// Probe-side filtering. Input passes through until a complete filter arrives.
 #[derive(Debug)]
 pub struct RuntimeFilterApplyExec {
     input: Arc<dyn ExecutionPlan>,
@@ -618,25 +712,41 @@ impl ExecutionPlan for RuntimeFilterApplyExec {
                 &datafusion::physical_plan::StatisticsArgs::new()
                     .with_partition(partition),
             )?;
-        Ok(if self.filter.is_some() {
-            Arc::new(stats.as_ref().clone().to_inexact())
-        } else {
-            stats
-        })
+        // A pending filter can still drop rows after execution starts.
+        Ok(Arc::new(stats.as_ref().clone().to_inexact()))
     }
     fn execute(
         &self,
         partition: usize,
         ctx: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let input = self.input.execute(partition, ctx)?;
-        let Some(filter) = self.filter.clone() else {
-            return Ok(input);
+        let filter = if let Some(ready) = &self.filter {
+            RuntimeFilterHandle {
+                id: self.filter_id,
+                ready: OnceLock::from(ready.clone()),
+                delivery: None,
+            }
+        } else if let Some(source) =
+            ctx.session_config().get_extension::<RuntimeFilterSource>()
+        {
+            RuntimeFilterHandle::new(self.filter_id).subscribe(&source)
+        } else {
+            return self.input.execute(partition, ctx);
         };
+        let input = self.input.execute(partition, ctx)?;
         let key = self.key.clone();
         let pruned = MetricBuilder::new(&self.metrics).counter("rows_pruned", partition);
+        let unfiltered = filter.delivery.as_ref().map(|_| {
+            MetricBuilder::new(&self.metrics).counter("rows_before_filter", partition)
+        });
         let stream = input.map(move |batch| {
             let batch = batch?;
+            let Some(filter) = filter.received() else {
+                if let Some(unfiltered) = &unfiltered {
+                    unfiltered.add(batch.num_rows());
+                }
+                return Ok(batch);
+            };
             let keys = key.evaluate(&batch)?.into_array(batch.num_rows())?;
             let keep = probe_mask(&keys, |hash, is_null| filter.contains(hash, is_null))?;
             let filtered = filter_record_batch(&batch, &keep)?;
@@ -759,6 +869,181 @@ impl PhysicalExpr for RuntimeFilterBloomExpr {
     }
 }
 
+/// Position at which a late runtime filter belongs in a reader's predicates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
+#[repr(i32)]
+pub enum PendingFilterKind {
+    /// Either representation when there are no other predicates to order.
+    Either = 0,
+    /// Exact typed IN, evaluated before ordinary row predicates.
+    In = 1,
+    /// Bloom membership, evaluated after ordinary row predicates.
+    Bloom = 2,
+}
+
+/// Pass-through predicate until its task receives a matching complete filter.
+pub struct PendingRuntimeFilterExpr {
+    key: Arc<dyn PhysicalExpr>,
+    kind: PendingFilterKind,
+    filter_id: u64,
+}
+
+impl PendingRuntimeFilterExpr {
+    /// Create an unbound predicate for transport with the probe plan.
+    pub fn new(
+        key: Arc<dyn PhysicalExpr>,
+        filter_id: u64,
+        kind: PendingFilterKind,
+    ) -> Self {
+        Self {
+            key,
+            kind,
+            filter_id,
+        }
+    }
+
+    /// Which representation this predicate can evaluate.
+    pub fn kind(&self) -> PendingFilterKind {
+        self.kind
+    }
+
+    pub(crate) fn filter_id(&self) -> u64 {
+        self.filter_id
+    }
+
+    /// Keep one predicate unless it needs separate positions around ordinary filters.
+    pub fn with_kind(&self, kind: PendingFilterKind) -> Arc<dyn PhysicalExpr> {
+        Arc::new(Self::new(self.key.clone(), self.filter_id, kind))
+    }
+
+    // Publish the native expression so DataFusion can refresh both its row filter
+    // and its statistics predicate for unread row groups.
+    pub(crate) fn bind(
+        self,
+        source: &RuntimeFilterSource,
+        schema: &Schema,
+    ) -> Arc<dyn PhysicalExpr> {
+        let predicate = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![self.key.clone()],
+            lit(true),
+        ));
+        let target = predicate.clone();
+        let schema = schema.clone();
+        let mut result = source.subscribe(self.filter_id).result.clone();
+        tokio::spawn(async move {
+            if let Ok(ready) = result.wait_for(Option::is_some).await
+                && let Some(filter) = ready.as_ref()
+                && let Err(error) = self.publish(filter, &schema, &target)
+            {
+                log::warn!(
+                    "Could not install runtime filter {}: {error}",
+                    self.filter_id
+                );
+            }
+            target.mark_complete();
+        });
+        predicate
+    }
+
+    fn publish(
+        &self,
+        filter: &RuntimeFilter,
+        schema: &Schema,
+        target: &DynamicFilterPhysicalExpr,
+    ) -> Result<()> {
+        let exact = filter
+            .in_values
+            .as_ref()
+            .filter(|set| set.values().all(Option::is_some));
+        if let Some(values) = exact {
+            if self.kind != PendingFilterKind::Bloom {
+                target.update(exact_in_predicate(
+                    &self.key,
+                    values.values().flatten().cloned().collect(),
+                    filter.has_null,
+                    schema,
+                )?)?;
+            }
+        } else if self.kind != PendingFilterKind::In {
+            target.update(Arc::new(RuntimeFilterBloomExpr {
+                key: self.key.clone(),
+                filter_id: self.filter_id,
+                bloom: filter.bloom.clone().into(),
+                has_null: filter.has_null,
+            }))?;
+        }
+        Ok(())
+    }
+}
+
+impl std::hash::Hash for PendingRuntimeFilterExpr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.filter_id.hash(state);
+        self.kind.hash(state);
+        self.key.hash(state);
+    }
+}
+
+impl Eq for PendingRuntimeFilterExpr {}
+
+impl PartialEq for PendingRuntimeFilterExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.key.eq(&other.key)
+            && self.filter_id == other.filter_id
+            && self.kind == other.kind
+    }
+}
+
+impl fmt::Display for PendingRuntimeFilterExpr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let name = match self.kind {
+            PendingFilterKind::Either => "runtime_pending",
+            PendingFilterKind::In => "runtime_pending_in",
+            PendingFilterKind::Bloom => "runtime_pending_bloom",
+        };
+        write!(f, "{name}({}, {})", self.filter_id, self.key)
+    }
+}
+
+impl fmt::Debug for PendingRuntimeFilterExpr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl PhysicalExpr for PendingRuntimeFilterExpr {
+    fn fmt_sql(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+
+    fn data_type(&self, _: &Schema) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn nullable(&self, _: &Schema) -> Result<bool> {
+        Ok(self.kind != PendingFilterKind::Bloom)
+    }
+
+    fn evaluate(&self, _: &RecordBatch) -> Result<ColumnarValue> {
+        Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))))
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        vec![&self.key]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        Ok(Arc::new(Self::new(
+            children.remove(0),
+            self.filter_id,
+            self.kind,
+        )))
+    }
+}
+
 /// Harvest only complete build taps from the actually executed task plan.
 pub fn collect_reports(
     plan: &Arc<dyn ExecutionPlan>,
@@ -788,6 +1073,7 @@ mod tests {
     use datafusion_proto::physical_plan::{
         DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
     };
+    use futures::FutureExt;
     use prost::Message;
 
     fn input(partitions: Vec<Vec<Option<&str>>>) -> Arc<dyn ExecutionPlan> {
@@ -825,6 +1111,79 @@ mod tests {
                 &DefaultPhysicalProtoConverter {},
             )
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn runtime_filter_arrives_between_batches() {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let receive = Mutex::new(Some(receive));
+        let source = RuntimeFilterSource::new(move |_| {
+            let receive = receive.lock().take().unwrap();
+            async move { receive.await.ok() }.boxed()
+        });
+        let ctx = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_extension(Arc::new(source)),
+        )
+        .task_ctx();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "key",
+            DataType::Utf8View,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringViewArray::from(vec!["a", "b"]))],
+        )
+        .unwrap();
+        let scan =
+            MemorySourceConfig::try_new_exec(&[vec![batch.clone(), batch]], schema, None)
+                .unwrap();
+        let probe = RuntimeFilterApplyExec::try_new(
+            scan,
+            7,
+            Arc::new(Column::new("key", 0)),
+            None,
+        )
+        .unwrap();
+        let source = ctx
+            .session_config()
+            .get_extension::<RuntimeFilterSource>()
+            .unwrap();
+        let stats = datafusion::physical_plan::statistics::StatisticsContext::new()
+            .compute(&probe, &datafusion::physical_plan::StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(stats.num_rows.is_exact(), Some(false));
+        let mut stream = probe.execute(0, ctx).unwrap();
+        let mut publication = source.subscribe(7).result.clone();
+        let first = stream
+            .next()
+            .now_or_never()
+            .expect("probe must start without the filter")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.num_rows(), 2);
+
+        let mut filter = RuntimeFilter::default();
+        let keys =
+            std::iter::once("b".to_owned()).chain((0..MAX_VALUES).map(|i| i.to_string()));
+        filter
+            .update(&(Arc::new(StringViewArray::from_iter_values(keys)) as ArrayRef))
+            .unwrap();
+        assert!(filter.in_values.is_none());
+        send.send(filter.to_proto(7).unwrap()).unwrap();
+        publication.changed().await.unwrap();
+
+        let second = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(second.num_rows(), 1);
+        assert_eq!(
+            second
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap()
+                .value(0),
+            "b"
+        );
     }
 
     #[tokio::test]
@@ -930,6 +1289,166 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_filter_reaches_running_parquet_scan() {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::FileScanConfig;
+        use datafusion::datasource::physical_plan::{
+            FileScanConfigBuilder, ParquetSource,
+        };
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::WriterProperties;
+        use datafusion_proto::physical_plan::AsExecutionPlan;
+        use datafusion_proto::protobuf::PhysicalPlanNode;
+
+        // Both representations must bypass the first batch and then filter
+        // rows read later by the same already-running scan.
+        for (distinct_keys, filter_rows) in
+            [(1, true), (MAX_VALUES + 1, true), (1, false)]
+        {
+            let mut filter = RuntimeFilter::default();
+            let build: ArrayRef = Arc::new(Int64Array::from_iter(
+                (0..distinct_keys as i64).map(Some).chain([None]),
+            ));
+            filter.update(&build).unwrap();
+            let candidates: ArrayRef =
+                Arc::new(Int64Array::from_iter_values(10_000..10_100));
+            let absent =
+                probe_mask(&candidates, |hash, is_null| filter.contains(hash, is_null))
+                    .unwrap()
+                    .iter()
+                    .position(|keep| keep == Some(false))
+                    .map(|index| 10_000 + index as i64)
+                    .unwrap();
+            let schema =
+                Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, true)]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![
+                    Some(0),
+                    Some(absent),
+                    None,
+                ]))],
+            )
+            .unwrap();
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(3))
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(file.reopen().unwrap(), schema.clone(), Some(props))
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            writer.write(&batch).unwrap();
+            let disjoint = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![absent; 3]))],
+            )
+            .unwrap();
+            writer.write(&disjoint).unwrap();
+            writer.close().unwrap();
+
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let receive = Mutex::new(Some(receive));
+            let source = Arc::new(RuntimeFilterSource::new(move |filter_id| {
+                assert_eq!(filter_id, 19);
+                let receive = receive.lock().take().expect("one subscription per filter");
+                async move { receive.await.ok() }.boxed()
+            }));
+            let ctx = SessionContext::new_with_config(
+                datafusion::prelude::SessionConfig::new()
+                    .with_batch_size(3)
+                    .with_extension(source.clone()),
+            )
+            .task_ctx();
+            let key = Arc::new(Column::new("key", 0));
+            let parquet = ParquetSource::new(schema.clone())
+                .with_predicate(Arc::new(PendingRuntimeFilterExpr::new(
+                    key,
+                    19,
+                    if filter_rows {
+                        PendingFilterKind::Either
+                    } else {
+                        PendingFilterKind::In
+                    },
+                )))
+                .with_pushdown_filters(filter_rows)
+                .with_reorder_filters(false);
+            let scan = FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(parquet),
+            )
+            .with_file(PartitionedFile::new(
+                file.path().to_string_lossy(),
+                file.as_file().metadata().unwrap().len(),
+            ))
+            .with_batch_size(Some(3))
+            .build();
+            let plan = DataSourceExec::from_data_source(scan);
+            let codec = BallistaPhysicalExtensionCodec::default();
+            let proto = PhysicalPlanNode::try_from_physical_plan(plan, &codec).unwrap();
+            let decoded = PhysicalPlanNode::decode(proto.encode_to_vec().as_slice())
+                .unwrap()
+                .try_into_physical_plan(&ctx, &codec)
+                .unwrap();
+            let mut stream = decoded.execute(0, ctx).unwrap();
+            let predicate = decoded
+                .downcast_ref::<DataSourceExec>()
+                .unwrap()
+                .data_source()
+                .downcast_ref::<FileScanConfig>()
+                .unwrap()
+                .file_source
+                .filter()
+                .unwrap();
+            let publication = predicate
+                .downcast_ref::<DynamicFilterPhysicalExpr>()
+                .unwrap();
+            let first = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.try_next(),
+            )
+            .await
+            .expect("scan must start before publication")
+            .unwrap()
+            .unwrap();
+            assert_eq!(first, batch);
+            send.send(filter.to_proto(19).unwrap()).unwrap();
+            publication.wait_complete().await;
+
+            let remaining = collect_stream(stream).await.unwrap();
+            let keys: Vec<_> = remaining
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .iter()
+                })
+                .collect();
+            if filter_rows {
+                assert_eq!(keys, [Some(0), None]);
+            } else {
+                assert_eq!(keys, [Some(0), Some(absent), None]);
+            }
+            if distinct_keys == 1 {
+                assert_eq!(
+                    decoded
+                        .metrics()
+                        .unwrap()
+                        .sum_by_name("row_groups_pruned_dynamic_filter")
+                        .unwrap()
+                        .as_usize(),
+                    1
+                );
+            }
+        }
     }
 
     #[test]
