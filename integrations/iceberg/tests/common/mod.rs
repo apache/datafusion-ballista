@@ -28,19 +28,37 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ballista::prelude::{SessionConfigExt, SessionContextExt};
-use ballista_iceberg::register_iceberg;
+use ballista_iceberg::FileIOCodec;
+use ballista_iceberg::{IcebergOptions, register_iceberg_with};
 use datafusion::assert_batches_eq;
 use datafusion::error::Result;
-use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::{SessionState, SessionStateBuilder, TaskContext};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use iceberg::io::LocalFsStorageFactory;
+use iceberg::Runtime;
+use iceberg::io::{FileIO, FileIOBuilder, LocalFsStorageFactory};
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
-use iceberg_datafusion::{
-    IcebergCatalogProvider, IcebergCatalogTableProvider, IcebergStaticTableProvider,
-};
+use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProvider};
+
+/// A session state with DataFusion's default features and `config`, readied
+/// for Iceberg with `register_iceberg`.
+pub fn iceberg_state(config: SessionConfig) -> SessionState {
+    iceberg_state_with(config, &IcebergOptions::default())
+}
+
+/// [`iceberg_state`], readied with `options`.
+pub fn iceberg_state_with(
+    config: SessionConfig,
+    options: &IcebergOptions,
+) -> SessionState {
+    let state = SessionStateBuilder::new()
+        .with_config(config)
+        .with_default_features()
+        .build();
+    register_iceberg_with(state, options)
+}
 
 /// A memory catalog with its warehouse in `dir`, holding an empty [`create_table`].
 pub async fn memory_catalog(dir: &Path) -> Arc<dyn Catalog> {
@@ -82,9 +100,9 @@ pub async fn create_table(catalog: &dyn Catalog) {
 }
 
 /// `ns.t`, read through `catalog` on every query.
-pub async fn catalog_table(catalog: &Arc<dyn Catalog>) -> IcebergCatalogTableProvider {
-    let namespace = NamespaceIdent::new("ns".to_string());
-    IcebergCatalogTableProvider::try_new(catalog.clone(), namespace, "t")
+pub async fn catalog_table(catalog: &Arc<dyn Catalog>) -> IcebergTableProvider {
+    let ident = TableIdent::from_strs(["ns", "t"]).unwrap();
+    IcebergTableProvider::from_catalog(catalog.clone(), ident)
         .await
         .unwrap()
 }
@@ -101,6 +119,11 @@ pub async fn insert(catalog: &Arc<dyn Catalog>, values: &str) -> Table {
         .collect()
         .await
         .unwrap();
+    load(catalog).await
+}
+
+/// `ns.t` as of its latest commit.
+pub async fn load(catalog: &Arc<dyn Catalog>) -> Table {
     catalog
         .load_table(&TableIdent::from_strs(["ns", "t"]).unwrap())
         .await
@@ -112,14 +135,13 @@ pub async fn insert(catalog: &Arc<dyn Catalog>, values: &str) -> Table {
 pub async fn assert_standalone_scans(catalog: Arc<dyn Catalog>) -> Result<()> {
     let first = insert(&catalog, "(1, 'a'), (2, NULL)").await;
 
-    let state = SessionStateBuilder::new()
-        .with_config(SessionConfig::new_with_ballista())
-        .with_default_features()
-        .build();
-    let ctx = SessionContext::standalone_with_state(register_iceberg(state)).await?;
-    let mount = IcebergCatalogProvider::try_new(catalog.clone()).await?;
+    let state = iceberg_state(SessionConfig::new_with_ballista());
+    let ctx = SessionContext::standalone_with_state(state).await?;
+    let mount = IcebergCatalogProvider::catalog_builder(catalog.clone())
+        .build()
+        .await?;
     ctx.register_catalog("iceberg", Arc::new(mount));
-    let v1 = IcebergStaticTableProvider::try_new_from_table(first).await?;
+    let v1 = IcebergTableProvider::from_table(first, None)?;
     ctx.register_table("t_v1", Arc::new(v1))?;
 
     insert(&catalog, "(3, 'c')").await;
@@ -156,4 +178,55 @@ pub async fn assert_standalone_scans(catalog: Arc<dyn Catalog>) -> Result<()> {
     assert_batches_eq!(expected, &result);
 
     Ok(())
+}
+
+/// A storage credential [`with_secret`] adds, which must never be sent.
+pub const SECRET: &str = "SECRET";
+
+/// `table` with a `FileIO` holding a storage credential, [`SECRET`]. Local
+/// files don't need it, so the table reads the same.
+pub fn with_secret(table: Table) -> Table {
+    let file_io = FileIOBuilder::new(Arc::new(LocalFsStorageFactory))
+        .with_prop("s3.secret-access-key", SECRET)
+        .build();
+    Table::builder()
+        .metadata(table.metadata_ref())
+        .metadata_location(table.metadata_location().unwrap())
+        .identifier(table.identifier().clone())
+        .file_io(file_io)
+        .runtime(Runtime::current())
+        .build()
+        .unwrap()
+}
+
+/// Whether `bytes` hold [`SECRET`].
+pub fn holds_secret(bytes: &[u8]) -> bool {
+    bytes
+        .windows(SECRET.len())
+        .any(|window| window == SECRET.as_bytes())
+}
+
+/// A [`FileIOCodec`] that sends nothing of a `FileIO`, and rebuilds local
+/// storage access holding only [`decoded_file_io_props`], as a process with
+/// its own credentials would.
+#[derive(Debug)]
+pub struct LocalStorageCodec;
+
+impl FileIOCodec for LocalStorageCodec {
+    fn try_encode(&self, _file_io: &FileIO, buf: &mut Vec<u8>) -> Result<()> {
+        buf.extend_from_slice(b"local");
+        Ok(())
+    }
+
+    fn try_decode(&self, buf: &[u8], _ctx: &TaskContext) -> Result<FileIO> {
+        assert_eq!(buf, b"local");
+        Ok(FileIOBuilder::new(Arc::new(LocalFsStorageFactory))
+            .with_props(decoded_file_io_props())
+            .build())
+    }
+}
+
+/// The properties of the storage access [`LocalStorageCodec`] rebuilds.
+pub fn decoded_file_io_props() -> HashMap<String, String> {
+    HashMap::from([("decoded-by".to_string(), "LocalStorageCodec".to_string())])
 }

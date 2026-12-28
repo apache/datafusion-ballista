@@ -15,105 +15,121 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Sends Iceberg scans from the scheduler to executors.
+//! Sends Iceberg scans from the scheduler to executors, and restricts each
+//! scan to the partitions of the task that runs it.
 
+use std::any::Any;
 use std::sync::Arc;
 
+use ballista_core::execution_plans::plan_algebra::{
+    PartitionSliceableResolver, slice_by_global_partition,
+};
 use ballista_core::serde::BallistaPhysicalExtensionCodec;
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::{Result, not_impl_err};
+use datafusion::common::Result;
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::execution::TaskContext;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion_proto::physical_plan::{
     ComposedPhysicalExtensionCodec, PhysicalExtensionCodec,
-    PhysicalProtoConverterExtension,
 };
-use iceberg::expr::Predicate;
-use iceberg_datafusion::read::IcebergDataSource;
-use serde::{Deserialize, Serialize};
+use iceberg::Runtime;
+use iceberg_datafusion::codec::IcebergPhysicalCodec;
+use iceberg_datafusion::read::{EagerFileScanTaskProvider, IcebergDataSource};
 
-use crate::wire::{self, TableWire};
+use crate::IcebergOptions;
+use crate::wire::RUNTIME;
 
-#[derive(Debug, Serialize, Deserialize)]
-struct ScanWire {
-    table: TableWire,
-    snapshot_id: Option<i64>,
-    /// The scan's output schema, already projected.
-    schema: SchemaRef,
-    predicate: Option<Predicate>,
-    fetch: Option<usize>,
+/// Composes `codec`, or Ballista's when `None`, with iceberg-datafusion's
+/// [`IcebergPhysicalCodec`], configured by `options`, after it. Decoded scans
+/// read their files on the runtime that rebuilds tables.
+pub(crate) fn physical_codec_after(
+    codec: Option<Arc<dyn PhysicalExtensionCodec>>,
+    options: &IcebergOptions,
+) -> Arc<dyn PhysicalExtensionCodec> {
+    let codec =
+        codec.unwrap_or_else(|| Arc::new(BallistaPhysicalExtensionCodec::default()));
+    let mut iceberg = IcebergPhysicalCodec::new(Runtime::new(&RUNTIME));
+    if let Some(file_io_codec) = &options.file_io_codec {
+        iceberg = iceberg.with_file_io_codec(Arc::clone(file_io_codec));
+    }
+    Arc::new(ComposedPhysicalExtensionCodec::new(vec![
+        codec,
+        Arc::new(iceberg),
+    ]))
 }
 
-/// A [`PhysicalExtensionCodec`] for scans of an [`IcebergDataSource`]. It
-/// fails on anything else, so compose it after other codecs with
-/// [`ComposedPhysicalExtensionCodec`], as [`register_iceberg`] does.
-///
-/// [`register_iceberg`]: crate::register_iceberg
-#[derive(Debug, Default)]
-pub struct IcebergPhysicalCodec;
+/// Restricts an eagerly planned Iceberg scan to a task's partitions, so a task
+/// receives and reads only its own file groups. Without it, the scheduler
+/// refuses a scan with more than one partition whenever its stage is split
+/// between tasks.
+#[derive(Debug)]
+pub(crate) struct IcebergPartitionSliceableResolver;
 
-impl IcebergPhysicalCodec {
-    /// Composes `codec`, or Ballista's when `None`, with this codec after it.
+impl IcebergPartitionSliceableResolver {
+    /// Asks `resolver`, if any, first, then this resolver.
     pub(crate) fn after(
-        codec: Option<Arc<dyn PhysicalExtensionCodec>>,
-    ) -> Arc<dyn PhysicalExtensionCodec> {
-        let codec =
-            codec.unwrap_or_else(|| Arc::new(BallistaPhysicalExtensionCodec::default()));
-        Arc::new(ComposedPhysicalExtensionCodec::new(vec![
-            codec,
-            Arc::new(Self),
-        ]))
+        resolver: Option<Arc<dyn PartitionSliceableResolver>>,
+    ) -> Arc<dyn PartitionSliceableResolver> {
+        match resolver {
+            Some(first) => Arc::new(ComposedResolver(first)),
+            None => Arc::new(Self),
+        }
     }
 }
 
-impl PhysicalExtensionCodec for IcebergPhysicalCodec {
-    fn try_decode(
+impl PartitionSliceableResolver for IcebergPartitionSliceableResolver {
+    fn restrict_to_partitions(
         &self,
-        buf: &[u8],
-        _inputs: &[Arc<dyn ExecutionPlan>],
-        _ctx: &TaskContext,
-        _proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let scan: ScanWire = wire::decode(buf)?;
-        let source = IcebergDataSource::builder(scan.table.load()?, scan.schema)
-            .with_snapshot_id(scan.snapshot_id)
-            .with_predicate(scan.predicate)
-            .with_fetch(scan.fetch)
-            .build()?;
-        Ok(DataSourceExec::from_data_source(source))
+        plan: &Arc<dyn ExecutionPlan>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+        partitions: &[usize],
+    ) -> Option<Result<Arc<dyn ExecutionPlan>>> {
+        let source = plan
+            .downcast_ref::<DataSourceExec>()?
+            .data_source()
+            .downcast_ref::<IcebergDataSource>()?;
+        let provider = source.file_scan_task_provider() as &dyn Any;
+        let eager = provider.downcast_ref::<EagerFileScanTaskProvider>()?;
+        Some(restrict_eager_scan(source, eager, partitions))
     }
+}
 
-    fn try_encode(
+/// `source` reading only the file groups of `partitions`, in that order.
+/// `partitions` isn't empty, which `EagerFileScanTaskProvider` would refuse:
+/// Ballista 56's scheduler turns a leaf a task runs none of into an empty one
+/// without asking a resolver (`restrict` in `ballista-scheduler`'s
+/// `state/task_builder.rs`).
+fn restrict_eager_scan(
+    source: &IcebergDataSource,
+    eager: &EagerFileScanTaskProvider,
+    partitions: &[usize],
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let groups = slice_by_global_partition(
+        eager.groups(),
+        partitions,
+        "IcebergDataSource",
+        "file groups",
+    )?;
+    let provider = EagerFileScanTaskProvider::try_new(groups)?;
+    let source = source.with_file_scan_task_provider(Arc::new(provider))?;
+    Ok(DataSourceExec::from_data_source(source))
+}
+
+/// Another resolver, then [`IcebergPartitionSliceableResolver`].
+#[derive(Debug)]
+struct ComposedResolver(Arc<dyn PartitionSliceableResolver>);
+
+impl PartitionSliceableResolver for ComposedResolver {
+    fn restrict_to_partitions(
         &self,
-        node: Arc<dyn ExecutionPlan>,
-        buf: &mut Vec<u8>,
-        _proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<()> {
-        let Some(source) = node
-            .downcast_ref::<DataSourceExec>()
-            .and_then(|exec| exec.data_source().downcast_ref::<IcebergDataSource>())
-        else {
-            return not_impl_err!("{} isn't an Iceberg scan", node.name());
-        };
-        // Ballista can't restrict this scan to a task's partitions, so the job
-        // would fail whenever its stage is split between tasks, which depends
-        // on how busy the cluster is. Refuse it every time instead.
-        let partitions = node.output_partitioning().partition_count();
-        if partitions > 1 {
-            return not_impl_err!(
-                "Iceberg scans with {partitions} partitions aren't supported on Ballista yet"
-            );
-        }
-        wire::encode(
-            buf,
-            &ScanWire {
-                table: TableWire::new(source.table())?,
-                snapshot_id: source.snapshot_id(),
-                schema: source.schema(),
-                predicate: source.predicate().cloned(),
-                fetch: source.fetch(),
-            },
-        )
+        plan: &Arc<dyn ExecutionPlan>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        partitions: &[usize],
+    ) -> Option<Result<Arc<dyn ExecutionPlan>>> {
+        self.0
+            .restrict_to_partitions(plan, children.clone(), partitions)
+            .or_else(|| {
+                IcebergPartitionSliceableResolver
+                    .restrict_to_partitions(plan, children, partitions)
+            })
     }
 }

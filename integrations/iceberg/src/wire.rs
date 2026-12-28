@@ -15,17 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! What the codecs send in place of a live [`Table`], and how they encode it.
+//! What the logical codec sends in place of a live [`Table`], and how it
+//! encodes it.
 
-use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
-use datafusion::common::{DataFusionError, exec_datafusion_err};
+use datafusion::common::{DataFusionError, exec_datafusion_err, exec_err};
+use datafusion::execution::TaskContext;
 use iceberg::io::FileIO;
 use iceberg::spec::TableMetadata;
 use iceberg::table::Table;
 use iceberg::{Runtime, TableIdent};
+use iceberg_datafusion::codec::FileIOCodec;
 use iceberg_datafusion::to_datafusion_error;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -33,7 +35,8 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 
 /// Runs the codecs' I/O and owns the tables they rebuild: Iceberg plans scans on
 /// a table's runtime, which must outlive the table, and a codec's caller may not.
-static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+/// Decoded scans read their files on it too.
+pub(crate) static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .thread_name("ballista-iceberg")
         .enable_all()
@@ -53,26 +56,24 @@ pub(crate) fn block_on<T: Send + 'static>(
     joined.map_err(|e| DataFusionError::External(Box::new(e)))
 }
 
-/// Bounds memory rather than tuning hits: a query touches a few table versions,
-/// but each can hold megabytes of metadata.
-const TABLE_CACHE_CAPACITY: usize = 16;
-
-/// Tables rebuilt by [`TableWire::load`], least recently used first. Metadata
-/// files never change, so entries can't go stale. Entries are keyed by the
-/// table's `FileIO` too, so a process rebuilds a version once only while its
-/// storage credentials stay the same: a catalog that vends new credentials on
-/// each load makes each query rebuild it.
-static TABLES: LazyLock<Mutex<VecDeque<(TableWire, Table)>>> =
-    LazyLock::new(|| Mutex::new(VecDeque::new()));
-
-/// A [`Table`] as its metadata file and `FileIO`, from which any node can
+/// A [`Table`] as its metadata file and `FileIO`, from which the scheduler can
 /// rebuild exactly that version without a catalog.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct TableWire {
     identifier: TableIdent,
     metadata_location: String,
-    file_io: serde_json::Value,
+    file_io: FileIoWire,
     readonly: bool,
+}
+
+/// A table's storage access, as iceberg-datafusion's physical codec sends a
+/// scan's.
+#[derive(Serialize, Deserialize)]
+enum FileIoWire {
+    /// [`FileIO::serialize_all`]: every property, storage credentials included.
+    Serialized(serde_json::Value),
+    /// What a [`FileIOCodec`] wrote.
+    Custom(Vec<u8>),
 }
 
 impl fmt::Debug for TableWire {
@@ -87,50 +88,63 @@ impl fmt::Debug for TableWire {
 }
 
 impl TableWire {
-    pub(crate) fn new(table: &Table) -> Result<Self, DataFusionError> {
-        let file_io = table
-            .file_io()
-            .serialize_all()
-            .map_err(to_datafusion_error)?;
+    /// Sends `table`'s storage access as `codec` encodes it, or serialized in
+    /// full without one.
+    pub(crate) fn new(
+        table: &Table,
+        codec: Option<&dyn FileIOCodec>,
+    ) -> Result<Self, DataFusionError> {
+        let file_io = match codec {
+            Some(codec) => {
+                let mut buf = Vec::new();
+                codec.try_encode(table.file_io(), &mut buf)?;
+                FileIoWire::Custom(buf)
+            }
+            None => {
+                let file_io = table
+                    .file_io()
+                    .serialize_all()
+                    .map_err(to_datafusion_error)?;
+                FileIoWire::Serialized(
+                    serde_json::from_slice(&file_io).map_err(json_err)?,
+                )
+            }
+        };
         Ok(Self {
             identifier: table.identifier().clone(),
             metadata_location: table
                 .metadata_location_result()
                 .map_err(to_datafusion_error)?
                 .to_string(),
-            file_io: serde_json::from_slice(&file_io).map_err(json_err)?,
+            file_io,
             readonly: table.readonly(),
         })
     }
 
-    /// Rebuilds the table, or returns it from [`TABLES`].
-    pub(crate) fn load(self) -> Result<Table, DataFusionError> {
-        if let Some(table) = self.touch(&mut TABLES.lock().unwrap()) {
-            return Ok(table);
-        }
-        let table = block_on(self.clone().read())?.map_err(to_datafusion_error)?;
-        let mut tables = TABLES.lock().unwrap();
-        // Another thread may have rebuilt it meanwhile.
-        if let Some(table) = self.touch(&mut tables) {
-            return Ok(table);
-        }
-        if tables.len() == TABLE_CACHE_CAPACITY {
-            tables.pop_front();
-        }
-        tables.push_back((self.clone(), table.clone()));
-        Ok(table)
+    /// Rebuilds the table, reading its metadata file. Storage access is
+    /// rebuilt with `codec`, which must be the one that encoded it.
+    pub(crate) fn load(
+        self,
+        codec: Option<&dyn FileIOCodec>,
+        ctx: &TaskContext,
+    ) -> Result<Table, DataFusionError> {
+        let file_io = match (&self.file_io, codec) {
+            (FileIoWire::Serialized(file_io), _) => {
+                let bytes = serde_json::to_vec(file_io).map_err(json_err)?;
+                FileIO::deserialize_all(&bytes).map_err(to_datafusion_error)?
+            }
+            (FileIoWire::Custom(buf), Some(codec)) => codec.try_decode(buf, ctx)?,
+            (FileIoWire::Custom(_), None) => {
+                return exec_err!(
+                    "The encoded Iceberg table needs a FileIOCodec to decode its storage \
+                     access: set the same IcebergOptions on the client and the scheduler"
+                );
+            }
+        };
+        block_on(self.read(file_io))?.map_err(to_datafusion_error)
     }
 
-    /// Moves this table's entry, if any, to the back of `tables` and returns it.
-    fn touch(&self, tables: &mut VecDeque<(TableWire, Table)>) -> Option<Table> {
-        let entry = tables.remove(tables.iter().position(|(wire, _)| wire == self)?)?;
-        let table = entry.1.clone();
-        tables.push_back(entry);
-        Some(table)
-    }
-
-    async fn read(self) -> iceberg::Result<Table> {
-        let file_io = FileIO::deserialize_all(&serde_json::to_vec(&self.file_io)?)?;
+    async fn read(self, file_io: FileIO) -> iceberg::Result<Table> {
         let metadata =
             TableMetadata::read_from(&file_io, &self.metadata_location).await?;
         Table::builder()
