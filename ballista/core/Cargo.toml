@@ -17,7 +17,7 @@
 
 [package]
 name = "ballista-core"
-description = "Ballista Distributed Compute"
+description = "Apache DataFusion Ballista - Distributed Query Engine"
 license = { workspace = true }
 version = { workspace = true }
 homepage = { workspace = true }
@@ -31,14 +31,10 @@ build = "build.rs"
 # Exclude proto files so crates.io consumers don't need protoc
 exclude = ["*.proto"]
 
-[package.metadata.docs.rs]
-rustc-args = ["--cfg", "docsrs"]
-
 [features]
 arrow-ipc-optimizations = []
 build-binary = ["clap", "lru", "object_store"]
 default = ["arrow-ipc-optimizations"]
-docsrs = []
 # Used for testing ONLY: causes all values to hash to the same value (test for collisions)
 force_hash_collisions = ["datafusion/force_hash_collisions"]
 utoipa = ["dep:utoipa"]
@@ -54,7 +50,7 @@ datafusion-proto-common = { workspace = true }
 datasketches = { workspace = true }
 futures = { workspace = true }
 log = { workspace = true }
-lru = { version = "0.19", optional = true }
+lru = { workspace = true, optional = true }
 object_store = { workspace = true, features = ["aws", "http"], optional = true }
 parking_lot = { workspace = true }
 pastey = { workspace = true }
@@ -74,6 +70,4 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util"] }
 
 [build-dependencies]
-rustc_version = "0.4.1"
-tonic-build = { workspace = true }
 tonic-prost-build = { workspace = true }

@@ -20,43 +20,43 @@ updates:
   - package-ecosystem: cargo
     directory: "/"
     schedule:
-      interval: daily
+      interval: weekly
     open-pull-requests-limit: 10
     target-branch: main
-    labels: [ auto-dependencies ]
+    labels: [auto-dependencies]
     commit-message:
       prefix: "chore(deps): "
     ignore:
       # arrow and datafusion are bumped manually
       - dependency-name: "arrow*"
-        update-types: [ "version-update:semver-major" ]
+        update-types: ["version-update:semver-major"]
       - dependency-name: "datafusion*"
-        update-types: [ "version-update:semver-major" ]
+        update-types: ["version-update:semver-major"]
       - dependency-name: "sqlparser"
-        update-types: [ "version-update:semver-major" ]
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: cargo
     directory: "/python"
     schedule:
-      interval: daily
+      interval: weekly
     open-pull-requests-limit: 10
     target-branch: main
-    labels: [ auto-dependencies ]
+    labels: [auto-dependencies]
     commit-message:
       prefix: "chore(deps): "
     ignore:
       # arrow and datafusion are bumped manually
       - dependency-name: "arrow*"
-        update-types: [ "version-update:semver-major" ]
+        update-types: ["version-update:semver-major"]
       - dependency-name: "datafusion*"
-        update-types: [ "version-update:semver-major" ]
+        update-types: ["version-update:semver-major"]
       - dependency-name: "sqlparser"
-        update-types: [ "version-update:semver-major" ]
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "daily"
+      interval: weekly
     open-pull-requests-limit: 10
-    labels: [ auto-dependencies ]
+    labels: [auto-dependencies]
     commit-message:
       prefix: "chore(ci): "
     groups:

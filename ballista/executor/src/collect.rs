@@ -16,7 +16,7 @@
 // under the License.
 
 //! The CollectExec operator retrieves results from the cluster and returns them as a single
-//! vector of [`RecordBatch`](datafusion::arrow::record_batch::RecordBatch).
+//! partition of [`RecordBatch`]es.
 
 use std::pin::Pin;
 use std::sync::Arc;

@@ -40,7 +40,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use crate::cluster::event::ClusterEventSender;
 use crate::scheduler_server::{SessionBuilder, timestamp_millis, timestamp_secs};
 use crate::state::session_manager::create_datafusion_context;
-use crate::state::task_manager::JobInfoCache;
+use crate::state::task_manager::{JobInfoCache, JobOverview};
 use ballista_core::serde::protobuf::job_status::Status;
 use log::{error, warn};
 use std::collections::{HashMap, HashSet};
@@ -450,6 +450,14 @@ impl JobState for InMemoryJobState {
             .get(job_id)
             .as_deref()
             .and_then(|(_, graph)| graph.as_ref().map(|e| e.cloned())))
+    }
+
+    async fn get_job_overview(&self, job_id: &JobId) -> Result<Option<JobOverview>> {
+        Ok(self
+            .completed_jobs
+            .get(job_id)
+            .as_deref()
+            .and_then(|(_, graph)| graph.as_ref().map(JobOverview::from)))
     }
 
     async fn try_acquire_job(

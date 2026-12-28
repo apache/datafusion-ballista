@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::DetachedState;
 use ballista_core::serde::scheduler::PartitionLocation;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::{
@@ -88,6 +89,17 @@ impl AdaptiveDatafusionExec {
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
         &self.input
+    }
+
+    /// This root, over its input, with copies of its state from `state`.
+    pub(crate) fn detached(&self, state: &mut DetachedState) -> Self {
+        Self {
+            input: self.input.clone(),
+            shuffle_partitions: state.shuffle_partitions.of(&self.shuffle_partitions),
+            stage_id: state.stage_ids.of(&self.stage_id),
+            plan_id: self.plan_id,
+            is_final: state.final_flags.of(&self.is_final),
+        }
     }
 }
 

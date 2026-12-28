@@ -23,11 +23,9 @@ use crate::scheduler_server::SessionBuilder;
 use crate::state::cache_registry::{
     BeginOutcome, CacheKey, CompleteOutcome, MaterializedCache,
 };
-use crate::state::execution_graph::{
-    ExecutionGraphBox, TaskDescription, create_task_info,
-};
+use crate::state::execution_graph::{ExecutionGraphBox, TaskDescription};
 use crate::state::session_manager::share_file_statistics_cache;
-use crate::state::task_manager::JobInfoCache;
+use crate::state::task_manager::{JobInfoCache, JobOverview};
 use ballista_core::config::BallistaConfig;
 use ballista_core::error::Result;
 use ballista_core::execution_plans::{
@@ -38,7 +36,7 @@ use ballista_core::serde::protobuf::{
     AvailableVcores, ExecutorHeartbeat, JobStatus, job_status,
 };
 use ballista_core::serde::scheduler::PartitionLocation;
-use ballista_core::serde::scheduler::{ExecutorData, ExecutorMetadata, TaskKey};
+use ballista_core::serde::scheduler::{ExecutorData, ExecutorMetadata};
 use ballista_core::utils::{default_config_producer, default_session_builder};
 use ballista_core::{ConfigProducer, JobId, JobStatusSubscriber};
 use datafusion::arrow::datatypes::SchemaRef;
@@ -57,7 +55,6 @@ pub mod memory;
 
 /// Test utilities for cluster state testing.
 #[cfg(test)]
-#[allow(clippy::uninlined_format_args)]
 pub mod test_util;
 
 /// Enum to configure the cluster state storage backend.
@@ -386,6 +383,17 @@ pub trait JobState: Send + Sync {
         job_id: &JobId,
     ) -> Result<Option<ExecutionGraphBox>>;
 
+    /// Returns the overview of a job whose graph [`Self::get_execution_graph`]
+    /// would return. The default copies the graph; a store that holds graphs
+    /// should override it to avoid the copy.
+    async fn get_job_overview(&self, job_id: &JobId) -> Result<Option<JobOverview>> {
+        Ok(self
+            .get_execution_graph(job_id)
+            .await?
+            .as_ref()
+            .map(JobOverview::from))
+    }
+
     /// Persists the current state of an owned job.
     ///
     /// Implementations are responsible for applying any backend-specific retry policy.
@@ -656,34 +664,13 @@ fn bind_one(
         is_collapse,
     );
     let executor_id = budget.executor_id.clone();
-    // task_id is the append-order slot in `task_infos` — since we're
-    // about to push, that's `task_infos.len()`. `(job_id, stage_id,
-    // task_id)` is globally unique.
-    let task_id = running_stage.task_infos.len();
-    let task_attempt = input_partition_ids
-        .iter()
-        .map(|pid| running_stage.task_failure_numbers[*pid])
-        .max()
-        .unwrap_or(0);
-    let mut task_info = create_task_info(executor_id.clone(), task_id);
-    task_info.global_input_partition_ids = input_partition_ids.clone();
-    task_info.vcores_consumed = vcores_consumed;
-    running_stage.task_infos.push(task_info);
-    let key = TaskKey {
-        job_id: job_id.clone(),
-        stage_id: running_stage.stage_id,
-        task_id,
-    };
-    let task_desc = TaskDescription {
-        session_id: session_id.to_string(),
-        key,
-        stage_attempt_num: running_stage.stage_attempt_num,
-        task_attempt,
-        global_input_partition_ids: input_partition_ids,
+    let task_desc = running_stage.append_task(
+        session_id,
+        job_id,
+        &executor_id,
+        input_partition_ids,
         vcores_consumed,
-        plan: running_stage.plan.clone(),
-        session_config: running_stage.session_config.clone(),
-    };
+    );
     budget.vcores -= vcores_consumed;
     Some((executor_id, task_desc))
 }

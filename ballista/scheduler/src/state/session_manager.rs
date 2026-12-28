@@ -187,8 +187,8 @@ mod test {
         Ok(())
     }
 
-    /// A builder that hands out one state, as the standalone scheduler built
-    /// from a client's state does, already shares its cache.
+    /// A builder that hands out states sharing one runtime, as the standalone
+    /// scheduler built from a client's state does, already shares its cache.
     #[test]
     fn test_share_file_statistics_cache_skips_rebuild_when_shared() -> Result<()> {
         let state = SessionStateBuilder::new().build();

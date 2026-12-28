@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::DetachedState;
 use ballista_core::execution_plans::{
     CoalescePlan, SkewJoinPlan, stats_for_partition, stats_for_partitions,
 };
@@ -384,6 +385,27 @@ impl ExchangeExec {
             canonical.broadcast,
             self.inactive_stage,
         )
+    }
+
+    /// This exchange, over its input, with copies of its stage's state
+    /// from `state`, which exchanges sharing that state share too.
+    pub(crate) fn detached(&self, state: &mut DetachedState) -> Self {
+        let mut exchange = Self::new_with_details(
+            self.input.clone(),
+            self.partitioning.clone(),
+            self.plan_id,
+            state.stage_ids.of(&self.stage_id),
+            state.shuffle_partitions.of(&self.shuffle_partitions),
+            state.column_statistics.of(&self.column_statistics),
+            state.coalesce.of(&self.coalesce),
+            state
+                .range_repartition_routing
+                .of(&self.range_repartition_routing),
+            self.broadcast,
+            self.inactive_stage,
+        );
+        exchange.skew_join = state.skew_join.of(&self.skew_join);
+        exchange
     }
 
     /// Identifies the stage state this exchange shares with its other

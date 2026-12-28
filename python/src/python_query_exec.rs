@@ -31,7 +31,7 @@ use ballista_core::execution_plans::{
 use ballista_core::planner::scans_only_information_schema;
 use ballista_core::serde::protobuf::GetJobMetricsResult;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
-use datafusion::arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use datafusion::arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::Session;
@@ -75,7 +75,7 @@ impl PythonClient {
         &self,
         query: Vec<u8>,
         schema: SchemaRef,
-    ) -> Result<(String, Py<PyAny>, ArrowArrayStreamReader)> {
+    ) -> Result<(String, Py<PyAny>, RecordBatchStreamReader)> {
         let schema_ipc = schema_to_ipc(&schema)?;
         Python::attach(|py| {
             let params = py
@@ -96,7 +96,7 @@ impl PythonClient {
                 .cast::<FFI_ArrowArrayStream>();
             // Moves the stream out, leaving a released one in the capsule.
             let stream = unsafe { FFI_ArrowArrayStream::from_raw(stream.as_ptr()) };
-            let reader = ArrowArrayStreamReader::try_new(stream)
+            let reader = RecordBatchStreamReader::try_new(stream)
                 .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
             Ok::<_, PyErr>((job_id, job.unbind(), reader))
         })
@@ -304,7 +304,7 @@ impl ExecutionPlan for PythonDistributedQueryExec {
 /// Reads `reader` batch by batch on the blocking pool, as every batch is
 /// produced by Python, and closes the job once the stream is dropped.
 fn record_batches(
-    reader: ArrowArrayStreamReader,
+    reader: RecordBatchStreamReader,
     guard: JobGuard,
 ) -> futures::stream::BoxStream<'static, Result<RecordBatch>> {
     futures::stream::try_unfold(Some((reader, guard)), |state| async move {
@@ -521,7 +521,10 @@ impl QueryPlanner for PythonClientQueryPlanner {
             LogicalPlan::EmptyRelation(_) => {
                 Ok(Arc::new(EmptyExec::new(Arc::new(Schema::empty()))))
             }
-            LogicalPlan::DescribeTable(_) => {
+            LogicalPlan::Show(_) => {
+                // SHOW and DESCRIBE statements read this context's catalog
+                // and cannot be serialized, so they are planned here rather
+                // than on the cluster.
                 self.local_planner
                     .create_physical_plan(logical_plan, session)
                     .await

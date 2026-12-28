@@ -50,9 +50,7 @@ pub mod adaptive {
     pub use super::aqe::adaptive_rules::{AdaptiveRule, AdaptiveRules};
     pub use super::aqe::execution_plan::ExchangeExec;
 }
-/// Links the jobs behind a `DataFrame::cache()` query so none of them blocks.
 pub(crate) mod cache_linker;
-/// Cross-job registry of materialized `DataFrame::cache()` results.
 pub mod cache_registry;
 mod distributed_explain;
 /// Execution graph representation and management.
@@ -198,7 +196,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T,
         )
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_with_task_launcher(
         cluster: BallistaCluster,
         codec: BallistaCodec<T, U>,

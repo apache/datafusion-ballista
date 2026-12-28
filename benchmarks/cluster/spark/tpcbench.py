@@ -143,12 +143,20 @@ def is_select(statement):
     )
 
 
+# A column alias written as a string literal, `as '30 days'`. The TPC-DS query
+# files use these (q16, q32, q50, q62, q92, q94, q95, q99) and DataFusion
+# accepts them, but Spark SQL does not.
+QUOTED_ALIAS = re.compile(r"(?i)\b(as\s+)'([^'`]*)'")
+
+
 def load_statements(queries_dir, number, renames):
-    """The statements of qN.sql. Views become temp views, replaced if a failed run left one."""
+    """The statements of qN.sql. Views become temp views, replaced if a failed run left one.
+    Aliases written as string literals become backquoted identifiers."""
     with open(os.path.join(queries_dir, f"q{number}.sql")) as f:
         text = f.read()
     for spec, generated in renames:
         text = re.sub(rf"\b{spec}\b", generated, text)
+    text = QUOTED_ALIAS.sub(r"\1`\2`", text)
     statements = []
     for statement in text.split(";"):
         statement = statement.strip()

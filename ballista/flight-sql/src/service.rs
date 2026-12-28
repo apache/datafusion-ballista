@@ -31,7 +31,7 @@ use arrow_flight::flight_service_server::FlightService;
 use arrow_flight::sql::server::FlightSqlService;
 use arrow_flight::sql::{
     ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest,
-    ActionCreatePreparedStatementResult, Any, CommandGetCatalogs, CommandGetDbSchemas,
+    ActionCreatePreparedStatementResult, CommandGetCatalogs, CommandGetDbSchemas,
     CommandGetSqlInfo, CommandGetTableTypes, CommandGetTables, CommandGetXdbcTypeInfo,
     CommandPreparedStatementQuery, CommandStatementQuery, CommandStatementUpdate,
     ProstMessageExt, SqlInfo, TicketStatementQuery,
@@ -43,11 +43,11 @@ use arrow_flight::{
     HandshakeResponse, IpcMessage, SchemaAsIpc, Ticket,
 };
 use ballista_core::error::BallistaError;
-use ballista_core::flight_proxy_service::BallistaFlightProxyService;
 use ballista_core::planner::scans_only_information_schema;
 use ballista_core::serde::protobuf;
 use ballista_core::serde::protobuf::PartitionLocation;
 use ballista_core::serde::scheduler::{Action as BallistaAction, ShuffleFileKind};
+use ballista_core::serving::{ForwardingBackend, ServingFlightService};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::logical_expr::{DdlStatement, LogicalPlan, Statement};
 use datafusion::prelude::SessionContext;
@@ -83,13 +83,13 @@ type DoGetStream =
 ///
 /// Clients send SQL text; the frontend plans it against the session's catalog,
 /// submits the plan through a [`QueryBackend`], and hands back one
-/// `FlightEndpoint` per output partition. `DoGet` on those tickets is proxied
+/// `FlightEndpoint` per output partition. `DoGet` on those tickets is forwarded
 /// to the executor holding the partition, so clients never need to reach
 /// executors themselves, which keeps the frontend usable behind NAT, Docker,
 /// and Kubernetes.
 pub struct BallistaFlightSqlService<B: QueryBackend> {
     backend: Arc<B>,
-    proxy: BallistaFlightProxyService,
+    partitions: ServingFlightService<ForwardingBackend>,
     auth: Arc<dyn Authenticator>,
     store: Arc<SessionStore>,
     /// Starts the task that expires idle sessions. It is started on the first
@@ -101,15 +101,15 @@ pub struct BallistaFlightSqlService<B: QueryBackend> {
 }
 
 impl<B: QueryBackend> BallistaFlightSqlService<B> {
-    /// Builds a frontend over `backend`, using `proxy` to stream partition
-    /// data back from executors.
+    /// Builds a frontend over `backend` that fetches partitions from executors
+    /// through `partitions`.
     ///
     /// The service authenticates nobody until an [`Authenticator`] is supplied
     /// via [`with_authenticator`](Self::with_authenticator).
-    pub fn new(backend: Arc<B>, proxy: BallistaFlightProxyService) -> Self {
+    pub fn new(backend: Arc<B>, partitions: ForwardingBackend) -> Self {
         Self {
             backend,
-            proxy,
+            partitions: ServingFlightService::new(partitions),
             auth: Arc::new(AnonymousAuthenticator),
             store: Arc::new(SessionStore::new(DEFAULT_TTL)),
             reaper: Once::new(),
@@ -153,7 +153,7 @@ impl<B: QueryBackend> BallistaFlightSqlService<B> {
     ///
     /// Every handler calls this, including those that only return static
     /// metadata, so a client without a valid token gets nothing from the
-    /// Flight SQL surface. `do_get_fallback` is the one exception; see there.
+    /// Flight SQL surface.
     fn session_id(&self, metadata: &MetadataMap) -> Result<String, Status> {
         self.ensure_reaper();
         match bearer_token(metadata) {
@@ -411,8 +411,8 @@ async fn execute_locally(
     Ok((schema, batches))
 }
 
-/// Turns a shuffle partition into the ticket payload the Flight proxy already
-/// knows how to redeem.
+/// Turns a shuffle partition into the ticket payload executors already know
+/// how to redeem.
 fn partition_handle(
     location: PartitionLocation,
 ) -> Result<StatementHandle, BallistaError> {
@@ -582,26 +582,6 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
         Ok(response)
     }
 
-    /// Redeems tickets that are not Flight SQL commands.
-    ///
-    /// Ballista's own Rust client fetches shuffle output with a
-    /// `ballista.protobuf.Action` ticket. When the Flight SQL frontend is
-    /// mounted it replaces the standalone proxy on the scheduler's port, so it
-    /// has to keep serving those tickets.
-    ///
-    /// Those clients do not take part in the Flight SQL handshake, so this is
-    /// the one path that checks no token: anyone who can reach the port can
-    /// fetch any partition they can name, exactly as with the standalone proxy.
-    /// That is why the authenticator isolates sessions rather than securing
-    /// the cluster.
-    async fn do_get_fallback(
-        &self,
-        request: Request<Ticket>,
-        _message: Any,
-    ) -> Result<Response<DoGetStream>, Status> {
-        self.proxy.do_get(request).await
-    }
-
     async fn get_flight_info_statement(
         &self,
         query: CommandStatementQuery,
@@ -713,14 +693,13 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
 
         match handle {
             StatementHandle::Partition(action) => {
-                // Unwrap back to the executor-facing ticket and let the proxy
-                // redeem it. The proxy dials the executor with a fresh request,
-                // so the client's credentials are not forwarded onwards.
+                // Unwrap back to the executor-facing ticket and forward it in a
+                // fresh request, so the client's credentials go no further.
                 //
-                // The ticket is not bound to the session: `do_get_fallback`
-                // serves the same action to any caller, so binding it here
-                // would protect nothing.
-                self.proxy
+                // The ticket is not bound to the session: it is not signed, so
+                // any authenticated client can build one for any partition, and
+                // binding it would protect nothing.
+                self.partitions
                     .do_get(Request::new(Ticket {
                         ticket: action.into(),
                     }))
@@ -744,7 +723,7 @@ impl<B: QueryBackend> FlightSqlService for BallistaFlightSqlService<B> {
                 // finish one partition until the others are being read.
                 let partitions =
                     futures::future::try_join_all(actions.into_iter().map(|action| {
-                        self.proxy.do_get(Request::new(Ticket {
+                        self.partitions.do_get(Request::new(Ticket {
                             ticket: action.into(),
                         }))
                     }))

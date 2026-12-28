@@ -22,6 +22,7 @@ mod common;
 mod null_aware {
     use std::fs;
     use std::path::Path;
+    use std::time::Duration;
 
     use crate::common::{
         ballista_state, check_matches, collect_text, datafusion_context,
@@ -144,6 +145,34 @@ mod null_aware {
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n\n"));
     }
 
+    /// `IN` and `NOT IN` over an empty subquery with a NULL on the left. With
+    /// the adaptive planner this never returned (#2955), so each run is
+    /// bounded by a timeout.
+    #[tokio::test]
+    async fn in_and_not_in_empty_subquery() {
+        let sql = "WITH empty AS (SELECT 10 WHERE false) \
+                   SELECT NULL IN (SELECT * FROM empty), NULL NOT IN (SELECT * FROM empty) \
+                   FROM (SELECT 1) t";
+        let expected = collect_text(&datafusion_context(), sql).await;
+
+        let mut mismatches = vec![];
+        for adaptive in ["true", "false"] {
+            let state =
+                ballista_state(&[("ballista.planner.adaptive.enabled", adaptive)]);
+            let ctx = SessionContext::standalone_with_state(state).await.unwrap();
+            let label = format!("adaptive={adaptive}");
+            let run = check_matches(&ctx, &label, sql, &expected, &mut mismatches);
+            if tokio::time::timeout(Duration::from_secs(60), run)
+                .await
+                .is_err()
+            {
+                mismatches.push(format!("[{label}] did not finish in 60 s"));
+            }
+        }
+
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n\n"));
+    }
+
     #[tokio::test]
     async fn not_in_with_null_in_subquery() {
         run_case("with_null", true).await;
@@ -152,5 +181,31 @@ mod null_aware {
     #[tokio::test]
     async fn not_in_without_null_in_subquery() {
         run_case("without_null", false).await;
+    }
+
+    /// A constant on the left of `NOT IN` keeps the plan's schema and rows,
+    /// under both planners. The second case returns rows, so its batches are
+    /// checked even though the first case returns none.
+    #[tokio::test]
+    async fn constant_not_in_keeps_the_plan_schema() {
+        for (t2, expected_rows) in [("(1), (NULL)", 0), ("(3)", 2)] {
+            let sql = format!(
+                "WITH t1(id) AS (VALUES (1), (2)), t2(id) AS (VALUES {t2}) \
+                 SELECT id FROM t1 WHERE 1 NOT IN (SELECT id FROM t2) ORDER BY id"
+            );
+            for adaptive in ["true", "false"] {
+                let label = format!("t2 = {t2}, adaptive = {adaptive}");
+                let ctx = SessionContext::standalone().await.unwrap();
+                set_option(&ctx, "ballista.planner.adaptive.enabled", adaptive).await;
+                let df = ctx.sql(&sql).await.unwrap();
+                let schema = df.schema().inner().clone();
+                let batches = df.collect().await.unwrap();
+                for batch in &batches {
+                    assert_eq!(batch.schema(), schema, "{label}");
+                }
+                let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+                assert_eq!(rows, expected_rows, "{label}");
+            }
+        }
     }
 }

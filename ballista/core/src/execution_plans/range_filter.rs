@@ -199,7 +199,6 @@ impl RangeFilterExec {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn try_new_inner(
         input: Arc<dyn ExecutionPlan>,
         filter_expr: Arc<dyn PhysicalExpr>,

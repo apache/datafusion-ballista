@@ -56,6 +56,8 @@ fn main() -> Result<()> {
     let log_filter = EnvFilter::new(rust_log.unwrap_or_else(|_| "info".to_string()));
     tracing_subscriber::fmt()
         .with_ansi(false)
+        // A failed log write (for example to a full disk) must not panic.
+        .log_internal_errors(false)
         .with_writer(std::io::stdout)
         .with_env_filter(log_filter)
         .init();
