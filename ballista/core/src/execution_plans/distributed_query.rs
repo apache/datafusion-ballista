@@ -1404,7 +1404,8 @@ mod test {
         CancelJobParams, CancelJobResult, CleanJobDataParams, CleanJobDataResult,
         CreateUpdateSessionParams, CreateUpdateSessionResult, ExecuteQueryParams,
         ExecuteQueryResult, ExecuteQuerySuccessResult, ExecutorStoppedParams,
-        ExecutorStoppedResult, FailedJob, GetJobMetricsParams, GetJobMetricsResult,
+        ExecutorStoppedResult, FailedJob, FetchRuntimeFilterParams,
+        FetchRuntimeFilterResult, GetJobMetricsParams, GetJobMetricsResult,
         GetJobStatusParams, GetJobStatusResult, HeartBeatParams, HeartBeatResult,
         JobStatus, PipelinedPartitionLocation, PollWorkParams, PollWorkResult, QueuedJob,
         RegisterExecutorParams, RegisterExecutorResult, RemoveSessionParams,
@@ -1633,6 +1634,13 @@ mod test {
             &self,
             _: Request<RemoveSessionParams>,
         ) -> GrpcResult<RemoveSessionResult> {
+            not_called()
+        }
+
+        async fn fetch_runtime_filter(
+            &self,
+            _: Request<FetchRuntimeFilterParams>,
+        ) -> GrpcResult<FetchRuntimeFilterResult> {
             not_called()
         }
 
