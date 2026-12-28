@@ -159,7 +159,7 @@ usage() {
     echo "  -s [STAGE_ID]  display stage_plan for the given stage, or all stages if omitted (combinable)"
     echo "  -w             displays result with no word wrap (horizontal scroll)"
     echo "  -t             display plans as tree render (where applicable)"
-    echp "  -m             display stage metrics (if available)"
+    echo "  -m             display stage metrics (if available)"
     echo ""
     echo "  Mode flags are cumulative — each selected mode is printed in order."
     echo "  Example: $(basename "$0") -p -l   prints physical plan then logical plan."
