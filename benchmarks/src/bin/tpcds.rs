@@ -70,7 +70,8 @@ const SKIP: &[(usize, &str)] = &[];
 /// Column renames applied to the query text before planning, as
 /// `(query text, tpcgen-cli)` pairs.
 ///
-/// `tpcgen-cli` names three columns differently from the TPC-DS spec, and the
+/// `tpcgen-cli` names three columns differently from the TPC-DS spec (and
+/// older Spark TPC-DS kits a fourth), and the
 /// DataFusion query text follows the spec, so these queries would otherwise
 /// fail at plan time with "column not found". These are pure renames -- the
 /// data is present under the other name -- so rewriting the reference is
@@ -93,6 +94,9 @@ const COLUMN_RENAMES: &[(&str, &str)] = &[
     ("r_reason_desc", "r_reason_description"),
     // catalog_returns: affects q81.
     ("cr_return_amt_inc_tax", "cr_return_amount_inc_tax"),
+    // customer: affects q30. Data written with older Spark TPC-DS kits names
+    // the column `c_last_review_date`.
+    ("c_last_review_date_sk", "c_last_review_date"),
 ];
 
 #[derive(Debug, StructOpt)]
@@ -477,10 +481,12 @@ mod tests {
 
     #[test]
     fn column_renames_cover_every_spec_name() {
-        let sql = "ib_income_band_sk, r_reason_desc, cr_return_amt_inc_tax";
+        let sql = "ib_income_band_sk, r_reason_desc, cr_return_amt_inc_tax, \
+                   c_last_review_date_sk";
         assert_eq!(
             apply_column_renames(sql, COLUMN_RENAMES),
-            "ib_income_band_id, r_reason_description, cr_return_amount_inc_tax"
+            "ib_income_band_id, r_reason_description, cr_return_amount_inc_tax, \
+             c_last_review_date"
         );
     }
 
@@ -494,6 +500,7 @@ mod tests {
             "ib_income_band_id",
             "r_reason_description",
             "cr_return_amount_inc_tax",
+            "c_last_review_date",
         ]);
         assert_eq!(renames_needed(&tpcgen), COLUMN_RENAMES);
     }
@@ -506,6 +513,7 @@ mod tests {
             "ib_income_band_sk",
             "r_reason_desc",
             "cr_return_amt_inc_tax",
+            "c_last_review_date_sk",
         ]);
         assert!(renames_needed(&spec).is_empty());
     }
