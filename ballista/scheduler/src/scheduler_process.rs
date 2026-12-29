@@ -179,10 +179,11 @@ async fn bind_rest_api(
     })?;
 
     info!("REST API listening on {address:?}");
-    if !address.ip().is_loopback() {
+    if !address.ip().is_loopback() && config.rest_api_layer.is_none() {
         warn!(
             "The REST API has no authentication: anyone who can reach {address:?} can \
-             list and cancel jobs. Restrict network access to it."
+             list and cancel jobs. Restrict network access to it, or set \
+             SchedulerConfig::with_rest_api_layer."
         );
     }
     Ok(Some(listener))
@@ -454,11 +455,22 @@ mod tests {
     /// Sends one HTTP/1.1 request and returns the raw response.
     #[cfg(feature = "rest-api")]
     async fn send(address: SocketAddr, method: &str, path: &str) -> String {
+        send_with_headers(address, method, path, "").await
+    }
+
+    /// Like [`send`], with extra header lines that each end in `\r\n`.
+    #[cfg(feature = "rest-api")]
+    async fn send_with_headers(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &str,
+    ) -> String {
         use tokio::io::AsyncReadExt;
 
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}\r\n"
         );
         client.write_all(request.as_bytes()).await.unwrap();
         let mut response = String::new();
@@ -469,7 +481,9 @@ mod tests {
     /// Starts a scheduler serving gRPC and the REST API on ports of their own.
     /// Returns it with both addresses and the task that serves them.
     #[cfg(feature = "rest-api")]
-    async fn start_with_rest_api() -> (
+    async fn start_with_rest_api(
+        config: SchedulerConfig,
+    ) -> (
         SchedulerServer<LogicalPlanNode, PhysicalPlanNode>,
         [SocketAddr; 2],
         tokio::task::JoinHandle<ballista_core::error::Result<()>>,
@@ -478,7 +492,7 @@ mod tests {
 
         let config = SchedulerConfig {
             rest_api_port: 0,
-            ..Default::default()
+            ..config
         };
         let rest_api = bind_rest_api(&config).await.unwrap().unwrap();
         let grpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -497,7 +511,8 @@ mod tests {
     #[cfg(feature = "rest-api")]
     #[tokio::test]
     async fn grpc_port_does_not_serve_the_rest_api() {
-        let (_scheduler, [grpc, rest_api], _server) = start_with_rest_api().await;
+        let (_scheduler, [grpc, rest_api], _server) =
+            start_with_rest_api(SchedulerConfig::default()).await;
 
         for (method, path) in [("GET", "/api/jobs"), ("PATCH", "/api/job/some-job")] {
             let response = send(grpc, method, path).await;
@@ -517,10 +532,88 @@ mod tests {
         }
     }
 
+    /// Config whose REST API needs `Authorization: Bearer secret`.
+    #[cfg(feature = "rest-api")]
+    fn config_with_token() -> SchedulerConfig {
+        use axum::extract::Request;
+        use axum::middleware::{Next, from_fn};
+
+        SchedulerConfig::default().with_rest_api_layer(|routes| {
+            routes.layer(from_fn(async |request: Request, next: Next| match request
+                .headers()
+                .get(http::header::AUTHORIZATION)
+            {
+                Some(value) if value == "Bearer secret" => Ok(next.run(request).await),
+                _ => Err(StatusCode::UNAUTHORIZED),
+            }))
+        })
+    }
+
+    #[cfg(feature = "rest-api")]
+    #[tokio::test]
+    async fn rest_api_layer_can_require_authentication() {
+        let (_scheduler, [grpc, rest_api], _server) =
+            start_with_rest_api(config_with_token()).await;
+
+        for (method, path) in [
+            ("GET", "/api/jobs"),
+            ("GET", "/api/openapi.json"),
+            ("PATCH", "/api/job/some-job"),
+        ] {
+            for headers in ["", "Authorization: Bearer wrong\r\n"] {
+                let response = send_with_headers(rest_api, method, path, headers).await;
+                assert!(
+                    response.starts_with("HTTP/1.1 401"),
+                    "{method} {path} {headers}: {response}"
+                );
+            }
+        }
+        let headers = "Authorization: Bearer secret\r\n";
+        let response = send_with_headers(rest_api, "GET", "/api/jobs", headers).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+        // Probes can't send credentials.
+        for address in [grpc, rest_api] {
+            let response = send(address, "GET", "/healthz").await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
+    }
+
+    /// Browsers send the CORS preflight request without credentials, and only let a
+    /// page read a response, even a rejection, that has CORS headers.
+    #[cfg(feature = "rest-api")]
+    #[tokio::test]
+    async fn rest_api_layer_does_not_break_cors() {
+        let (_scheduler, [_, rest_api], _server) =
+            start_with_rest_api(config_with_token()).await;
+        let origin = "Origin: http://localhost:8080\r\n";
+
+        let preflight = format!(
+            "{origin}Access-Control-Request-Method: PATCH\r\n\
+             Access-Control-Request-Headers: authorization\r\n"
+        );
+        let response =
+            send_with_headers(rest_api, "OPTIONS", "/api/job/some-job", &preflight).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        // `*` does not cover this header.
+        assert!(
+            response.contains("access-control-allow-headers: authorization"),
+            "{response}"
+        );
+
+        let response = send_with_headers(rest_api, "GET", "/api/jobs", origin).await;
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        assert!(
+            response.contains("access-control-allow-origin: http://localhost:8080"),
+            "{response}"
+        );
+    }
+
     #[cfg(feature = "rest-api")]
     #[tokio::test]
     async fn shutdown_stops_both_listeners() {
-        let (scheduler, addresses, server) = start_with_rest_api().await;
+        let (scheduler, addresses, server) =
+            start_with_rest_api(SchedulerConfig::default()).await;
         for address in addresses {
             send(address, "GET", "/healthz").await;
         }

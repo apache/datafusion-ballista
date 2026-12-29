@@ -64,6 +64,11 @@ pub enum WorkAvailableReason {
 /// `Arc` rather than `Box` so [`SchedulerConfig`] remains [`Clone`].
 pub type OnWorkAvailableFn = Arc<dyn Fn(WorkAvailableReason) + Send + Sync>;
 
+/// Wraps the routes of the REST API, for example in a layer that authenticates
+/// requests. See [`SchedulerConfig::with_rest_api_layer`].
+#[cfg(feature = "rest-api")]
+pub type RestApiLayerFn = Arc<dyn Fn(axum::Router) -> axum::Router + Send + Sync>;
+
 /// Command-line configuration for the scheduler binary.
 #[cfg(feature = "build-binary")]
 #[derive(clap::Parser, Debug)]
@@ -472,13 +477,17 @@ pub struct SchedulerConfig {
     pub disable_rest_api: bool,
     #[cfg(feature = "rest-api")]
     /// Host name or IP address to serve the REST API on. The API has no
-    /// authentication and can cancel jobs, so the default is `127.0.0.1`,
-    /// which only this machine can reach.
+    /// authentication of its own and can cancel jobs, so the default is
+    /// `127.0.0.1`, which only this machine can reach.
     pub rest_api_bind_host: String,
     #[cfg(feature = "rest-api")]
     /// Port to serve the REST API on. Schedulers on one machine each need
     /// their own. Defaults to 50080.
     pub rest_api_port: u16,
+    #[cfg(feature = "rest-api")]
+    /// Wraps the REST API's routes, for example to authenticate requests.
+    /// See [`SchedulerConfig::with_rest_api_layer`].
+    pub rest_api_layer: Option<RestApiLayerFn>,
     #[cfg(feature = "rest-api")]
     /// Comma-separated list of allowed origins for CORS
     pub cors_allowed_origins: String,
@@ -549,6 +558,8 @@ impl Default for SchedulerConfig {
             rest_api_bind_host: "127.0.0.1".into(),
             #[cfg(feature = "rest-api")]
             rest_api_port: 50080,
+            #[cfg(feature = "rest-api")]
+            rest_api_layer: None,
             #[cfg(feature = "rest-api")]
             cors_allowed_origins: String::default(),
             #[cfg(feature = "rest-api")]
@@ -715,6 +726,47 @@ impl SchedulerConfig {
         authenticator: Arc<dyn ballista_flight_sql::Authenticator>,
     ) -> Self {
         self.override_flight_sql_authenticator = Some(authenticator);
+        self
+    }
+
+    /// Wraps the routes of the REST API, so that a scheduler that exposes it can
+    /// authenticate requests. `layer` can add any [`tower`] layer to the routes.
+    ///
+    /// It applies to every route of the API, including the Web TUI redirect. It
+    /// doesn't apply to CORS preflight requests, which browsers send without
+    /// credentials, to the health probes, or to the gRPC port.
+    ///
+    /// The API is served over plain HTTP, so put a proxy that adds TLS in front of
+    /// it before sending credentials over a network. The Ballista TUI doesn't send
+    /// any, so it can't use an API that requires them.
+    ///
+    /// ```
+    /// use axum::{extract::Request, http::StatusCode, middleware::{Next, from_fn}};
+    /// use ballista_scheduler::config::SchedulerConfig;
+    ///
+    /// fn is_allowed(request: &Request) -> bool {
+    ///     // check the `Authorization` header
+    /// #   request.headers().contains_key("authorization")
+    /// }
+    ///
+    /// let config = SchedulerConfig::default().with_rest_api_layer(|routes| {
+    ///     routes.layer(from_fn(async |request: Request, next: Next| {
+    ///         if is_allowed(&request) {
+    ///             Ok(next.run(request).await)
+    ///         } else {
+    ///             Err(StatusCode::UNAUTHORIZED)
+    ///         }
+    ///     }))
+    /// });
+    /// ```
+    ///
+    /// [`tower`]: https://docs.rs/tower
+    #[cfg(feature = "rest-api")]
+    pub fn with_rest_api_layer(
+        mut self,
+        layer: impl Fn(axum::Router) -> axum::Router + Send + Sync + 'static,
+    ) -> Self {
+        self.rest_api_layer = Some(Arc::new(layer));
         self
     }
 
@@ -976,6 +1028,8 @@ impl TryFrom<Config> for SchedulerConfig {
             rest_api_bind_host: opt.rest_api_bind_host,
             #[cfg(feature = "rest-api")]
             rest_api_port: opt.rest_api_port,
+            #[cfg(feature = "rest-api")]
+            rest_api_layer: None,
             #[cfg(feature = "rest-api")]
             cors_allowed_origins: opt.cors_allowed_origins,
             #[cfg(feature = "rest-api")]

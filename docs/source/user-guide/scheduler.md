@@ -116,6 +116,10 @@ network policy to let in only the ones you trust:
 ballista-scheduler --rest-api-bind-host 0.0.0.0
 ```
 
+If you embed the scheduler, `SchedulerConfig::with_rest_api_layer` can wrap the API's routes in a
+layer that authenticates requests. The `ballista-scheduler` binary has no option for this, and the TUI
+doesn't send credentials.
+
 | API                                    | Method | Description                                                       |
 | -------------------------------------- | ------ | ----------------------------------------------------------------- |
 | /api/openapi.json                      | GET    | Return OpenAPI v3 specification document for the REST API.        |
