@@ -27,7 +27,7 @@ use crate::state::aqe::optimizer_rule::{
     CoalescePartitionsRule, DelayJoinSelectionRule, DemoteUnsafeBroadcastJoinRule,
     DistributedExchangeRule, NormalizeInterleaveRule, OptimizeSkewedJoinRule,
     ParallelWindowRule, PinSubmittedShufflesRule, PrefixWindowRule,
-    PropagateEmptyExecRule, SelectJoinRule,
+    PropagateEmptyExecRule, SelectJoinRule, WindowGroupLimitRule,
 };
 use crate::state::aqe::plan_change_log::{Pass, PlanChangeLog};
 use crate::state::aqe::reuse_exchange::{ReuseKey, reuse_key};
@@ -906,6 +906,12 @@ impl AdaptivePlanner {
         // );
         //
         physical_optimizers.extend(Self::datafusion_optimizers());
+
+        // Rank each partition's rows before the shuffle that a `rank() <= K`
+        // filter reads, so the shuffle carries only the top rows. Needs the
+        // Sort and Repartition that DataFusion's chain places, and must run
+        // before DistributedExchangeRule turns that Repartition into a stage.
+        physical_optimizers.push(Arc::new(WindowGroupLimitRule::default()));
 
         // Rewrite bounded RANGE-frame windows into a range-shuffle so BWAG's
         // single-partition constraint is not a serial bottleneck. Runs AFTER
