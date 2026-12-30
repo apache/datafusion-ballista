@@ -122,6 +122,36 @@ mod standalone {
         assert_job_name_setting(&ctx).await
     }
 
+    #[tokio::test]
+    async fn should_plan_jobs_with_settings_set_after_start()
+    -> datafusion::error::Result<()> {
+        let ctx = SessionContext::standalone_with_state(state_with_config(
+            SessionConfig::new_with_ballista(),
+        ))
+        .await?;
+        register_alltypes(&ctx, "test").await;
+
+        // A job before the SET must leave the session's tables in place.
+        let batches = ctx.sql(ALLTYPES_GROUP_BY_SQL).await?.collect().await?;
+        assert!(!batches.is_empty());
+
+        // The standalone scheduler runs pull-staged, which rejects a pipelined
+        // job, so the query only fails if the scheduler sees the setting.
+        ctx.sql("SET ballista.execution.mode = pipelined")
+            .await?
+            .collect()
+            .await?;
+        let err = ctx
+            .sql(ALLTYPES_GROUP_BY_SQL)
+            .await?
+            .collect()
+            .await
+            .expect_err("a pipelined job on a pull-staged scheduler should fail");
+        assert!(err.to_string().contains("requires push-staged"), "{err}");
+
+        Ok(())
+    }
+
     // we testing if we can override default logical codec
     // in this specific test codec will throw exception which will
     // fail the query.
