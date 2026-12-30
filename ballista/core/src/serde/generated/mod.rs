@@ -19,12 +19,4 @@
 #[allow(clippy::all)]
 #[allow(missing_docs)]
 #[rustfmt::skip]
-#[cfg(not(docsrs))]
 pub mod ballista;
-
-#[cfg(docsrs)]
-#[allow(clippy::all)]
-#[allow(missing_docs)]
-pub mod ballista {
-    include!(concat!(env!("OUT_DIR"), "/ballista.rs"));
-}

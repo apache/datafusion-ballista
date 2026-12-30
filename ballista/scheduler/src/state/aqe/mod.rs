@@ -240,7 +240,6 @@ impl AdaptiveExecutionGraph {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn try_new_with_planner(
         scheduler_id: &str,
         job_id: &JobId,
@@ -285,7 +284,11 @@ impl AdaptiveExecutionGraph {
             .map(|_| {
                 let mut registry = runtime_filter::RuntimeFilterRegistry::default();
                 for (&id, stage) in &stages {
-                    registry.register(id, stage.plan());
+                    registry.register(
+                        id,
+                        stage.plan(),
+                        planner.probe_bindings(id, stage.plan()),
+                    );
                 }
                 registry
             });
@@ -622,7 +625,11 @@ impl AdaptiveExecutionGraph {
                             stage,
                         )?;
                         if let Some(registry) = &mut self.runtime_filters {
-                            registry.register(stage_id, stage.plan());
+                            registry.register(
+                                stage_id,
+                                stage.plan(),
+                                self.planner.probe_bindings(stage_id, stage.plan()),
+                            );
                         }
                         self.stages.insert(stage_id, stage);
                     }
@@ -710,7 +717,13 @@ impl AdaptiveExecutionGraph {
             return;
         };
         let plan = self.stages[&id].plan_arc();
-        match registry.prepare(id, plan.clone(), &self.stages) {
+        match registry.prepare(
+            id,
+            plan.clone(),
+            &self.stages,
+            &self.session_config,
+            self.planner.physical_codec.as_ref(),
+        ) {
             Ok(prepared) if !Arc::ptr_eq(&prepared, &plan) => {
                 let ExecutionStage::Running(stage) = self.stages.get_mut(&id).unwrap()
                 else {
@@ -891,8 +904,27 @@ fn cannot_rerun_finished_stage(stage_id: usize) -> String {
 }
 
 impl ExecutionGraph for AdaptiveExecutionGraph {
+    /// A copy of this graph whose planner shares no state with this one's
+    /// (see [`AdaptivePlanner::detached`]). A finished job's planner never
+    /// plans again, so its copy shares it, as does the copy of a planner that
+    /// can't be copied, which is logged.
     fn cloned(&self) -> ExecutionGraphBox {
-        Box::new(self.clone())
+        let mut copy = self.clone();
+        if matches!(
+            self.status.status,
+            Some(Status::Successful(_) | Status::Failed(_))
+        ) {
+            return Box::new(copy);
+        }
+        match self.planner.detached() {
+            Ok(planner) => copy.planner = planner,
+            Err(error) => warn!(
+                "Job {}: the copy of its graph shares its planner's state, as the \
+                 planner's plan can't be copied: {error}",
+                self.job_id
+            ),
+        }
+        Box::new(copy)
     }
 
     fn job_id(&self) -> &JobId {
@@ -950,12 +982,6 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
             .values()
             .all(|s| matches!(s, ExecutionStage::Successful(_)))
     }
-
-    // pub fn is_complete(&self) -> bool {
-    //     self.stages
-    //         .values()
-    //         .all(|s| matches!(s, ExecutionStage::Successful(_)))
-    // }
 
     /// Revive the execution graph by converting the resolved stages to running stages
     /// If any stages are converted, return true; else false.
@@ -1668,14 +1694,12 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
         let job_id = self.job_id.clone();
         let session_id = self.session_id.clone();
 
-        let ready_id = self.find_running_stage_id(&[]);
+        let ready_id = crate::state::execution_graph::lowest_ready_stage_id(&self.stages);
         if let Some(id) = ready_id {
             self.prepare_runtime_filters(id);
         }
         let mut next_task = ready_id.and_then(|id| self.stages.get_mut(&id).map(|stage| (id, stage))).map(|(stage_id, stage)| {
             if let ExecutionStage::Running(stage) = stage {
-                use ballista_core::serde::scheduler::TaskKey;
-
                 // pop_next_task hands out a single-partition task — the
                 // bind path sized to `exec.vcores` lives in cluster/mod.rs.
                 let input_partition_ids = stage.pending.next_slice(1);
@@ -1684,48 +1708,14 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
                         "Error getting next task for job {job_id}: Stage {stage_id} is ready but has no pending tasks"
                     )));
                 }
-                // task_id is the append slot in `task_infos` — assigned as
-                // `task_infos.len()` at bind time. `(job_id, stage_id, task_id)`
-                // is globally unique.
-                let task_id = stage.task_infos.len();
-                let task_attempt = input_partition_ids
-                    .iter()
-                    .map(|pid| stage.task_failure_numbers[*pid])
-                    .max()
-                    .unwrap_or(0);
-                let task_info = crate::state::execution_graph::TaskInfo {
-                    task_id,
-                    scheduled_time: timestamp_millis() as u128,
-                    // Those times will be updated when the task finish
-                    launch_time: 0,
-                    start_exec_time: 0,
-                    end_exec_time: 0,
-                    finish_time: 0,
-                    task_status: task_status::Status::Running(ballista_core::serde::protobuf::RunningTask {
-                        executor_id: executor_id.to_owned()
-                    }),
-                    global_input_partition_ids: input_partition_ids.clone(),
-                    vcores_consumed: input_partition_ids.len() as u32,
-                };
-                stage.task_infos.push(task_info);
-
-                let key = TaskKey {
-                    job_id,
-                    stage_id,
-                    task_id,
-                };
-
                 let vcores_consumed = input_partition_ids.len() as u32;
-                Ok(crate::state::execution_graph::TaskDescription {
-                    session_id,
-                    key,
-                    stage_attempt_num: stage.stage_attempt_num,
-                    task_attempt,
-                    global_input_partition_ids: input_partition_ids,
+                Ok(stage.append_task(
+                    &session_id,
+                    &job_id,
+                    executor_id,
+                    input_partition_ids,
                     vcores_consumed,
-                    plan: stage.plan.clone(),
-                    session_config: self.session_config.clone()
-                })
+                ))
             } else {
                 Err(BallistaError::General(format!("Stage {stage_id} is not a running stage")))
             }

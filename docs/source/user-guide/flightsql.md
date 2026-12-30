@@ -59,9 +59,7 @@ There is a second reason not to expose the port: Flight tickets carry the
 executor address the scheduler should fetch a partition from, and the scheduler
 does not verify that the address belongs to the cluster. A client that forges a
 ticket can make the scheduler open a gRPC connection to an arbitrary host and
-relay the response. This is a property of the existing Flight result proxy
-rather than of Flight SQL, but enabling Flight SQL is what makes the port
-something you would otherwise consider exposing.
+relay the response.
 
 Do not expose the port outside a trusted network. See
 [Authentication](#authentication) below.
@@ -195,10 +193,9 @@ its own Ballista session, so catalogs, prepared statements, and result tickets
 are no longer shared.
 
 An authenticator gives each client a session of its own. It is not a security
-boundary for the cluster: the same port also serves the scheduler's gRPC API,
-the REST API (with the `rest-api` feature), and Ballista's own partition-fetch
-tickets, none of which check a token. Keep the port on a trusted network even
-with an authenticator installed.
+boundary for the cluster: the same port also serves the scheduler's gRPC API
+and the REST API (with the `rest-api` feature), neither of which checks a token.
+Keep the port on a trusted network even with an authenticator installed.
 
 Alternatively, terminate authentication in a Tonic interceptor or a proxy in
 front of the scheduler and leave the frontend as-is.

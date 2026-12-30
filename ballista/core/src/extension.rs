@@ -80,6 +80,26 @@ pub fn ballista_window_functions() -> Vec<Arc<WindowUDF>> {
     all_default_window_functions()
 }
 
+/// Returns `functions` with each one updated for `config`, as DataFusion's
+/// `SessionState` does when it is built. Some functions depend on the
+/// configuration, such as `to_timestamp` on `datafusion.execution.time_zone`.
+pub fn scalar_functions_with_config(
+    functions: HashMap<String, Arc<ScalarUDF>>,
+    config: &datafusion::config::ConfigOptions,
+) -> HashMap<String, Arc<ScalarUDF>> {
+    functions
+        .into_iter()
+        .map(|(name, udf)| {
+            let udf = udf
+                .inner()
+                .with_updated_config(config)
+                .map(Arc::new)
+                .unwrap_or(udf);
+            (name, udf)
+        })
+        .collect()
+}
+
 /// Provides methods which adapt [SessionState]
 /// for Ballista usage
 pub trait SessionStateExt {

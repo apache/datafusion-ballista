@@ -45,7 +45,7 @@ use ballista_core::serde::scheduler::Action as BallistaAction;
 use ballista_core::serving::{
     BoxedFlightStream, ResultBackend, from_ballista_err, serve_do_get,
 };
-use ballista_core::utils::create_write_options;
+use ballista_core::utils::{compact_sparse_view_columns, create_write_options};
 use datafusion::arrow::ipc::CompressionType;
 
 use arrow_flight::{
@@ -156,7 +156,13 @@ impl ResultBackend for LocalDiskBackend {
                     let schema = opened.stream.schema();
                     let batches = opened
                         .stream
-                        .map_err(|e| FlightError::from(ArrowError::from(e)));
+                        .map_err(|e| FlightError::from(ArrowError::from(e)))
+                        // The encoder sends every data buffer of a view
+                        // column, including bytes no view points at.
+                        .map(|batch| {
+                            compact_sparse_view_columns(batch?)
+                                .map_err(|e| FlightError::ExternalError(Box::new(e)))
+                        });
                     Ok::<_, Status>(
                         FlightDataEncoderBuilder::new()
                             .with_schema(schema)
@@ -811,6 +817,40 @@ mod tests {
             .unwrap();
         assert_eq!(column.len(), 4);
         assert_eq!(column.values().len(), 3);
+    }
+
+    /// A few rows cut from a large batch still hold all of its string data,
+    /// which can exceed the gRPC message limit if it is sent along.
+    #[tokio::test]
+    async fn do_get_compacts_sparse_pipelined_view_columns() {
+        use datafusion::arrow::array::{AsArray, StringViewArray};
+
+        let strings = StringViewArray::from_iter_values(
+            (0..1000).map(|i| format!("a string too long to inline {i:04}")),
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(strings)])
+            .unwrap()
+            .slice(10, 2);
+
+        let batches = fetch_while_writing(batch.clone()).await;
+
+        assert_eq!(batches, vec![batch.clone()]);
+        let received: usize = batches[0]
+            .column(0)
+            .as_string_view()
+            .data_buffers()
+            .iter()
+            .map(|b| b.len())
+            .sum();
+        assert_eq!(
+            received,
+            batch.column(0).as_string_view().total_buffer_bytes_used()
+        );
     }
 
     #[tokio::test]

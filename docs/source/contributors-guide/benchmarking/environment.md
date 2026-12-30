@@ -88,8 +88,8 @@ Spark on the same cluster has always used this pattern via
 
 ## Queries
 
-The SQLBench-H phrasing of the 22 TPC-H queries from
-[apache/datafusion-benchmarks](https://github.com/apache/datafusion-benchmarks).
+The SQLBench-H phrasing of the 22 TPC-H queries, checked in at
+[`benchmarks/queries`](https://github.com/apache/datafusion-ballista/tree/main/benchmarks/queries).
 
 The harness that collected the Spark, Spark + Comet, and Trino results uses
 the same queries with the same substitution parameters. The only differences

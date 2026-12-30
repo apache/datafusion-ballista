@@ -31,7 +31,7 @@ use ballista_core::{
     serde::protobuf::scheduler_grpc_server::SchedulerGrpcServer,
 };
 use datafusion::DATAFUSION_VERSION;
-use datafusion::execution::SessionState;
+use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::prelude::SessionConfig;
 use datafusion_proto::protobuf::LogicalPlanNode;
 use datafusion_proto::protobuf::PhysicalPlanNode;
@@ -57,6 +57,9 @@ pub async fn new_standalone_scheduler() -> Result<SocketAddr> {
 /// Creates a standalone scheduler from an existing session state.
 ///
 /// Uses the session state's configuration and codecs to create the scheduler.
+/// Each query gets a session built from this state with the query's
+/// configuration, so settings changed with `SET` reach the scheduler and
+/// executors.
 pub async fn new_standalone_scheduler_from_state(
     session_state: &SessionState,
 ) -> Result<SocketAddr> {
@@ -65,7 +68,23 @@ pub async fn new_standalone_scheduler_from_state(
     let codec = BallistaCodec::new(logical, physical);
     let session_config = session_state.config().clone();
     let session_state = session_state.clone();
-    let session_builder = Arc::new(move |_: SessionConfig| Ok(session_state.clone()));
+    let session_builder = Arc::new(move |config: SessionConfig| {
+        // The state already has its catalogs. Creating the default one again
+        // would replace it in the shared catalog list and drop its tables.
+        let create_default = config.options().catalog.create_default_catalog_and_schema;
+        let mut state = SessionStateBuilder::new_from_existing(session_state.clone())
+            .with_config(config.set_bool(
+                "datafusion.catalog.create_default_catalog_and_schema",
+                false,
+            ))
+            .build();
+        state
+            .config_mut()
+            .options_mut()
+            .catalog
+            .create_default_catalog_and_schema = create_default;
+        Ok(state)
+    });
     let config_producer = Arc::new(move || session_config.clone());
 
     new_standalone_scheduler_with_builder(session_builder, config_producer, codec).await
@@ -102,7 +121,17 @@ pub async fn new_standalone_scheduler_with_builder(
 
     let metrics_collector = default_metrics_collector()?;
 
-    let mut scheduler_config = SchedulerConfig::default().with_scheduler_policy(policy);
+    // The gRPC server below uses the session's message size, so the scheduler
+    // has to size its poll responses, and the task launches it pushes to
+    // executors, against the same limit. The setting is 64-bit, so saturate
+    // rather than wrap.
+    let max_message_size =
+        u32::try_from(config.ballista_grpc_client_max_message_size()).unwrap_or(u32::MAX);
+    let mut scheduler_config = SchedulerConfig::default()
+        .with_scheduler_policy(policy)
+        .with_grpc_server_max_decoding_message_size(max_message_size)
+        .with_grpc_server_max_encoding_message_size(max_message_size)
+        .with_grpc_client_max_message_size(max_message_size);
 
     if let Some(resolver) = config.ballista_partition_sliceable_resolver() {
         scheduler_config = scheduler_config.with_partition_sliceable_resolver(resolver);

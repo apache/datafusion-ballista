@@ -17,7 +17,7 @@
 
 //! Ballista-specific logical optimizer rules.
 //!
-//! [`NotInSubqueryRewrite`](crate::optimizer::NotInSubqueryRewrite) rewrites
+//! [`NotInSubqueryRewrite`] rewrites
 //! uncorrelated `NOT IN (subquery)` filter
 //! predicates into a plain anti join combined with a one-row count aggregate,
 //! so the query never needs DataFusion's null-aware hash join. That join
@@ -26,12 +26,12 @@
 //! <https://github.com/apache/datafusion-ballista/issues/2198>). The rewritten
 //! plan uses only ordinary joins and aggregates and distributes normally.
 //!
-//! [`SemiJoinPushdown`](crate::optimizer::SemiJoinPushdown) moves semi and anti joins below the inner joins they
+//! [`SemiJoinPushdown`] moves semi and anti joins below the inner joins they
 //! were decorrelated above, so a subquery filters one join input instead of
-//! the joined result. [`SemiJoinReduction`](crate::optimizer::SemiJoinReduction) adds such a semi join for a join
+//! the joined result. [`SemiJoinReduction`] adds such a semi join for a join
 //! against a small, selectively filtered dimension table, so its filter
 //! applies before the joins in between; the scheduler runs it through
-//! [`apply_semi_join_reduction`](crate::optimizer::apply_semi_join_reduction)
+//! [`apply_semi_join_reduction`]
 //! before physical planning.
 
 mod semi_join_pushdown;

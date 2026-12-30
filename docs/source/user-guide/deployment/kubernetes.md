@@ -356,9 +356,9 @@ running when that time passes are lost, because the scheduler keeps its state in
 memory.
 
 Once the scheduler has no jobs left, it closes its connections, including those
-of result fetches through the embedded Flight proxy (deprecated) and Flight SQL.
-The tickets carry everything needed to fetch the partition, so with two or more
-schedulers behind the client-facing Service, another one serves such a fetch.
+of result fetches through Flight SQL. The tickets carry everything needed to
+fetch the partition, so with two or more schedulers behind the client-facing
+Service, another one serves such a fetch.
 The result service doesn't involve the scheduler at all. A job's status, and the
 Flight SQL results the scheduler computed itself, are kept only by the
 scheduler that ran the job.

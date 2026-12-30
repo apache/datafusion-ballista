@@ -27,25 +27,18 @@ pub const RESULT_FETCH_ENV: &str = "CHAOS_RESULT_FETCH";
 pub enum ResultFetch {
     /// Straight from the executors.
     Direct,
-    /// Through the scheduler's deprecated embedded proxy.
-    SchedulerProxy,
     /// Through a result service.
     ResultService,
 }
 
 impl ResultFetch {
     /// Every mode.
-    pub const ALL: [ResultFetch; 3] = [
-        ResultFetch::Direct,
-        ResultFetch::SchedulerProxy,
-        ResultFetch::ResultService,
-    ];
+    pub const ALL: [ResultFetch; 2] = [ResultFetch::Direct, ResultFetch::ResultService];
 
     /// The mode's value for [`RESULT_FETCH_ENV`].
     pub fn name(self) -> &'static str {
         match self {
             ResultFetch::Direct => "direct",
-            ResultFetch::SchedulerProxy => "proxy",
             ResultFetch::ResultService => "result-service",
         }
     }
@@ -108,8 +101,7 @@ fn resolve(
 mod tests {
     use super::*;
 
-    const K8S: [ResultFetch; 2] =
-        [ResultFetch::ResultService, ResultFetch::SchedulerProxy];
+    const K8S: [ResultFetch; 1] = [ResultFetch::ResultService];
 
     #[test]
     fn the_default_applies_unless_a_mode_is_forced() {

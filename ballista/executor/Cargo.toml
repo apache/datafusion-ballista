@@ -17,7 +17,7 @@
 
 [package]
 name = "ballista-executor"
-description = "Ballista Distributed Compute - Executor"
+description = "Apache DataFusion Ballista - Distributed Query Engine - Executor"
 license = { workspace = true }
 version = { workspace = true }
 homepage = { workspace = true }
@@ -68,7 +68,7 @@ datafusion = { workspace = true }
 datafusion-proto = { workspace = true }
 futures = { workspace = true }
 log = { workspace = true }
-lru = "0.19"
+lru = { workspace = true }
 memory-stats = { version = "1.2.0", features = ["always_use_statm"] }
 mimalloc = { workspace = true, optional = true }
 parking_lot = { workspace = true }
@@ -87,3 +87,6 @@ uuid = { workspace = true }
 # use libc on unix like platforms to set worker priority in DedicatedExecutor
 [target."cfg(unix)".dependencies.libc]
 version = "0.2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -28,7 +28,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
+use arrow_flight::flight_service_server::FlightServiceServer;
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use arrow_flight::sql::server::FlightSqlService;
 use arrow_flight::sql::{
@@ -39,14 +39,12 @@ use arrow_flight::sql::{
 use arrow_flight::{Action, FlightDescriptor, FlightInfo, Ticket};
 use async_trait::async_trait;
 use ballista_core::error::Result;
-use ballista_core::flight_proxy_service::BallistaFlightProxyService;
 use ballista_core::serde::decode_protobuf;
 use ballista_core::serde::protobuf::{
     ExecutorEndpoint, PartitionId, PartitionLocation, PipelinedPartitionLocation,
 };
-use ballista_core::serde::scheduler::{
-    Action as BallistaAction, ShuffleFileKind, ShuffleLayout,
-};
+use ballista_core::serde::scheduler::Action as BallistaAction;
+use ballista_core::serving::ForwardingBackend;
 use ballista_flight_sql::backend::{PipelinedOutput, QueryBackend, QueryResult};
 use ballista_flight_sql::{
     ANONYMOUS_SESSION, AnonymousAuthenticator, Authenticator, BallistaFlightSqlService,
@@ -174,7 +172,7 @@ type Service = BallistaFlightSqlService<StubBackend>;
 fn make_service(backend: Arc<StubBackend>) -> Service {
     BallistaFlightSqlService::new(
         backend,
-        BallistaFlightProxyService::new(4_194_304, 4_194_304, false, None),
+        ForwardingBackend::new(4_194_304, 4_194_304, false, None),
     )
 }
 
@@ -273,7 +271,7 @@ async fn select_produces_one_endpoint_per_partition_with_no_location() {
              connection; advertising the executor is what broke #1012"
         );
 
-        // The ticket must carry the executor-facing fetch action, so the proxy
+        // The ticket must carry the executor-facing fetch action, so the frontend
         // can redeem it without any extra server-side lookup.
         let handle = statement_ticket(&info, index).statement_handle;
         let action =
@@ -612,55 +610,6 @@ async fn unknown_tokens_are_rejected() {
         .expect_err("a stale token must not silently fall back to a shared session");
 
     assert_eq!(err.code(), Code::Unauthenticated);
-}
-
-/// The frontend replaces the standalone Flight proxy when mounted, so
-/// Ballista's own client tickets must still reach the proxy through
-/// arrow-flight's `do_get` dispatcher, which must not mistake them for Flight
-/// SQL commands.
-#[tokio::test]
-async fn ballista_client_tickets_reach_the_proxy() {
-    let backend = Arc::new(StubBackend::default());
-    let service = make_service(backend);
-
-    // An empty ticket decodes as an `Any` with no type, so the dispatcher
-    // hands it to the fallback, where the proxy rejects it as a client error.
-    let err = expect_err(
-        FlightService::do_get(&service, Request::new(Ticket::default())).await,
-        "an unrecognized ticket is a client error",
-    );
-    assert_eq!(err.code(), Code::InvalidArgument, "{err}");
-
-    // A well-formed Ballista ticket is handed to the proxy, which then fails
-    // to dial the (nonexistent) executor. Reaching a connection error is the
-    // assertion: it proves the ticket was routed and accepted.
-    let action = BallistaAction::FetchPartition {
-        job_id: "job".into(),
-        stage_id: 1,
-        partition_id: 0,
-        host: "127.0.0.1".to_string(),
-        port: 1,
-        file_id: None,
-        layout: ShuffleLayout::Passthrough,
-        file_kind: ShuffleFileKind::Data,
-        byte_ranges: vec![],
-    };
-    let encoded: ballista_core::serde::protobuf::Action = action.try_into().unwrap();
-    let err = expect_err(
-        FlightService::do_get(
-            &service,
-            Request::new(Ticket {
-                ticket: encoded.encode_to_vec().into(),
-            }),
-        )
-        .await,
-        "no executor is listening",
-    );
-    assert_ne!(
-        err.code(),
-        Code::InvalidArgument,
-        "the ticket itself must be accepted: {err}"
-    );
 }
 
 /// Each handshake gets its own session: catalog changes, prepared statements

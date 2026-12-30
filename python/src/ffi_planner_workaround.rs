@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Workaround for missing file-format support in `datafusion-ffi` 55.2.0.
+//! Workaround for missing file-format support in `datafusion-ffi` 56.0.0.
 //!
 //! datafusion-python replaces the codecs on an installed [`FFI_QueryPlanner`]
 //! with its own, so Ballista decodes every logical plan through a
@@ -34,7 +34,7 @@
 //!
 //! This relies on the private field layouts of `FFI_QueryPlanner` and
 //! `FFI_SessionRef`, mirrored below. It is only valid for the pinned
-//! `datafusion-ffi = "=55.2.0"`.
+//! `datafusion-ffi = "=56.0.0"`.
 //!
 //! The same codec also decodes inline Python UDF payloads locally. Decoded
 //! through the session's codec they would come back as foreign UDFs, which
@@ -68,7 +68,7 @@ use std::mem::MaybeUninit;
 use std::sync::{Arc, OnceLock};
 
 /// Same size and alignment as `datafusion_ffi::session::FFI_SessionRef`
-/// (55.2.0), which is `pub(crate)`. It is only passed through by value, so
+/// (56.0.0), which is `pub(crate)`. It is only passed through by value, so
 /// ownership moves to the callee and nothing here drops it. The struct is far
 /// larger than two registers, so every supported C ABI passes it in memory
 /// regardless of field types.
@@ -89,7 +89,7 @@ type CreatePhysicalPlanFn = unsafe extern "C" fn(
 ) -> FfiFuture<FFI_Result<SVec<u8>>>;
 type CloneFn = unsafe extern "C" fn(&FFI_QueryPlanner) -> FFI_QueryPlanner;
 
-/// Mirror of `datafusion_ffi::query_planner::FFI_QueryPlanner` (55.2.0).
+/// Mirror of `datafusion_ffi::query_planner::FFI_QueryPlanner` (56.0.0).
 /// Only ever accessed through a pointer cast from a real `FFI_QueryPlanner`.
 #[repr(C)]
 #[allow(dead_code)]

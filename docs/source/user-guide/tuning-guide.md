@@ -540,6 +540,7 @@ A full example, in staged and pipelined modes, from
 ```{literalinclude} ../../../examples/examples/standalone-dataframe-cache.rs
 :language: rust
 :start-after: under the License.
+:end-before: // Run by `cargo test`
 ```
 
 See the [DataFrame cache design](../contributors-guide/dataframe-cache.md) for

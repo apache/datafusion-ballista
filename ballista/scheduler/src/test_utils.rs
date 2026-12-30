@@ -63,8 +63,10 @@ use datafusion::test_util::scan_empty_with_partitions;
 use crate::cluster::{BallistaCluster, CacheState, JobStateEventStream};
 use crate::scheduler_server::event::QueryStageSchedulerEvent;
 
+use crate::state::aqe::{AdaptiveExecutionGraph, SchedulerExtensions};
 use crate::state::execution_graph::{
     ExecutionGraph, ExecutionStage, StaticExecutionGraph, TaskDescription,
+    lowest_ready_stage_id,
 };
 use crate::state::pipelined_graph::PipelinedExecutionGraph;
 use ballista_core::test_utils::tpch::{TPCH_TABLES, tpch_schema};
@@ -1129,26 +1131,16 @@ pub fn revive_graph_and_complete_next_stage_with_executor(
 ) -> Result<usize> {
     graph.revive();
 
-    // find the num_available_tasks of the next running stage
-    let num_available_tasks = graph
-        .stages()
-        .values()
-        .map(|stage| {
-            if let ExecutionStage::Running(stage) = stage {
-                stage.available_tasks()
-            } else {
-                0
-            }
-        })
-        .find(|num_available_tasks| num_available_tasks > &0)
-        .unwrap();
+    let next_stage_id = lowest_ready_stage_id(graph.stages()).unwrap();
+    let num_available_tasks = match &graph.stages()[&next_stage_id] {
+        ExecutionStage::Running(stage) => stage.available_tasks(),
+        _ => unreachable!("the lowest ready stage is a running stage"),
+    };
 
-    if num_available_tasks > 0 {
-        for _ in 0..num_available_tasks {
-            if let Some(task) = graph.pop_next_task(&executor.id).unwrap() {
-                let task_status = mock_completed_task(task, &executor.id);
-                graph.update_task_status(executor, vec![task_status], 1, 1)?;
-            }
+    for _ in 0..num_available_tasks {
+        if let Some(task) = graph.pop_next_task(&executor.id).unwrap() {
+            let task_status = mock_completed_task(task, &executor.id);
+            graph.update_task_status(executor, vec![task_status], 1, 1)?;
         }
     }
 
@@ -1156,24 +1148,28 @@ pub fn revive_graph_and_complete_next_stage_with_executor(
 }
 
 /// Completes every task the graph hands out, one executor "executor-id1"
-/// reporting them all, until no task is available.
-pub fn drain_tasks(graph: &mut dyn ExecutionGraph) -> Result<()> {
+/// reporting them all, until no task is available. Returns the stage and
+/// input partitions of each task, in the order they were handed out.
+pub fn drain_tasks(graph: &mut dyn ExecutionGraph) -> Result<Vec<(usize, Vec<usize>)>> {
     let executor = mock_executor("executor-id1".to_string());
     drain_tasks_with_executor(graph, &executor)
 }
 
 /// Completes every task the graph hands out to `executor` until no task is
-/// available.
+/// available. Returns the stage and input partitions of each task, in the
+/// order they were handed out.
 pub fn drain_tasks_with_executor(
     graph: &mut dyn ExecutionGraph,
     executor: &ExecutorMetadata,
-) -> Result<()> {
+) -> Result<Vec<(usize, Vec<usize>)>> {
+    let mut tasks = vec![];
     while let Some(task) = graph.pop_next_task(&executor.id)? {
+        tasks.push((task.key.stage_id, task.global_input_partition_ids.clone()));
         let task_status = mock_completed_task(task, &executor.id);
         graph.update_task_status(executor, vec![task_status], 1, 1)?;
     }
 
-    Ok(())
+    Ok(tasks)
 }
 
 /// The logical plan of `SELECT id, sum(gmv) FROM t GROUP BY id`, over a scan
@@ -1404,6 +1400,29 @@ pub async fn test_join_plan(partition: usize) -> StaticExecutionGraph {
         Arc::new(SessionConfig::new_with_ballista()),
     )
     .await
+}
+
+/// An adaptive graph of the join [`test_join_plan`] plans, whose two leaf
+/// stages run at once.
+pub(crate) async fn test_adaptive_join_plan(partition: usize) -> AdaptiveExecutionGraph {
+    let mut config = SessionConfig::new().with_target_partitions(partition);
+    config
+        .options_mut()
+        .optimizer
+        .enable_round_robin_repartition = false;
+    let ctx = SessionContext::new_with_config(config);
+
+    AdaptiveExecutionGraph::try_new(
+        "localhost:50050",
+        &"job".into(),
+        "",
+        &ctx,
+        &join_aggregate_sort_logical_plan(),
+        0,
+        SchedulerExtensions::default(),
+    )
+    .await
+    .unwrap()
 }
 
 /// Creates a test execution graph with a UNION ALL operation.

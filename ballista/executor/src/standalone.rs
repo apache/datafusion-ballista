@@ -108,6 +108,11 @@ pub async fn new_standalone_executor_from_builder(
 
     let config = config_producer();
     let max_message_size = config.ballista_grpc_client_max_message_size();
+    // The scheduler client keeps tonic's 4 MiB default unless told otherwise,
+    // so a larger task would fail every poll and never run.
+    let scheduler = scheduler
+        .max_decoding_message_size(max_message_size)
+        .max_encoding_message_size(max_message_size);
     let push_staged = matches!(
         config
             .ballista_config()
