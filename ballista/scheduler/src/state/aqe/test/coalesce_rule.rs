@@ -26,12 +26,13 @@
 
 use crate::state::aqe::planner::{AdaptivePlanner, AdaptiveStageInfo};
 use crate::state::aqe::test::{
-    coalesce_config, coalesce_context, mock_batch, partitions_with_byte_sizes,
-    register_partitioned_table,
+    coalesce_config, coalesce_context, mock_batch, mock_schema,
+    partitions_with_byte_sizes, register_partitioned_table,
 };
 use ballista_core::assert_plan;
 use datafusion::common::ScalarValue;
-use datafusion::prelude::SessionContext;
+use datafusion::datasource::MemTable;
+use datafusion::prelude::{SessionContext, col};
 use std::sync::Arc;
 
 /// Happy path: M=8 upstream partitions @ 50 bytes each, target=200.
@@ -503,6 +504,42 @@ async fn should_skip_coalesce_when_leaf_is_sorted() -> datafusion::error::Result
       SortPreservingMergeExec: [a@0 ASC NULLS LAST]
         RangeShuffleReaderExec: upstream_stage: 0, partitions: 8, ordering: a@0 ASC NULLS LAST, bounds: none
     ");
+
+    Ok(())
+}
+
+/// A hash exchange declares no ordering even when its input is sorted, and is
+/// read with the plain reader, so it is coalesced like any other. Here the
+/// table is sorted on `a` and the window repartitions it by `c`.
+#[tokio::test]
+async fn should_coalesce_hash_exchange_over_sorted_input() -> datafusion::error::Result<()>
+{
+    let ctx = coalesce_context(8, true);
+    let data = (0..8)
+        .map(|_| Ok(vec![mock_batch()?]))
+        .collect::<datafusion::error::Result<Vec<_>>>()?;
+    let table = MemTable::try_new(mock_schema(), data)?
+        .with_sort_order(vec![vec![col("a").sort(true, false)]]);
+    ctx.register_table("t", Arc::new(table))?;
+
+    let mut planner = AdaptivePlanner::from_physical_sql(
+        &ctx,
+        "select a, count(*) over (partition by c) from t",
+    )
+    .await?;
+
+    let _ = planner.runnable_stages()?.unwrap();
+    planner.finalise_stage_internal(0, partitions_with_byte_sizes(&[50; 8]))?;
+    let _ = planner.runnable_stages()?;
+
+    assert_plan!(planner.current_plan(),  @ r#"
+    AdaptiveDatafusionExec: is_final=true, plan_id=1, stage_id=1, stage_resolved=false
+      ProjectionExec: expr=[a@0 as a, count(Int64(1)) PARTITION BY [t.c] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@2 as count(*) PARTITION BY [t.c] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]
+        WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [t.c] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [t.c] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+          SortExec: expr=[c@1 ASC NULLS LAST], preserve_partitioning=[true]
+            ExchangeExec: partitioning=Hash([c@1], 8), plan_id=0, stage_id=0, stage_resolved=true, coalesce=2 of 8
+              DataSourceExec: partitions=8, partition_sizes=[1, 1, 1, 1, 1, 1, 1, 1], output_ordering=a@0 ASC NULLS LAST
+    "#);
 
     Ok(())
 }
