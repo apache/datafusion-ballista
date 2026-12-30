@@ -136,4 +136,33 @@ mod split_union {
             );
         }
     }
+
+    /// Unions sorted only because the sort key is a constant in each branch,
+    /// so DataFusion merges them without sorting.
+    #[rstest]
+    #[tokio::test]
+    async fn sorted_unions_of_constant_branches(#[values(false, true)] adaptive: bool) {
+        let reference = datafusion_context();
+        register_alltypes(&reference, "test").await;
+        let ctx = SessionContext::standalone_with_state(ballista_state(&[(
+            BALLISTA_ADAPTIVE_PLANNER_ENABLED,
+            &adaptive.to_string(),
+        )]))
+        .await
+        .unwrap();
+        register_alltypes(&ctx, "test").await;
+
+        for sql in [
+            "SELECT id FROM test WHERE id = 1 \
+             UNION ALL SELECT id FROM test WHERE id = 2 ORDER BY id",
+            "SELECT * FROM (SELECT count(*) AS n FROM test \
+             UNION ALL SELECT count(*) AS n FROM test WHERE id > 1) ORDER BY n",
+        ] {
+            assert_eq!(
+                collect_lines(&ctx, sql).await,
+                collect_lines(&reference, sql).await,
+                "adaptive={adaptive} differs for: {sql}"
+            );
+        }
+    }
 }
