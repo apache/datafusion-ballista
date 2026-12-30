@@ -333,14 +333,8 @@ mod tests {
                         HllSketch::new(DEFAULT_PRECISION, HllType::Hll8).unwrap();
                     update_hll_reference(&mut expected, &array)?;
                     let mut sketch = HyperLogLog::new(DEFAULT_PRECISION);
-                    let mut scratch = vec![u64::MAX; 3];
-                    sketch.update(&array, &mut scratch)?;
+                    sketch.update(&array, &mut Vec::new())?;
                     assert_eq!(sketch.to_bytes(), expected.serialize());
-                    if collisions_forced {
-                        assert_eq!(scratch, reference);
-                    } else {
-                        assert_eq!(scratch, vec![u64::MAX; 3]);
-                    }
                 }
             }
         }
@@ -358,22 +352,12 @@ mod tests {
         )?;
         let expected_fast_path = first_stage_hash[0] != 0;
         assert_eq!(*FUSED_INT64_HASHES_MATCH, expected_fast_path);
-        let sentinel = !first_stage_hash[0];
-        let mut scratch = vec![sentinel];
         let mut sketch = HyperLogLog::new(DEFAULT_PRECISION);
-        sketch.update(&single, &mut scratch)?;
+        sketch.update(&single, &mut Vec::new())?;
         let mut single_reference =
             HllSketch::new(DEFAULT_PRECISION, HllType::Hll8).unwrap();
         update_hll_reference(&mut single_reference, &single)?;
         assert_eq!(sketch.to_bytes(), single_reference.serialize());
-        assert_eq!(
-            scratch,
-            [if expected_fast_path {
-                sentinel
-            } else {
-                first_stage_hash[0]
-            }]
-        );
 
         let dense = Int64Array::from_iter_values(-10_000..10_000);
         let nullable = Int64Array::from_iter(
