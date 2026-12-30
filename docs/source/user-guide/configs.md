@@ -235,6 +235,52 @@ the mode and how a pipelined job runs.
 
 <!-- END GENERATED CONFIG REFERENCE -->
 
+## Redacting Secrets
+
+A session configuration can hold secrets, such as `s3.secret_access_key` or
+`s3.session_token`. Ballista decides which values to hide by matching their
+configuration keys against `ballista.redaction.regex`. A key is sensitive if any
+part of it matches. Only the key is matched, never the value.
+
+Ballista replaces sensitive values with `<redacted (length: N)>`, where `N` is
+the value's length in bytes, in these places:
+
+- log lines on the client, the scheduler and the executors
+- the scheduler's `GET /api/job/{job_id}/config` response, the event log and the
+  history server
+
+The default matches keys containing `secret`, `password`, `token`, `credential`,
+`access key`, `api key` or `private key` in any letter case, and with `.`, `_` or
+`-` separators where the default allows them. So `s3.access_key_id` is redacted too.
+
+A new value replaces the default rather than extending it. To add a key, keep the
+default's alternatives:
+
+```rust
+let config = SessionConfig::new_with_ballista().with_ballista_redaction_regex(
+    "(?i)secret|password|token|credential|access[._-]?key|api[_-]?key|private[_-]?key|my_tenant_id",
+)?;
+```
+
+or in SQL:
+
+```sql
+SET ballista.redaction.regex = '(?i)secret|password|token|my_tenant_id';
+```
+
+An invalid regular expression is rejected when the setting is made. An empty value is valid and matches every key, so it redacts all values rather than turning redaction off.
+
+This is a session setting, so a client can narrow it, or turn redaction off by setting a regex that matches nothing, but only for its own jobs. Redaction on other jobs is not affected. The S3 object store's own debug output always uses the default.
+
+<!-- BEGIN GENERATED CONFIG REFERENCE prefix=ballista.redaction. -->
+
+<!-- prettier-ignore -->
+| key                      | type | default                                                                                | description                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------ | ---- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ballista.redaction.regex | Utf8 | (?i)secret\|password\|token\|credential\|access[._-]?key\|api[_-]?key\|private[_-]?key | Regular expression that marks a configuration key as naming a secret. The values of matching keys are redacted in log lines, in the scheduler's `/api/job/{job_id}/config` response and in the event log. It is matched against the key only, and any part of the key may match. It is a session setting, so a client can widen or narrow it, and even turn redaction off, for its own jobs. |
+
+<!-- END GENERATED CONFIG REFERENCE -->
+
 ## Testing and Fault Injection
 
 These settings drive chaos-monkey fault injection and exist for robustness
