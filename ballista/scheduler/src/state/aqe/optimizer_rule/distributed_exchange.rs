@@ -733,16 +733,12 @@ mod tests {
             .optimize(input, &config_with_broadcast_threshold(64 * 1024 * 1024))
             .unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        let coalesce = adaptive
-            .input()
-            .downcast_ref::<CoalescePartitionsExec>()
-            .unwrap();
-        assert!(
-            coalesce.children()[0].is::<DataSourceExec>(),
-            "small scan should stay inline, got {}",
-            coalesce.children()[0].name()
-        );
+        // The small scan stays inline, with no exchange above it.
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+          CoalescePartitionsExec
+            DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
     }
 
     #[test]
@@ -755,16 +751,13 @@ mod tests {
             .optimize(input, &config_with_broadcast_threshold(1))
             .unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        let coalesce = adaptive
-            .input()
-            .downcast_ref::<CoalescePartitionsExec>()
-            .unwrap();
-        assert!(
-            coalesce.children()[0].is::<ExchangeExec>(),
-            "oversized scan should keep its stage boundary, got {}",
-            coalesce.children()[0].name()
-        );
+        // The oversized scan keeps its stage boundary.
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
+          CoalescePartitionsExec
+            ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+              DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
     }
 
     #[test]
@@ -777,16 +770,13 @@ mod tests {
             .optimize(input, &config_with_broadcast_threshold(0))
             .unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        let coalesce = adaptive
-            .input()
-            .downcast_ref::<CoalescePartitionsExec>()
-            .unwrap();
-        assert!(
-            coalesce.children()[0].is::<ExchangeExec>(),
-            "threshold 0 disables inlining, got {}",
-            coalesce.children()[0].name()
-        );
+        // Threshold 0 disables inlining.
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
+          CoalescePartitionsExec
+            ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+              DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
     }
 
     #[test]
@@ -812,16 +802,14 @@ mod tests {
             .optimize(input, &config_with_broadcast_threshold(64 * 1024 * 1024))
             .unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        let coalesce = adaptive
-            .input()
-            .downcast_ref::<CoalescePartitionsExec>()
-            .unwrap();
-        assert!(
-            coalesce.children()[0].is::<ExchangeExec>(),
-            "selective filter should keep its stage boundary, got {}",
-            coalesce.children()[0].name()
-        );
+        // The selective filter keeps its stage boundary.
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
+          CoalescePartitionsExec
+            ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+              FilterExec: a@0 = 1
+                DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
     }
 
     #[test]
@@ -849,16 +837,14 @@ mod tests {
             .optimize(input, &config_with_broadcast_threshold(64 * 1024 * 1024))
             .unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        let coalesce = adaptive
-            .input()
-            .downcast_ref::<CoalescePartitionsExec>()
-            .unwrap();
-        assert!(
-            coalesce.children()[0].is::<ExchangeExec>(),
-            "aggregate pipeline should keep its stage boundary, got {}",
-            coalesce.children()[0].name()
-        );
+        // The aggregate pipeline keeps its stage boundary.
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
+          CoalescePartitionsExec
+            ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+              AggregateExec: mode=Partial, gby=[a@0 as a], aggr=[]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+        ");
     }
 
     #[test]
@@ -870,20 +856,13 @@ mod tests {
 
         let result = rule.optimize(coalesce, &config()).unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        let coalesce_out = adaptive
-            .input()
-            .downcast_ref::<CoalescePartitionsExec>()
-            .unwrap();
-        let child = coalesce_out.children()[0];
-        assert!(
-            child.downcast_ref::<ExchangeExec>().is_some(),
-            "direct child should remain ExchangeExec"
-        );
-        assert!(
-            child.children()[0].downcast_ref::<ExchangeExec>().is_none(),
-            "ExchangeExec should not wrap another ExchangeExec"
-        );
+        // The direct child stays the one exchange, not wrapped in another.
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+          CoalescePartitionsExec
+            ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+              StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     #[test]
@@ -899,17 +878,14 @@ mod tests {
 
         let result = rule.optimize(outer, &config()).unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        let outer_coalesce = adaptive
-            .input()
-            .downcast_ref::<CoalescePartitionsExec>()
-            .unwrap();
-        assert!(
-            outer_coalesce.children()[0]
-                .downcast_ref::<ExchangeExec>()
-                .is_none(),
-            "should not inject ExchangeExec when unresolved exchange is in subtree"
-        );
+        // No exchange between the two coalesces.
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+          CoalescePartitionsExec
+            CoalescePartitionsExec
+              ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+                StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     #[test]
@@ -924,17 +900,15 @@ mod tests {
 
         let result = rule.optimize(outer, &config()).unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        let outer_coalesce = adaptive
-            .input()
-            .downcast_ref::<CoalescePartitionsExec>()
-            .unwrap();
-        assert!(
-            outer_coalesce.children()[0]
-                .downcast_ref::<ExchangeExec>()
-                .is_some(),
-            "should inject ExchangeExec when subtree only has resolved exchanges"
-        );
+        // A new, pending exchange between the two coalesces.
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
+          CoalescePartitionsExec
+            ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+              CoalescePartitionsExec
+                ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=true
+                  StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     // --- SortPreservingMergeExec ---
@@ -946,15 +920,12 @@ mod tests {
 
         let result = rule.optimize(input, &config()).unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        let spm = adaptive
-            .input()
-            .downcast_ref::<SortPreservingMergeExec>()
-            .expect("child should be SortPreservingMergeExec");
-        assert!(
-            spm.children()[0].downcast_ref::<ExchangeExec>().is_some(),
-            "SortPreservingMergeExec should have ExchangeExec injected as its child"
-        );
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
+          SortPreservingMergeExec: [a@0 ASC]
+            ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+              StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     #[test]
@@ -964,14 +935,12 @@ mod tests {
 
         let result = rule.optimize(input, &config()).unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        let spm = adaptive
-            .input()
-            .downcast_ref::<SortPreservingMergeExec>()
-            .unwrap();
-        let child = spm.children()[0];
-        assert!(child.downcast_ref::<ExchangeExec>().is_some());
-        assert!(child.children()[0].downcast_ref::<ExchangeExec>().is_none());
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+          SortPreservingMergeExec: [a@0 ASC]
+            ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+              StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     #[test]
@@ -984,15 +953,14 @@ mod tests {
 
         let result = rule.optimize(input, &config()).unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        let spm = adaptive
-            .input()
-            .downcast_ref::<SortPreservingMergeExec>()
-            .unwrap();
-        assert!(
-            spm.children()[0].downcast_ref::<ExchangeExec>().is_none(),
-            "should not inject ExchangeExec when unresolved exchange is in subtree"
-        );
+        // No exchange between the merge and the coalesce.
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+          SortPreservingMergeExec: [a@0 ASC]
+            CoalescePartitionsExec
+              ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+                StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     #[test]
@@ -1024,22 +992,14 @@ mod tests {
 
         let result = rule.optimize(spm, &config()).unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        let spm_out = adaptive
-            .input()
-            .downcast_ref::<SortPreservingMergeExec>()
-            .unwrap();
-        let below_spm = spm_out.children()[0];
-        assert!(
-            below_spm.downcast_ref::<RangeFilterExec>().is_some(),
-            "SPM's direct child should remain RangeFilterExec, not a new ExchangeExec"
-        );
-        assert!(
-            below_spm.children()[0]
-                .downcast_ref::<ExchangeExec>()
-                .is_some(),
-            "resolved ExchangeExec should remain under the RangeFilterExec"
-        );
+        // The merge's direct child stays the RangeFilterExec, over the resolved exchange.
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+          SortPreservingMergeExec: [v@0 ASC]
+            RangeFilterExec: routing=v@0, halo=[0, 0], bounds=pending
+              ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=true
+                StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     // --- RepartitionExec ---
@@ -1055,15 +1015,12 @@ mod tests {
 
         let result = rule.optimize(repartition, &config()).unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        let exchange = adaptive
-            .input()
-            .downcast_ref::<ExchangeExec>()
-            .expect("Hash RepartitionExec should be replaced with ExchangeExec");
-        assert!(
-            matches!(exchange.partitioning, Some(Partitioning::Hash(_, 4))),
-            "ExchangeExec should carry the hash partitioning"
-        );
+        // The exchange carries the hash partitioning.
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
+          ExchangeExec: partitioning=Hash([a@0], 4), plan_id=0, stage_id=pending, stage_resolved=false
+            StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     #[test]
@@ -1076,11 +1033,11 @@ mod tests {
 
         let result = rule.optimize(repartition, &config()).unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        assert!(
-            adaptive.input().downcast_ref::<RepartitionExec>().is_some(),
-            "RoundRobin repartition should be kept as-is (not replaced)"
-        );
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+            StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     #[test]
@@ -1097,11 +1054,13 @@ mod tests {
 
         let result = rule.optimize(repartition, &config()).unwrap();
 
-        let adaptive = result.downcast_ref::<AdaptiveDatafusionExec>().unwrap();
-        assert!(
-            adaptive.input().downcast_ref::<RepartitionExec>().is_some(),
-            "Hash repartition should be kept when input has an unresolved exchange"
-        );
+        // The repartition is kept while its input has an unresolved exchange.
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+          RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=2
+            ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+              StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     // --- UnionExec ---
@@ -1211,10 +1170,10 @@ mod tests {
     fn optimize_wraps_plan_in_adaptive_exec() {
         let rule = DistributedExchangeRule::default();
         let result = rule.optimize(leaf_exec(), &config()).unwrap();
-        assert!(
-            result.downcast_ref::<AdaptiveDatafusionExec>().is_some(),
-            "optimize should always wrap the result in AdaptiveDatafusionExec"
-        );
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+          StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     #[test]
@@ -1225,16 +1184,11 @@ mod tests {
 
         let result = rule.optimize(adaptive, &config()).unwrap();
 
-        let outer = result
-            .downcast_ref::<AdaptiveDatafusionExec>()
-            .expect("result should be AdaptiveDatafusionExec");
-        assert!(
-            outer
-                .input()
-                .downcast_ref::<AdaptiveDatafusionExec>()
-                .is_none(),
-            "existing AdaptiveDatafusionExec should not be wrapped in another one"
-        );
+        // The existing wrapper is not wrapped in another one.
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+          StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     // --- find_exchange_status ---
@@ -1322,19 +1276,12 @@ mod tests {
                 &config(),
             )
             .unwrap();
-        let exchange1 = result1
-            .downcast_ref::<AdaptiveDatafusionExec>()
-            .unwrap()
-            .input()
-            .downcast_ref::<CoalescePartitionsExec>()
-            .unwrap()
-            .children()[0]
-            .downcast_ref::<ExchangeExec>()
-            .unwrap();
-        assert_eq!(
-            0, exchange1.plan_id,
-            "first optimize: ExchangeExec should get plan_id=0"
-        );
+        assert_plan!(result1.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
+          CoalescePartitionsExec
+            ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+              StatisticsExec: col_count=1, row_count=Absent
+        ");
 
         let result2 = rule
             .optimize(
@@ -1342,19 +1289,12 @@ mod tests {
                 &config(),
             )
             .unwrap();
-        let exchange2 = result2
-            .downcast_ref::<AdaptiveDatafusionExec>()
-            .unwrap()
-            .input()
-            .downcast_ref::<CoalescePartitionsExec>()
-            .unwrap()
-            .children()[0]
-            .downcast_ref::<ExchangeExec>()
-            .unwrap();
-        assert_eq!(
-            2, exchange2.plan_id,
-            "second optimize on same rule: ExchangeExec should get plan_id=2 (counter at 2 after first call used 0 and 1)"
-        );
+        assert_plan!(result2.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=3, stage_id=pending, stage_resolved=false
+          CoalescePartitionsExec
+            ExchangeExec: partitioning=None, plan_id=2, stage_id=pending, stage_resolved=false
+              StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     // --- range-repartition ---
@@ -1446,20 +1386,13 @@ mod tests {
 
         let result = rule.optimize(root, &config()).unwrap();
 
-        let adaptive = result
-            .downcast_ref::<AdaptiveDatafusionExec>()
-            .expect("DER wraps its output in AdaptiveDatafusionExec");
-        let below = adaptive.input();
-        assert!(
-            below.is::<ExchangeExec>(),
-            "expected an ExchangeExec between the AdaptiveDatafusionExec \
-             wrapper and the range-repartitioned subtree; got {}",
-            below.name()
-        );
-        let rse = below.children()[0];
-        assert!(rse.is::<RuntimeStatsExec>());
-        assert!(rse.children()[0].is::<UnorderedRangeRepartitionExec>());
-        assert_eq!(count_exchanges(result.as_ref()), 1);
+        assert_plan!(result.as_ref(), @r"
+        AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
+          ExchangeExec: partitioning=None, plan_id=0, stage_id=pending, stage_resolved=false
+            RuntimeStatsExec: rows + sketch(routing=v@0 asc)
+              UnorderedRangeRepartitionExec: routing=v@0 asc → 4 partitions
+                StatisticsExec: col_count=1, row_count=Absent
+        ");
     }
 
     /// A range-repartitioned chain on each branch of a `UnionExec` is

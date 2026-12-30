@@ -66,6 +66,7 @@ impl PhysicalOptimizerRule for NormalizeInterleaveRule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ballista_core::assert_plan;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::physical_expr::expressions::col;
     use datafusion::physical_plan::empty::EmptyExec;
@@ -106,8 +107,13 @@ mod tests {
             .optimize(interleave, &ConfigOptions::default())
             .unwrap();
 
-        assert!(out.downcast_ref::<UnionExec>().is_some());
-        assert!(out.downcast_ref::<InterleaveExec>().is_none());
+        assert_plan!(out.as_ref(), @r"
+        UnionExec
+          RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1
+            EmptyExec
+          RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1
+            EmptyExec
+        ");
     }
 
     /// The point of the rule: once it has run, swapping one branch for a

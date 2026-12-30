@@ -25,6 +25,7 @@ use crate::state::aqe::AdaptiveExecutionGraph;
 use crate::state::aqe::execution_plan::RangeRepartitionRouting;
 use crate::state::aqe::planner::AdaptivePlanner;
 use crate::state::execution_stage::RunningStage;
+use ballista_core::assert_plan;
 use ballista_core::execution_plans::{
     RuntimeStatsExec, UnorderedRangeRepartitionExec, cut_partitions,
     repartition_routing_expr,
@@ -177,15 +178,15 @@ async fn routing_parks_when_range_repartition_is_plan_root()
     };
     planner.set_repartition_routing(stage_id, routing)?;
 
-    let plan_str = format!(
-        "{}",
-        datafusion::physical_plan::displayable(planner.current_plan()).indent(true)
-    );
-    assert!(
-        plan_str.contains("range_repartition_cuts=1"),
-        "cuts must be parked on the boundary ExchangeExec so downstream \
-         gets a PerPartitionFilterExec — actual plan:\n{plan_str}"
-    );
+    // The cuts must be parked on the boundary ExchangeExec so downstream gets a
+    // PerPartitionFilterExec.
+    assert_plan!(planner.current_plan(), @r"
+    AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
+      ExchangeExec: partitioning=None, plan_id=0, stage_id=0, stage_resolved=false, range_repartition_cuts=1
+        RuntimeStatsExec: rows + sketch(routing=v@0 asc)
+          UnorderedRangeRepartitionExec: routing=v@0 asc → 2 partitions
+            DataSourceExec: partitions=1, partition_sizes=[0]
+    ");
 
     Ok(())
 }
@@ -258,14 +259,15 @@ async fn routing_parks_when_range_repartition_has_a_parent()
     };
     planner.set_repartition_routing(stage_id, routing)?;
 
-    let plan_str = format!(
-        "{}",
-        datafusion::physical_plan::displayable(planner.current_plan()).indent(true)
-    );
-    assert!(
-        plan_str.contains("range_repartition_cuts=1"),
-        "control: the cuts must be parked on the boundary ExchangeExec"
-    );
+    // Control: the cuts must be parked on the boundary ExchangeExec.
+    assert_plan!(planner.current_plan(), @r"
+    AdaptiveDatafusionExec: is_final=false, plan_id=1, stage_id=pending, stage_resolved=false
+      FilterExec: v@0 > 0
+        ExchangeExec: partitioning=None, plan_id=0, stage_id=0, stage_resolved=false, range_repartition_cuts=1
+          RuntimeStatsExec: rows + sketch(routing=v@0 asc)
+            UnorderedRangeRepartitionExec: routing=v@0 asc → 2 partitions
+              DataSourceExec: partitions=1, partition_sizes=[0]
+    ");
 
     Ok(())
 }

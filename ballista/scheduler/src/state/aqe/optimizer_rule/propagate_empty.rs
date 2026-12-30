@@ -432,6 +432,7 @@ pub fn build_null_padded_projection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ballista_core::assert_plan;
 
     use crate::state::aqe::test::stats_table::sized_statistics;
     use crate::state::aqe::test::{statistics_exec, unknown_statistics_exec};
@@ -523,15 +524,6 @@ mod tests {
         assert!(
             result.downcast_ref::<EmptyExec>().is_some(),
             "expected EmptyExec, got {:?}",
-            result.name()
-        );
-    }
-
-    /// Assert the result is a ProjectionExec (null-padded surviving side).
-    fn assert_projection(result: &Arc<dyn ExecutionPlan>) {
-        assert!(
-            result.downcast_ref::<ProjectionExec>().is_some(),
-            "expected ProjectionExec, got {:?}",
             result.name()
         );
     }
@@ -648,7 +640,10 @@ mod tests {
     fn left_join_right_empty_produces_null_padded_projection() {
         // All left rows survive; right columns become NULLs — must be a ProjectionExec
         let plan = hash_join(non_empty_stats_exec(), empty_stats_exec(), JoinType::Left);
-        assert_projection(&transform(plan));
+        assert_plan!(transform(plan).as_ref(), @r"
+        ProjectionExec: expr=[a@0 as a, NULL as a]
+          StatisticsExec: col_count=1, row_count=Exact(100)
+        ");
     }
 
     #[test]
@@ -681,7 +676,10 @@ mod tests {
     fn right_join_left_empty_produces_null_padded_projection() {
         // All right rows survive; left columns become NULLs — must be a ProjectionExec
         let plan = hash_join(empty_stats_exec(), non_empty_stats_exec(), JoinType::Right);
-        assert_projection(&transform(plan));
+        assert_plan!(transform(plan).as_ref(), @r"
+        ProjectionExec: expr=[NULL as a, a@0 as a]
+          StatisticsExec: col_count=1, row_count=Exact(100)
+        ");
     }
 
     #[test]
@@ -714,7 +712,10 @@ mod tests {
     fn full_join_right_empty_produces_null_padded_projection() {
         // Left rows survive; right columns become NULLs
         let plan = hash_join(non_empty_stats_exec(), empty_stats_exec(), JoinType::Full);
-        assert_projection(&transform(plan));
+        assert_plan!(transform(plan).as_ref(), @r"
+        ProjectionExec: expr=[a@0 as a, NULL as a]
+          StatisticsExec: col_count=1, row_count=Exact(100)
+        ");
     }
 
     #[test]
@@ -729,7 +730,10 @@ mod tests {
     fn full_join_left_empty_produces_null_padded_projection() {
         // Right rows survive; left columns become NULLs
         let plan = hash_join(empty_stats_exec(), non_empty_stats_exec(), JoinType::Full);
-        assert_projection(&transform(plan));
+        assert_plan!(transform(plan).as_ref(), @r"
+        ProjectionExec: expr=[NULL as a, a@0 as a]
+          StatisticsExec: col_count=1, row_count=Exact(100)
+        ");
     }
 
     #[test]
@@ -900,7 +904,10 @@ mod tests {
     fn smj_left_join_right_empty_produces_null_padded_projection() {
         let plan =
             sort_merge_join(non_empty_stats_exec(), empty_stats_exec(), JoinType::Left);
-        assert_projection(&transform(plan));
+        assert_plan!(transform(plan).as_ref(), @r"
+        ProjectionExec: expr=[a@0 as a, NULL as a]
+          StatisticsExec: col_count=1, row_count=Exact(100)
+        ");
     }
 
     #[test]
@@ -914,7 +921,10 @@ mod tests {
     fn smj_right_join_left_empty_produces_null_padded_projection() {
         let plan =
             sort_merge_join(empty_stats_exec(), non_empty_stats_exec(), JoinType::Right);
-        assert_projection(&transform(plan));
+        assert_plan!(transform(plan).as_ref(), @r"
+        ProjectionExec: expr=[NULL as a, a@0 as a]
+          StatisticsExec: col_count=1, row_count=Exact(100)
+        ");
     }
 
     #[test]
@@ -928,14 +938,20 @@ mod tests {
     fn smj_full_right_empty_produces_null_padded_projection() {
         let plan =
             sort_merge_join(non_empty_stats_exec(), empty_stats_exec(), JoinType::Full);
-        assert_projection(&transform(plan));
+        assert_plan!(transform(plan).as_ref(), @r"
+        ProjectionExec: expr=[a@0 as a, NULL as a]
+          StatisticsExec: col_count=1, row_count=Exact(100)
+        ");
     }
 
     #[test]
     fn smj_full_left_empty_produces_null_padded_projection() {
         let plan =
             sort_merge_join(empty_stats_exec(), non_empty_stats_exec(), JoinType::Full);
-        assert_projection(&transform(plan));
+        assert_plan!(transform(plan).as_ref(), @r"
+        ProjectionExec: expr=[NULL as a, a@0 as a]
+          StatisticsExec: col_count=1, row_count=Exact(100)
+        ");
     }
 
     #[test]
