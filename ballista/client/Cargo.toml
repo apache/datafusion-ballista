@@ -47,7 +47,7 @@ ctor = { workspace = true }
 datafusion-proto = { workspace = true }
 env_logger = { workspace = true }
 futures = { workspace = true }
-insta = { workspace = true }
+insta = { workspace = true, features = ["filters"] }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 tonic = { workspace = true }

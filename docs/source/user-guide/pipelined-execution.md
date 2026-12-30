@@ -150,7 +150,7 @@ turn caching on, and a full example.
 
 | Setting                                           | Default  | Meaning                                                                                                                                               |
 | ------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ballista.execution.mode`                         | `staged` | `staged` or `pipelined`.                                                                                                                              |
+| `ballista.execution.mode`                         | `staged` | `staged`, `pipelined` or [`native`](native-execution.md).                                                                                             |
 | `ballista.pipelined.queue_capacity`               | `2`      | Batches each output partition holds before its producer waits for the consumer. Larger values smooth out uneven consumers at the cost of memory.      |
 | `ballista.pipelined.registration_timeout_seconds` | `60`     | How long a consumer waits for its producer task to start, and a producer whose queue is full waits for its consumer to connect, before the job fails. |
 | `ballista.pipelined.stream_window_bytes`          | `524288` | HTTP/2 window of each stream to another executor. Bounds what a stalled stream holds; see Connections above.                                          |

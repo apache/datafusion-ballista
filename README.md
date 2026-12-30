@@ -174,7 +174,7 @@ See the [architecture guide](docs/source/contributors-guide/architecture.md) for
 
 A lakehouse aims to merge the data warehouse and the ETL platform, but it is often still served by two kinds of engine:
 a batch engine for long ETL jobs, built to survive task failures, and an interactive engine for short analytical
-queries, built for low latency. Ballista's two execution modes let one engine serve both, from the same scheduler and
+queries, built for low latency. Ballista's staged and pipelined execution modes let one engine serve both, from the same scheduler and
 executors. A session selects its mode with `ballista.execution.mode` and can change it between queries, so the same
 SQL and DataFrame code serves either workload.
 
@@ -183,6 +183,10 @@ stages wrote, which suits long-running jobs and busy shared clusters. In pipelin
 as they are produced, but there are no shuffle files to recover from, so a failed task fails the whole job, and the
 cluster needs room to run every task of the job at once. See the
 [Pipelined Execution Guide](docs/source/user-guide/pipelined-execution.md) for details.
+
+A third mode, native, runs a whole query on one executor as DataFusion would in a single process, for queries too small
+to gain from being distributed. It is experimental too; see the
+[Native Execution Guide](docs/source/user-guide/native-execution.md).
 
 Sharing one pool of executors can also take less capacity than running two clusters. Batch and interactive load are
 often uncorrelated, so the capacity one leaves idle is available to the other, and the pool can be sized for the peak

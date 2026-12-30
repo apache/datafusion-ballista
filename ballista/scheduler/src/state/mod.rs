@@ -61,8 +61,9 @@ pub mod execution_graph_dot;
 pub mod execution_stage;
 /// Executor registration and management.
 pub mod executor_manager;
-// Documented in the module itself: outer docs here would make rustdoc
-// resolve the module's intra-doc links from this module instead.
+// The next two are documented in the modules themselves: outer docs here would
+// make rustdoc resolve their intra-doc links from this module instead.
+pub mod native_graph;
 pub mod pipelined_graph;
 pub(crate) mod pipelined_join_selection;
 /// Session state management.
