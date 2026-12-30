@@ -1457,4 +1457,22 @@ mod tests {
         assert_eq!(group_files(branches[1]), ["file2.parquet"]);
         assert_eq!(describe(&restricted), "UnionExec(2)");
     }
+
+    /// A task's metrics line up with the stage plan's even when an `EmptyExec`
+    /// branch it runs none of is replaced by a leaf that has metrics.
+    #[test]
+    fn a_task_reports_as_many_metrics_sets_as_the_stage_plan() {
+        use ballista_core::utils::collect_plan_metrics;
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let empty: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(schema).with_partitions(2));
+        let union = UnionExec::try_new(vec![empty.clone(), empty]).unwrap();
+        let stage_len = collect_plan_metrics(union.as_ref()).len();
+
+        for partition in 0..4 {
+            let task_plan =
+                restrict_plan_to_partitions(union.clone(), &[partition], None).unwrap();
+            assert_eq!(collect_plan_metrics(task_plan.as_ref()).len(), stage_len);
+        }
+    }
 }
