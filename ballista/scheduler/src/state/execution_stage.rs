@@ -1671,14 +1671,24 @@ pub(crate) fn with_external_locations(
                  skew-join reader, which cannot be given new locations"
             )));
         }
+        let partitions = locations
+            .clone()
+            .partition_locations(reader.partition.len());
+        let ordering = reader.properties().output_ordering().cloned();
+        if ordering.is_some() && partitions.iter().any(|l| l.len() > 1) {
+            return Err(DataFusionError::Internal(format!(
+                "external input {input_id} was planned with an output ordering, but \
+                 a partition now has several locations; refusing to run an unsorted \
+                 read under a sorted plan"
+            )));
+        }
         let read = ShuffleReaderExec::try_new(
             input_id,
-            locations
-                .clone()
-                .partition_locations(reader.partition.len()),
+            partitions,
             reader.schema(),
             reader.properties().partitioning.clone(),
-        )?;
+        )?
+        .with_output_ordering(ordering);
         Ok(Transformed::yes(Arc::new(read) as Arc<dyn ExecutionPlan>))
     })?;
     Ok(rewritten.data)

@@ -645,6 +645,13 @@ pub struct UnresolvedShuffleExecNode {
     /// Optional coalesce metadata. Absent means "no coalesce" (legacy one-to-one read behavior).
     #[prost(message, optional, tag = "8")]
     pub coalesce: ::core::option::Option<CoalescePlan>,
+    /// Ordering each output partition is guaranteed to have once the upstream
+    /// stage resolves. Empty means none was claimed. Only meaningful for a
+    /// one-to-one read; broadcast and coalesced readers ignore it.
+    #[prost(message, repeated, tag = "9")]
+    pub output_ordering: ::prost::alloc::vec::Vec<
+        ::datafusion_proto::protobuf::PhysicalSortExprNode,
+    >,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -668,6 +675,13 @@ pub struct ShuffleReaderExecNode {
     /// The executors the locations in `partition` refer to by `executor_index`.
     #[prost(message, repeated, tag = "8")]
     pub executors: ::prost::alloc::vec::Vec<ExecutorEndpoint>,
+    /// Ordering each output partition is guaranteed to have. Empty means none was
+    /// claimed. Only meaningful for a plain one-to-one read; broadcast, coalesced
+    /// and skew-join readers ignore it.
+    #[prost(message, repeated, tag = "9")]
+    pub output_ordering: ::prost::alloc::vec::Vec<
+        ::datafusion_proto::protobuf::PhysicalSortExprNode,
+    >,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]

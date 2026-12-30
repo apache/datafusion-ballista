@@ -1466,7 +1466,7 @@ pub fn mock_executor(executor_id: String) -> ExecutorMetadata {
 
 /// Creates a mock successful task status for the given task.
 pub fn mock_completed_task(task: TaskDescription, executor_id: &str) -> TaskStatus {
-    successful_task_status(
+    let mut status = successful_task_status(
         task.key.job_id.as_str(),
         task.key.stage_id as u32,
         task.stage_attempt_num as u32,
@@ -1474,7 +1474,26 @@ pub fn mock_completed_task(task: TaskDescription, executor_id: &str) -> TaskStat
         executor_id,
         task.get_output_partition_number(),
         0,
-    )
+    );
+    // A pass-through writer maps each input partition to the same output
+    // partition, so it writes exactly the task's own input partitions.
+    use ballista_core::execution_plans::ShuffleWriter;
+    if let Some(writer) = task
+        .plan
+        .downcast_ref::<ballista_core::execution_plans::ShuffleWriterExec>()
+        && writer.shuffle_output_partitioning().is_none()
+        && let Some(task_status::Status::Successful(done)) = status.status.as_mut()
+    {
+        done.partitions = task
+            .global_input_partition_ids
+            .iter()
+            .map(|&partition_id| ShuffleWritePartition {
+                partition_id: partition_id as u64,
+                ..shuffle_write_partitions(1).remove(0)
+            })
+            .collect();
+    }
+    status
 }
 
 /// Creates a mock failed task status for the given task.

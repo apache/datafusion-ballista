@@ -628,15 +628,26 @@ fn resolve_pipelined_readers(
                 schema,
             )
         } else {
-            let partitions = (0..unresolved.output_partition_count)
+            let partitions: Vec<Vec<PipelinedPartitionLocation>> = (0..unresolved
+                .output_partition_count)
                 .map(|p| produced.get(&p).cloned().unwrap_or_default())
                 .collect();
+            let ordering = unresolved.properties().output_ordering().cloned();
+            if ordering.is_some() && partitions.iter().any(|l| l.len() > 1) {
+                return Err(BallistaError::Internal(format!(
+                    "input stage {} was planned with an output ordering, but a \
+                     partition now has several producer tasks; refusing to run an \
+                     unsorted read under a sorted plan",
+                    unresolved.stage_id
+                )));
+            }
             PipelinedShuffleReaderExec::try_new(
                 unresolved.stage_id,
                 partitions,
                 schema,
                 unresolved.properties().output_partitioning().clone(),
             )?
+            .with_output_ordering(ordering)
         };
         return Ok(Arc::new(reader));
     }

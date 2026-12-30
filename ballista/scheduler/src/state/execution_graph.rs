@@ -2990,7 +2990,7 @@ mod test {
         assert!(agg_graph.is_successful());
         assert_eq!(
             location_keys(&agg_graph.output_locations()),
-            [(0, 0), (0, 1), (0, 2), (0, 3)]
+            [(0, 0), (1, 1), (2, 2), (3, 3)]
         );
         Ok(())
     }
@@ -3048,7 +3048,7 @@ mod test {
         // Task 0's output stays and task 1's is gone; tasks 2-4 run partitions 1-3.
         assert_eq!(
             location_keys(&agg_graph.output_locations()),
-            [(0, 0), (0, 2), (0, 3), (0, 4)]
+            [(0, 0), (1, 2), (2, 3), (3, 4)]
         );
 
         // A finished job's output stays: nothing would re-run it.
@@ -3846,7 +3846,7 @@ mod test {
         let keys = location_keys(&graph.output_locations());
         assert_eq!(
             keys,
-            (0..keys.len()).map(|task| (0, task)).collect::<Vec<_>>()
+            (0..keys.len()).map(|task| (task, task)).collect::<Vec<_>>()
         );
         Ok(())
     }
