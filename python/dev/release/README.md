@@ -109,6 +109,12 @@ continuing. It fails before building any wheels if `python/Cargo.lock` is not re
 The wheels and the sdist that are voted on, and later uploaded to PyPI, are the ones built by the
 release candidate's CI run. They are never rebuilt.
 
+Each wheel contains the generated license and attribution texts for the locked
+Python Rust dependencies for its target platform. The release workflow generates
+these with `cargo-about`, including clarifications in `python/dev/wheel_licenses.toml`,
+and verifies the actual wheel's embedded LICENSE and NOTICE before uploading it.
+The source distribution retains the project's source LICENSE and NOTICE.
+
 One-time setup:
 
 - Create accounts on [pypi.org](https://pypi.org) and [test.pypi.org](https://test.pypi.org)
