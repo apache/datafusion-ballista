@@ -886,6 +886,79 @@ mod tests {
         );
     }
 
+    // Correlated and multi-column `NOT IN` joins carry `null_aware_value_keys`
+    // alongside `null_aware` (apache/datafusion-ballista#2953). Wrapping in
+    // `DelayJoinSelectionRule` and resolving in `SelectJoinRule` must preserve
+    // both for `LeftAnti` and `LeftMark` joins.
+    #[test]
+    fn select_join_rule_preserves_null_aware_value_keys() {
+        use datafusion::common::JoinType;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::joins::{
+            HashJoinExec, HashJoinExecBuilder, PartitionMode,
+        };
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("v1", DataType::Int32, true),
+            Field::new("v2", DataType::Int32, true),
+            Field::new("scope", DataType::Int32, true),
+        ]));
+        let left = statistics_exec(estimated_statistics(&schema, 10, 120), &schema);
+        let right = statistics_exec(estimated_statistics(&schema, 10, 120), &schema);
+        let all_keys: Vec<(
+            Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+            Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        )> = vec![
+            (
+                Arc::new(Column::new("v1", 0)),
+                Arc::new(Column::new("v1", 0)),
+            ),
+            (
+                Arc::new(Column::new("v2", 1)),
+                Arc::new(Column::new("v2", 1)),
+            ),
+            (
+                Arc::new(Column::new("scope", 2)),
+                Arc::new(Column::new("scope", 2)),
+            ),
+        ];
+
+        for (join_type, key_count, value_keys) in [
+            (JoinType::LeftAnti, 2, 1),
+            (JoinType::LeftMark, 2, 1),
+            (JoinType::LeftAnti, 3, 2),
+        ] {
+            let join = Arc::new(
+                HashJoinExecBuilder::new(
+                    Arc::clone(&left),
+                    Arc::clone(&right),
+                    all_keys[..key_count].to_vec(),
+                    join_type,
+                )
+                .with_partition_mode(PartitionMode::CollectLeft)
+                .with_null_aware(true)
+                .with_null_aware_value_keys(value_keys)
+                .build()
+                .unwrap(),
+            ) as Arc<dyn ExecutionPlan>;
+
+            let delayed = DelayJoinSelectionRule::default()
+                .optimize(join, &ConfigOptions::default())
+                .unwrap();
+            let resolved = SelectJoinRule::default()
+                .optimize(delayed, &ConfigOptions::default())
+                .expect("SelectJoinRule must preserve null_aware_value_keys");
+
+            let hash_join = resolved
+                .downcast_ref::<HashJoinExec>()
+                .expect("AQE should resolve to HashJoinExec");
+            assert_eq!(*hash_join.join_type(), join_type);
+            assert_eq!(*hash_join.partition_mode(), PartitionMode::CollectLeft);
+            assert!(hash_join.null_aware);
+            assert_eq!(hash_join.null_aware_value_keys, value_keys);
+        }
+    }
+
     /// When `ballista.planner.adaptive_join.enabled = false` the `DelayJoinSelectionRule`
     /// must be a no-op: a plan containing a `DynamicJoinSelectionExec` node must
     /// be returned unchanged.

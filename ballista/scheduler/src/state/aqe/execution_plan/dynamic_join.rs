@@ -68,6 +68,7 @@ pub struct DynamicJoinSelectionExec {
     pub properties: Arc<PlanProperties>,
     pub selection_state: JoinInputState,
     pub null_aware: bool,
+    pub null_aware_value_keys: usize,
     pub(crate) plan_id: usize,
 }
 
@@ -126,6 +127,7 @@ impl ExecutionPlan for DynamicJoinSelectionExec {
             ),
             selection_state: self.selection_state.clone(),
             null_aware: self.null_aware,
+            null_aware_value_keys: self.null_aware_value_keys,
             plan_id: self.plan_id,
         }))
     }
@@ -497,6 +499,7 @@ impl DynamicJoinSelectionExec {
         .with_partition_mode(partition_mode)
         .with_null_equality(self.null_equality)
         .with_null_aware(self.null_aware)
+        .with_null_aware_value_keys(self.null_aware_value_keys)
         .build()?;
 
         Ok(Arc::new(hash_join_exec))
@@ -589,6 +592,7 @@ impl DynamicJoinSelectionExec {
             properties: self.properties.clone(),
             selection_state: JoinInputState::Repartitioned,
             null_aware: self.null_aware,
+            null_aware_value_keys: self.null_aware_value_keys,
             plan_id: self.plan_id,
         }
     }
@@ -612,6 +616,7 @@ impl DynamicJoinSelectionExec {
             ),
             selection_state: JoinInputState::Unknown,
             null_aware: hash_join.null_aware,
+            null_aware_value_keys: hash_join.null_aware_value_keys,
             plan_id,
         }))
     }
@@ -662,6 +667,7 @@ impl DynamicJoinSelectionExec {
             ),
             selection_state: JoinInputState::Unknown,
             null_aware: false,
+            null_aware_value_keys: 0,
             plan_id,
         }))
     }
@@ -1157,6 +1163,7 @@ mod tests {
             null_equality: NullEquality::NullEqualsNothing,
             selection_state: JoinInputState::Unknown,
             null_aware: false,
+            null_aware_value_keys: 0,
             plan_id: 0,
         };
         let mut config = ConfigOptions::new();
@@ -1703,6 +1710,7 @@ mod tests {
             null_equality: NullEquality::NullEqualsNothing,
             selection_state: JoinInputState::Unknown,
             null_aware: false,
+            null_aware_value_keys: 0,
             plan_id: 0,
         }
     }
@@ -1958,6 +1966,84 @@ mod tests {
         );
     }
 
+    // DataFusion 56 requires multi-key null-aware joins (`LeftAnti`, `LeftMark`,
+    // `RightAnti`) to carry `null_aware_value_keys` so the executor knows which
+    // leading keys are `NOT IN` value keys and which are correlation scope keys
+    // (apache/datafusion-ballista#2953). Every transition through
+    // `DynamicJoinSelectionExec` must keep that count intact.
+    #[test]
+    fn null_aware_value_keys_survive_dynamic_join_transitions() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("v1", DataType::Int32, true),
+            Field::new("v2", DataType::Int32, true),
+            Field::new("scope", DataType::Int32, true),
+        ]));
+        let left =
+            Arc::new(EmptyExec::new(Arc::clone(&schema))) as Arc<dyn ExecutionPlan>;
+        let right =
+            Arc::new(EmptyExec::new(Arc::clone(&schema))) as Arc<dyn ExecutionPlan>;
+        let all_keys: JoinOn = vec![
+            (
+                Arc::new(Column::new("v1", 0)),
+                Arc::new(Column::new("v1", 0)),
+            ),
+            (
+                Arc::new(Column::new("v2", 1)),
+                Arc::new(Column::new("v2", 1)),
+            ),
+            (
+                Arc::new(Column::new("scope", 2)),
+                Arc::new(Column::new("scope", 2)),
+            ),
+        ];
+
+        for (join_type, key_count, value_keys) in [
+            (JoinType::LeftAnti, 2, 1),
+            (JoinType::LeftMark, 2, 1),
+            (JoinType::RightAnti, 2, 1),
+            (JoinType::LeftAnti, 3, 2),
+        ] {
+            let planned = HashJoinExecBuilder::new(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                all_keys[..key_count].to_vec(),
+                join_type,
+            )
+            .with_partition_mode(PartitionMode::CollectLeft)
+            .with_null_aware(true)
+            .with_null_aware_value_keys(value_keys)
+            .build()
+            .unwrap();
+
+            let dynamic = DynamicJoinSelectionExec::from_hash_join(&planned, 0).unwrap();
+            assert!(dynamic.null_aware);
+            assert_eq!(dynamic.null_aware_value_keys, value_keys);
+
+            let rebuilt_children = Arc::clone(&dynamic)
+                .replace_children(
+                    vec![Arc::clone(&left), Arc::clone(&right)],
+                    datafusion::physical_plan::ReplaceChildrenOptions::new(
+                        datafusion::physical_plan::ChildrenPropertiesMode::Recompute,
+                    ),
+                )
+                .unwrap();
+            let rebuilt_dynamic = rebuilt_children
+                .downcast_ref::<DynamicJoinSelectionExec>()
+                .unwrap();
+            assert_eq!(rebuilt_dynamic.null_aware_value_keys, value_keys);
+
+            let partitioned = rebuilt_dynamic.to_partitioned();
+            assert_eq!(partitioned.null_aware_value_keys, value_keys);
+
+            let resolved = partitioned
+                .to_hash_join(PartitionMode::CollectLeft)
+                .unwrap();
+            assert!(resolved.null_aware);
+            assert_eq!(resolved.null_aware_value_keys, value_keys);
+            assert_eq!(*resolved.join_type(), join_type);
+        }
+    }
+
     // A build partition within the configured max keeps the Partitioned hash
     // join `prefer_hash_join` selected.
     #[test]
@@ -2000,6 +2086,7 @@ mod tests {
             null_equality: NullEquality::NullEqualsNothing,
             selection_state: JoinInputState::Repartitioned,
             null_aware: false,
+            null_aware_value_keys: 0,
             plan_id: 0,
         }
     }
