@@ -20,6 +20,7 @@ use crate::state::aqe::adapter::BallistaAdapter;
 use crate::state::aqe::execution_plan::{AdaptiveDatafusionExec, ExchangeExec};
 use crate::state::task_builder::branch_splits;
 use ballista_core::config::BallistaConfig;
+use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
 use ballista_core::execution_plans::{
     OrderedRangeRepartitionExec, PartitionIdRepartitionExec, RangeFilterExec,
     UnorderedRangeRepartitionExec, preserves_partitioning,
@@ -52,11 +53,20 @@ enum ExchangeStatus {
 #[derive(Debug, Clone, Default)]
 pub struct DistributedExchangeRule {
     plan_id_generator: Arc<AtomicUsize>,
+    /// Resolver for nodes Ballista does not know. See
+    /// [`SchedulerConfig::partition_sliceable_resolver`](crate::config::SchedulerConfig::partition_sliceable_resolver).
+    partition_sliceable_resolver: Option<Arc<dyn PartitionSliceableResolver>>,
 }
 
 impl DistributedExchangeRule {
-    pub(crate) fn new(plan_id_generator: Arc<AtomicUsize>) -> Self {
-        Self { plan_id_generator }
+    pub(crate) fn new(
+        plan_id_generator: Arc<AtomicUsize>,
+        partition_sliceable_resolver: Option<Arc<dyn PartitionSliceableResolver>>,
+    ) -> Self {
+        Self {
+            plan_id_generator,
+            partition_sliceable_resolver,
+        }
     }
 
     pub(crate) fn transform(
@@ -218,7 +228,10 @@ impl DistributedExchangeRule {
         let mut staged = false;
         for branch in &mut branches {
             if matches!(nearest_exchange_status(branch), ExchangeStatus::Unresolved)
-                || branch_splits(&BallistaAdapter::with_readers(Arc::clone(branch))?)
+                || branch_splits(
+                    &BallistaAdapter::with_readers(Arc::clone(branch))?,
+                    self.partition_sliceable_resolver.as_deref(),
+                )
             {
                 continue;
             }
@@ -467,6 +480,7 @@ mod tests {
     use super::*;
     use crate::state::aqe::execution_plan::{AdaptiveDatafusionExec, ExchangeExec};
     use crate::state::aqe::test::unknown_statistics_exec;
+    use crate::test_utils::payload::{PayloadExec, payload_resolver};
     use crate::test_utils::sorted_into_one_partition;
     use ballista_core::assert_plan;
     use ballista_core::execution_plans::{
@@ -1119,7 +1133,7 @@ mod tests {
         ])
         .unwrap();
 
-        let rule = DistributedExchangeRule::new(Arc::new(AtomicUsize::new(100)));
+        let rule = DistributedExchangeRule::new(Arc::new(AtomicUsize::new(100)), None);
         let result = rule.optimize(union, &config()).unwrap();
 
         assert_plan!(result.as_ref(), @ r"
@@ -1135,6 +1149,47 @@ mod tests {
             ExchangeExec: partitioning=None, plan_id=11, stage_id=1, stage_resolved=true
               StatisticsExec: col_count=1, row_count=Absent
         ");
+    }
+
+    /// A union branch over an unknown node the scheduler's resolver can
+    /// restrict stays in the union's stage instead of getting its own.
+    #[test]
+    fn union_branch_stays_inline_with_a_resolver() {
+        let union = || -> Arc<dyn ExecutionPlan> {
+            UnionExec::try_new(vec![
+                PayloadExec::leaf(&["p0"]),
+                PayloadExec::leaf(&["p1", "p2"]),
+            ])
+            .unwrap()
+        };
+
+        let without = DistributedExchangeRule::default()
+            .optimize(union(), &config())
+            .unwrap();
+        let without = without
+            .downcast_ref::<AdaptiveDatafusionExec>()
+            .unwrap()
+            .input()
+            .downcast_ref::<UnionExec>()
+            .unwrap();
+        assert!(
+            without.children()[1]
+                .downcast_ref::<ExchangeExec>()
+                .is_some()
+        );
+
+        let rule = DistributedExchangeRule::new(
+            Arc::new(AtomicUsize::new(100)),
+            Some(payload_resolver()),
+        );
+        let with = rule.optimize(union(), &config()).unwrap();
+        let with = with
+            .downcast_ref::<AdaptiveDatafusionExec>()
+            .unwrap()
+            .input()
+            .downcast_ref::<UnionExec>()
+            .unwrap();
+        assert!(with.children()[1].downcast_ref::<PayloadExec>().is_some());
     }
 
     /// A coalesce over a union whose branches each have a stage of their own

@@ -32,6 +32,7 @@ use crate::state::execution_stage::{
 use crate::state::task_manager::UpdatedStages;
 use ballista_core::JobId;
 use ballista_core::error::BallistaError;
+use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
 use ballista_core::execution_plans::{
     PartitionedBoundedWindowAggExec, PrefixMergeExec, RangeFilterExec, cut_partitions,
     merge_runtime_stats_reports, prefix_merge_window_state, repartition_routing_expr,
@@ -162,6 +163,8 @@ pub(crate) struct SchedulerExtensions {
     pub(crate) physical_codec: Arc<dyn PhysicalExtensionCodec>,
     /// See [`SchedulerConfig::adaptive_rules`](crate::config::SchedulerConfig::adaptive_rules).
     pub(crate) adaptive_rules: Option<Arc<dyn AdaptiveRules>>,
+    /// See [`SchedulerConfig::partition_sliceable_resolver`](crate::config::SchedulerConfig::partition_sliceable_resolver).
+    pub(crate) partition_sliceable_resolver: Option<Arc<dyn PartitionSliceableResolver>>,
 }
 
 impl Default for SchedulerExtensions {
@@ -169,6 +172,7 @@ impl Default for SchedulerExtensions {
         Self {
             physical_codec: Arc::new(BallistaPhysicalExtensionCodec::default()),
             adaptive_rules: None,
+            partition_sliceable_resolver: None,
         }
     }
 }
@@ -192,6 +196,7 @@ impl AdaptiveExecutionGraph {
             logical_plan,
             job_id.clone(),
             extensions.adaptive_rules,
+            extensions.partition_sliceable_resolver,
         )
         .await?
         .with_physical_codec(extensions.physical_codec);
@@ -226,6 +231,7 @@ impl AdaptiveExecutionGraph {
             physical_plan,
             job_id.clone(),
             extensions.adaptive_rules,
+            extensions.partition_sliceable_resolver,
         )?
         .with_physical_codec(extensions.physical_codec);
 

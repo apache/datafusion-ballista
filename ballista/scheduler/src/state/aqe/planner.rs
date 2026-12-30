@@ -35,6 +35,7 @@ use crate::state::distributed_explain::handle_explain_plan;
 use crate::state::execution_stage::StageOutput;
 use ballista_core::JobId;
 use ballista_core::execution_plans::ShuffleWriter;
+use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
 use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::scheduler::PartitionLocation;
 use datafusion::common;
@@ -115,6 +116,9 @@ pub struct AdaptivePlanner {
     /// asks about operators of their own.
     adaptive_rules: Option<Arc<dyn AdaptiveRules>>,
     runtime_filters: Option<super::runtime_filter_planner::RuntimeFilterPlanner>,
+    /// Resolver for nodes Ballista does not know, used when deciding whether
+    /// a union branch can stay inline in its stage.
+    partition_sliceable_resolver: Option<Arc<dyn PartitionSliceableResolver>>,
     /// The plan id generator of the default rules and the embedder's, or
     /// `None` for a planner given its rules by
     /// [`Self::try_new_with_optimizers`].
@@ -171,6 +175,7 @@ impl AdaptivePlanner {
             runtime_filters,
             physical_codec,
             adaptive_rules: None,
+            partition_sliceable_resolver: None,
             stage_id_generator: 0, // FIXME: compatibility issue with static where stages start from 1
             session_state,
             physical_planner: DefaultPhysicalPlanner::default().into(),
@@ -194,6 +199,8 @@ impl AdaptivePlanner {
     /// * `logical_plan` - The logical plan for the job.
     /// * `job_id` - The unique identifier for the job.
     /// * `rules` - Rules of the embedder's own, if any.
+    /// * `partition_sliceable_resolver` - Resolver for restricting nodes
+    ///   Ballista does not know, if any.
     ///
     /// # Returns
     /// A new instance of `AdaptivePlanner` or an error if the initialization fails.
@@ -202,6 +209,7 @@ impl AdaptivePlanner {
         logical_plan: &LogicalPlan,
         job_id: JobId,
         rules: Option<Arc<dyn AdaptiveRules>>,
+        partition_sliceable_resolver: Option<Arc<dyn PartitionSliceableResolver>>,
     ) -> common::Result<Self> {
         // session state with very limited set of optimizers.
         // this optimizer set will be executed only once, before
@@ -244,10 +252,15 @@ impl AdaptivePlanner {
             state_builder,
             plan,
             job_id,
-            Self::default_optimizers_with(plan_id_generator.clone(), replan_optimizers),
+            Self::default_optimizers_with(
+                plan_id_generator.clone(),
+                replan_optimizers,
+                partition_sliceable_resolver.clone(),
+            ),
         )?;
         planner.adaptive_rules = rules;
         planner.plan_id_generator = Some(plan_id_generator);
+        planner.partition_sliceable_resolver = partition_sliceable_resolver;
         Ok(planner)
     }
 
@@ -273,11 +286,14 @@ impl AdaptivePlanner {
     /// * `plan` - The physical plan for the job.
     /// * `job_id` - The unique identifier for the job.
     /// * `rules` - Rules of the embedder's own, if any.
+    /// * `partition_sliceable_resolver` - Resolver for restricting nodes
+    ///   Ballista does not know, if any.
     pub fn try_new_from_physical(
         ctx: &SessionContext,
         plan: Arc<dyn ExecutionPlan>,
         job_id: JobId,
         rules: Option<Arc<dyn AdaptiveRules>>,
+        partition_sliceable_resolver: Option<Arc<dyn PartitionSliceableResolver>>,
     ) -> common::Result<Self> {
         let plan_id_generator = Arc::new(AtomicUsize::new(0));
 
@@ -308,10 +324,15 @@ impl AdaptivePlanner {
             SessionStateBuilder::from(ctx.state()),
             plan,
             job_id,
-            Self::default_optimizers_with(plan_id_generator.clone(), replan_optimizers),
+            Self::default_optimizers_with(
+                plan_id_generator.clone(),
+                replan_optimizers,
+                partition_sliceable_resolver.clone(),
+            ),
         )?;
         planner.adaptive_rules = rules;
         planner.plan_id_generator = Some(plan_id_generator);
+        planner.partition_sliceable_resolver = partition_sliceable_resolver;
         Ok(planner)
     }
 
@@ -358,7 +379,11 @@ impl AdaptivePlanner {
                 .unwrap_or_default();
             copy.session_state = Self::create_session_state(
                 SessionStateBuilder::from(self.session_state.clone()),
-                Self::default_optimizers_with(Arc::clone(&plan_ids), replan_rules),
+                Self::default_optimizers_with(
+                    Arc::clone(&plan_ids),
+                    replan_rules,
+                    self.partition_sliceable_resolver.clone(),
+                ),
             );
             copy.plan_id_generator = Some(plan_ids);
         }
@@ -877,13 +902,14 @@ impl AdaptivePlanner {
     pub(super) fn default_optimizers(
         plan_id_generator: Arc<AtomicUsize>,
     ) -> Vec<PhysicalOptimizerRuleRef> {
-        Self::default_optimizers_with(plan_id_generator, vec![])
+        Self::default_optimizers_with(plan_id_generator, vec![], None)
     }
 
     /// The default rules, followed by an embedder's `replan_rules`.
     fn default_optimizers_with(
         plan_id_generator: Arc<AtomicUsize>,
         replan_rules: Vec<PhysicalOptimizerRuleRef>,
+        partition_sliceable_resolver: Option<Arc<dyn PartitionSliceableResolver>>,
     ) -> Vec<PhysicalOptimizerRuleRef> {
         let mut physical_optimizers: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> =
             vec![];
@@ -925,8 +951,10 @@ impl AdaptivePlanner {
             .push(Arc::new(PrefixWindowRule::new(plan_id_generator.clone())));
 
         // `DistributedExchangeRule` should be the last of Ballista's plan mutator rules
-        physical_optimizers
-            .push(Arc::new(DistributedExchangeRule::new(plan_id_generator)));
+        physical_optimizers.push(Arc::new(DistributedExchangeRule::new(
+            plan_id_generator,
+            partition_sliceable_resolver,
+        )));
 
         // An embedder's rules for nodes of its own run last, so they see each
         // stage boundary, including the one placed in this pass for a stage
