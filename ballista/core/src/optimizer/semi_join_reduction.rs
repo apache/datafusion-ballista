@@ -128,7 +128,7 @@ pub async fn apply_semi_join_reduction(
 }
 
 /// Estimated row count of `plan`, planned on its own, or `None` when unknown.
-async fn estimated_rows(
+pub(super) async fn estimated_rows(
     state: &SessionState,
     plan: &LogicalPlan,
 ) -> Result<Option<usize>> {
