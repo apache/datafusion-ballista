@@ -101,7 +101,7 @@ The TUI reads its URL from configuration rather than from the `--host` and
 `--port` flags, which set the gRPC scheduler address used for running queries.
 Pointing the TUI somewhere else means setting `BALLISTA__SCHEDULER__URL`, or
 `scheduler.url` in the TUI's config file. Passing `--port 50060` alone leaves
-the TUI on its default of `http://localhost:50050`, where it either finds your
+the TUI on its default of `http://localhost:50080`, where it either finds your
 live scheduler or reports that the scheduler is down.
 
 ## Picking up new jobs

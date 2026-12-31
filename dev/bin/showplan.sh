@@ -24,10 +24,10 @@
 # showplan.sh is a helper command line utility for Ballista.
 # which prints command line utility 
 #
-# Ballista exposes REST API at `http://localhost:50050/` by default 
+# Ballista exposes REST API at `http://localhost:50080/` by default 
 # where address and port can be configurable. 
 #
-# `curl http://localhost:50050/api/jobs | jq` 
+# `curl http://localhost:50080/api/jobs | jq` 
 # returns list of running jobs in format 
 #
 #```json
@@ -48,7 +48,7 @@
 #
 # jobs are not sorted.
 #
-# `curl http://localhost:50050/api/job/LOZNWx3 | jq` 
+# `curl http://localhost:50080/api/job/LOZNWx3 | jq` 
 # returns the specific job `LOZNWx3` information
 #
 # ```json
@@ -68,7 +68,7 @@
 # }
 # ```
 #
-# `curl http://localhost:50050/api/job/LOZNWx3/stages | jq`
+# `curl http://localhost:50080/api/job/LOZNWx3/stages | jq`
 # returns stage information for a given job
 # ```
 # {
@@ -141,7 +141,7 @@
 set -euo pipefail
 
 # Defaults
-API_BASE="http://localhost:50050/"
+API_BASE="http://localhost:50080/"
 JOB_ID=""
 DISPLAY_MODE=()          # modes accumulate via flags; defaults to (physical) if none given
 STAGE_ID=""
@@ -152,7 +152,7 @@ RENDER_METRICS=false
 usage() {
     echo "Usage: $(basename "$0") [job_id] [-a address] [-p] [-l] [-e] [-s stage_id]"
     echo "  job_id         optional; defaults to the most recent job"
-    echo "  -a ADDR        API base URL (default: http://localhost:50050/)"
+    echo "  -a ADDR        API base URL (default: http://localhost:50080/)"
     echo "  -p             display physical_plan (default; combinable with other mode flags)"
     echo "  -l             display logical_plan  (combinable with other mode flags)"
     echo "  -e             display stage_plan from job info (combinable with other mode flags)"

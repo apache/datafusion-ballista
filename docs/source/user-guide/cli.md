@@ -305,7 +305,7 @@ data_reload_interval_ms: 2000
 repaint_interval_ms: 50
 
 scheduler:
-  url: "http://localhost:50050"
+  url: "http://localhost:50080"
 
 http:
   timeout: 2000
@@ -324,7 +324,7 @@ theme:
 
 - `data_reload_interval_ms`: How often the TUI refreshes data from the scheduler (milliseconds).
 - `repaint_interval_ms`: How often the TUI repaints the screen (milliseconds).
-- `scheduler.url`: The Ballista scheduler HTTP endpoint.
+- `scheduler.url`: The address of the scheduler's [REST API](./scheduler.md#rest-api).
 - `http.timeout`: HTTP request timeout in milliseconds.
 - `theme.name`: The name of the base theme. Possible values: `dark` and `light`
 - `theme.overrides`: An object that allows to override the style of the theme
@@ -336,7 +336,7 @@ theme:
 Environment variables prefixed with `BALLISTA__` also override these values. For example:
 
 ```bash
-BALLISTA__SCHEDULER__URL=http://localhost:50051 ballista-cli --tui
+BALLISTA__SCHEDULER__URL=http://localhost:50081 ballista-cli --tui
 ```
 
 Double underscores (`__`) are used to denote nesting in the configuration structure. In the above example, `BALLISTA__SCHEDULER__URL` overrides the `scheduler.url` setting in the YAML configuration.
@@ -349,10 +349,10 @@ Ballista also provides a browser-based version of the TUI, compiled to WebAssemb
 
 ### Using the hosted Web TUI
 
-When the scheduler HTTP endpoint is available, open its root URL in a browser. For a scheduler using the default port:
+When the scheduler's [REST API](./scheduler.md#rest-api) is available, open its root URL in a browser. For a scheduler using the default port:
 
 ```text
-http://localhost:50050
+http://localhost:50080
 ```
 
 The scheduler redirects the browser to the hosted Web TUI and passes the scheduler URL so that the Web TUI can connect to it.

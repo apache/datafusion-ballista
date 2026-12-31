@@ -566,7 +566,7 @@ The scheduler provides a REST API for monitoring jobs. See the
 To download a query plan in dot format from the scheduler, submit a request to the following API endpoint
 
 ```
-http://localhost:50050/api/job/{job_id}/dot
+http://localhost:50080/api/job/{job_id}/dot
 ```
 
 The resulting file can be converted into an image using `graphviz`:

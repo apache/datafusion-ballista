@@ -46,7 +46,8 @@ ballista-scheduler_1  | INFO ballista_scheduler::scheduler_process: Ballista Sch
 ballista-executor_1   | INFO ballista_executor::executor_process: Built-in arrow flight server listening on: 0.0.0.0:50051 max_encoding_size: 16777216 max_decoding_size: 16777216
 ```
 
-The scheduler listens on port 50050 and this is the port that clients will need to connect to.
+The scheduler listens on port 50050 and this is the port that clients will need to connect to. Its
+[REST API](../scheduler.md#rest-api) is published on port 50080, for this machine only.
 
 ## Stop the Cluster
 

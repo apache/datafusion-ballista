@@ -193,8 +193,8 @@ its own Ballista session, so catalogs, prepared statements, and result tickets
 are no longer shared.
 
 An authenticator gives each client a session of its own. It is not a security
-boundary for the cluster: the same port also serves the scheduler's gRPC API
-and the REST API (with the `rest-api` feature), neither of which checks a token.
+boundary for the cluster: the same port also serves the scheduler's gRPC API,
+which doesn't check a token.
 Keep the port on a trusted network even with an authenticator installed.
 
 Alternatively, terminate authentication in a Tonic interceptor or a proxy in

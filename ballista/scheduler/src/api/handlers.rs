@@ -134,7 +134,7 @@ pub async fn get_webtui<
 ) -> Result<Redirect, (StatusCode, String)> {
     const NIGHTLIES_URL: &str = "https://nightlies.apache.org/datafusion/ballista/tui";
     let external_host = &data_server.state.config.external_host;
-    let bind_port = data_server.state.config.bind_port;
+    let rest_api_port = data_server.state.config.rest_api_port;
 
     let ballista_scheduler_url =
         params.remove("ballista_scheduler_url").unwrap_or_else(|| {
@@ -150,7 +150,7 @@ pub async fn get_webtui<
                 .get("x-forwarded-port")
                 .and_then(|hv| hv.to_str().ok())
                 .and_then(|v| v.parse::<u16>().ok())
-                .unwrap_or(bind_port);
+                .unwrap_or(rest_api_port);
             format!("{proto}://{host}:{port}")
         });
 
@@ -784,7 +784,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn defaults_to_config_external_host_and_bind_port() {
+        async fn defaults_to_config_external_host_and_rest_api_port() {
             let scheduler = test_scheduler(SchedulerConfig::default());
 
             let result =
@@ -793,7 +793,7 @@ mod tests {
 
             let location = location_of(result);
             assert!(
-                location.contains("ballista_scheduler_url=http://localhost:50050"),
+                location.contains("ballista_scheduler_url=http://localhost:50080"),
                 "unexpected location: {location}"
             );
             assert!(
@@ -803,10 +803,10 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn uses_custom_external_host_and_bind_port_from_config() {
+        async fn uses_custom_external_host_and_rest_api_port_from_config() {
             let scheduler = test_scheduler(SchedulerConfig {
                 external_host: "scheduler.example.com".into(),
-                bind_port: 8080,
+                rest_api_port: 8080,
                 ..Default::default()
             });
 
@@ -826,7 +826,7 @@ mod tests {
         async fn x_forwarded_headers_take_precedence_over_config() {
             let scheduler = test_scheduler(SchedulerConfig {
                 external_host: "internal-host".into(),
-                bind_port: 50050,
+                rest_api_port: 50080,
                 ..Default::default()
             });
 
@@ -854,7 +854,7 @@ mod tests {
         async fn partial_forwarded_headers_fall_back_to_config_for_the_rest() {
             let scheduler = test_scheduler(SchedulerConfig {
                 external_host: "internal-host".into(),
-                bind_port: 50050,
+                rest_api_port: 50080,
                 ..Default::default()
             });
 
@@ -867,16 +867,16 @@ mod tests {
 
             let location = location_of(result);
             assert!(
-                location.contains("ballista_scheduler_url=https://internal-host:50050"),
+                location.contains("ballista_scheduler_url=https://internal-host:50080"),
                 "unexpected location: {location}"
             );
         }
 
         #[tokio::test]
-        async fn malformed_forwarded_port_falls_back_to_config_bind_port() {
+        async fn malformed_forwarded_port_falls_back_to_config_rest_api_port() {
             let scheduler = test_scheduler(SchedulerConfig {
                 external_host: "internal-host".into(),
-                bind_port: 50050,
+                rest_api_port: 50080,
                 ..Default::default()
             });
 
@@ -892,7 +892,7 @@ mod tests {
 
             let location = location_of(result);
             assert!(
-                location.contains("ballista_scheduler_url=https://internal-host:50050"),
+                location.contains("ballista_scheduler_url=https://internal-host:50080"),
                 "unexpected location: {location}"
             );
         }

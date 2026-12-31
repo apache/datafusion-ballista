@@ -68,9 +68,15 @@ pub fn get_routes<
         get(handlers::get_job_svg_graph::<T, U>),
     );
 
-    router
-        .layer(cors(scheduler_server.state.config.clone()))
-        .with_state(scheduler_server)
+    let config = scheduler_server.state.config.clone();
+    let router = router.with_state(scheduler_server);
+    let router = match &config.rest_api_layer {
+        Some(layer) => layer(router),
+        None => router,
+    };
+    // Outside the custom layer, which may reject requests: browsers send CORS
+    // preflight requests without credentials.
+    router.layer(cors(config))
 }
 
 fn cors(config: Arc<SchedulerConfig>) -> CorsLayer {
@@ -83,7 +89,8 @@ fn cors(config: Arc<SchedulerConfig>) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(allowed_origins)
         .allow_methods(allowed_methods)
-        .allow_headers(AllowHeaders::any())
+        // Unlike `*`, this also allows the `Authorization` header.
+        .allow_headers(AllowHeaders::mirror_request())
 }
 
 fn allowed_origins(config: Arc<SchedulerConfig>) -> AllowOrigin {

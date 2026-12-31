@@ -54,7 +54,7 @@ COPY --from=builder /out/chaos-scheduler /root/chaos-scheduler
 COPY --from=builder /out/chaos-executor /root/chaos-executor
 COPY --from=builder /out/chaos-result-service /root/chaos-result-service
 
-# scheduler gRPC/REST (50050); executor Arrow Flight (50051), gRPC (50052), and
+# scheduler gRPC (50050); executor Arrow Flight (50051), gRPC (50052), and
 # HTTP health probes (50053); result service Arrow Flight (50060).
 EXPOSE 50050 50051 50052 50053 50060
 

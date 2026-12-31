@@ -322,7 +322,7 @@ Both the scheduler and executor expose two Kubernetes-style HTTP probe endpoints
   A failing `/readyz` removes the pod from `Service` endpoints but does
   **not** trigger a restart, so it is safe to gate on cluster state.
 
-The scheduler serves both probes on the same port as its gRPC/REST API
+The scheduler serves both probes on the same port as its gRPC API
 (default `50050`). The executor serves them on a dedicated HTTP port
 (`--bind-health-port`, default `50053`) since the Arrow Flight port is not
 HTTP.
@@ -450,6 +450,13 @@ Use the following command to set up port-forwarding.
 
 ```bash
 kubectl port-forward service/ballista-scheduler 50050:50050
+```
+
+The scheduler's [REST API](../scheduler.md#rest-api), which the TUI uses, accepts only connections from
+inside the pod by default. Port-forwarding to the pod reaches it without exposing it to the cluster:
+
+```bash
+kubectl port-forward deployment/ballista-scheduler 50080:50080
 ```
 
 ## Serving Results to Clients Outside the Cluster

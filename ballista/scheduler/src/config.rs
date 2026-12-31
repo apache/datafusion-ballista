@@ -64,6 +64,11 @@ pub enum WorkAvailableReason {
 /// `Arc` rather than `Box` so [`SchedulerConfig`] remains [`Clone`].
 pub type OnWorkAvailableFn = Arc<dyn Fn(WorkAvailableReason) + Send + Sync>;
 
+/// Wraps the routes of the REST API, for example in a layer that authenticates
+/// requests. See [`SchedulerConfig::with_rest_api_layer`].
+#[cfg(feature = "rest-api")]
+pub type RestApiLayerFn = Arc<dyn Fn(axum::Router) -> axum::Router + Send + Sync>;
+
 /// Command-line configuration for the scheduler binary.
 #[cfg(feature = "build-binary")]
 #[derive(clap::Parser, Debug)]
@@ -300,6 +305,18 @@ pub struct Config {
         help = "Should the REST API be disabled"
     )]
     pub disable_rest_api: bool,
+    #[cfg(feature = "rest-api")]
+    /// Host name or IP address to serve the REST API on
+    #[arg(
+        long,
+        default_value_t = String::from("127.0.0.1"),
+        help = "Host name or IP address to serve the REST API on. The API has no authentication and can cancel jobs, so by default only this machine can reach it."
+    )]
+    pub rest_api_bind_host: String,
+    #[cfg(feature = "rest-api")]
+    /// Port to serve the REST API on
+    #[arg(long, default_value_t = 50080, help = "Port to serve the REST API on.")]
+    pub rest_api_port: u16,
     /// Run `DataFrame::cache()` queries uncached
     #[arg(
         long,
@@ -450,15 +467,27 @@ pub struct SchedulerConfig {
     /// Without one the frontend accepts every client and they share one
     /// session. With one, each authenticated client gets a session of its own.
     /// This isolates clients from one another; it does not secure the port,
-    /// which also serves the scheduler's gRPC and REST APIs and Ballista's own
-    /// partition fetches without authentication. Keep the scheduler on a
-    /// trusted network either way.
+    /// which also serves the scheduler's gRPC API without authentication. Keep the
+    /// scheduler on a trusted network either way.
     #[cfg(feature = "flight-sql")]
     pub override_flight_sql_authenticator:
         Option<Arc<dyn ballista_flight_sql::Authenticator>>,
     #[cfg(feature = "rest-api")]
     /// Should the rest api be disabled
     pub disable_rest_api: bool,
+    #[cfg(feature = "rest-api")]
+    /// Host name or IP address to serve the REST API on. The API has no
+    /// authentication of its own and can cancel jobs, so the default is
+    /// `127.0.0.1`, which only this machine can reach.
+    pub rest_api_bind_host: String,
+    #[cfg(feature = "rest-api")]
+    /// Port to serve the REST API on. Schedulers on one machine each need
+    /// their own. Defaults to 50080.
+    pub rest_api_port: u16,
+    #[cfg(feature = "rest-api")]
+    /// Wraps the REST API's routes, for example to authenticate requests.
+    /// See [`SchedulerConfig::with_rest_api_layer`].
+    pub rest_api_layer: Option<RestApiLayerFn>,
     #[cfg(feature = "rest-api")]
     /// Comma-separated list of allowed origins for CORS
     pub cors_allowed_origins: String,
@@ -525,6 +554,12 @@ impl Default for SchedulerConfig {
             override_flight_sql_authenticator: None,
             #[cfg(feature = "rest-api")]
             disable_rest_api: false,
+            #[cfg(feature = "rest-api")]
+            rest_api_bind_host: "127.0.0.1".into(),
+            #[cfg(feature = "rest-api")]
+            rest_api_port: 50080,
+            #[cfg(feature = "rest-api")]
+            rest_api_layer: None,
             #[cfg(feature = "rest-api")]
             cors_allowed_origins: String::default(),
             #[cfg(feature = "rest-api")]
@@ -691,6 +726,47 @@ impl SchedulerConfig {
         authenticator: Arc<dyn ballista_flight_sql::Authenticator>,
     ) -> Self {
         self.override_flight_sql_authenticator = Some(authenticator);
+        self
+    }
+
+    /// Wraps the routes of the REST API, so that a scheduler that exposes it can
+    /// authenticate requests. `layer` can add any [`tower`] layer to the routes.
+    ///
+    /// It applies to every route of the API, including the Web TUI redirect. It
+    /// doesn't apply to CORS preflight requests, which browsers send without
+    /// credentials, to the health probes, or to the gRPC port.
+    ///
+    /// The API is served over plain HTTP, so put a proxy that adds TLS in front of
+    /// it before sending credentials over a network. The Ballista TUI doesn't send
+    /// any, so it can't use an API that requires them.
+    ///
+    /// ```
+    /// use axum::{extract::Request, http::StatusCode, middleware::{Next, from_fn}};
+    /// use ballista_scheduler::config::SchedulerConfig;
+    ///
+    /// fn is_allowed(request: &Request) -> bool {
+    ///     // check the `Authorization` header
+    /// #   request.headers().contains_key("authorization")
+    /// }
+    ///
+    /// let config = SchedulerConfig::default().with_rest_api_layer(|routes| {
+    ///     routes.layer(from_fn(async |request: Request, next: Next| {
+    ///         if is_allowed(&request) {
+    ///             Ok(next.run(request).await)
+    ///         } else {
+    ///             Err(StatusCode::UNAUTHORIZED)
+    ///         }
+    ///     }))
+    /// });
+    /// ```
+    ///
+    /// [`tower`]: https://docs.rs/tower
+    #[cfg(feature = "rest-api")]
+    pub fn with_rest_api_layer(
+        mut self,
+        layer: impl Fn(axum::Router) -> axum::Router + Send + Sync + 'static,
+    ) -> Self {
+        self.rest_api_layer = Some(Arc::new(layer));
         self
     }
 
@@ -949,6 +1025,12 @@ impl TryFrom<Config> for SchedulerConfig {
             #[cfg(feature = "rest-api")]
             disable_rest_api: opt.disable_rest_api,
             #[cfg(feature = "rest-api")]
+            rest_api_bind_host: opt.rest_api_bind_host,
+            #[cfg(feature = "rest-api")]
+            rest_api_port: opt.rest_api_port,
+            #[cfg(feature = "rest-api")]
+            rest_api_layer: None,
+            #[cfg(feature = "rest-api")]
             cors_allowed_origins: opt.cors_allowed_origins,
             #[cfg(feature = "rest-api")]
             cors_allowed_methods: opt.cors_allowed_methods,
@@ -996,6 +1078,34 @@ mod tests {
             SchedulerConfig::default().graceful_shutdown_timeout_seconds,
             25
         );
+    }
+
+    /// The REST API has no authentication, so exposing it must be a choice.
+    #[cfg(all(feature = "build-binary", feature = "rest-api"))]
+    #[test]
+    fn rest_api_is_local_only_unless_configured_otherwise() {
+        use clap::Parser;
+        let parse =
+            |args: &[&str]| SchedulerConfig::try_from(Config::parse_from(args)).unwrap();
+
+        for config in [SchedulerConfig::default(), parse(&["scheduler"])] {
+            assert_eq!(config.rest_api_bind_host, "127.0.0.1");
+            assert_eq!(config.rest_api_port, 50080);
+        }
+
+        // `--bind-host` opens the gRPC port, not the REST API.
+        let config = parse(&["scheduler", "--bind-host", "0.0.0.0"]);
+        assert_eq!(config.rest_api_bind_host, "127.0.0.1");
+
+        let config = parse(&[
+            "scheduler",
+            "--rest-api-bind-host",
+            "0.0.0.0",
+            "--rest-api-port",
+            "8080",
+        ]);
+        assert_eq!(config.rest_api_bind_host, "0.0.0.0");
+        assert_eq!(config.rest_api_port, 8080);
     }
 
     #[cfg(feature = "build-binary")]

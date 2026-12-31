@@ -39,3 +39,6 @@ the buckets should be made configurable.
 
 The metrics are then exported through the scheduler REST API at `GET /api/metrics`. It should be sufficient to ingest metrics
 into an existing metrics system by point your chosen prometheus exporter at that endpoint.
+
+The REST API accepts only local connections by default. To scrape it from another machine or pod, set
+`--rest-api-bind-host`, see [REST API](scheduler.md#rest-api).

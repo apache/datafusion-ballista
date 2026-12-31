@@ -77,6 +77,8 @@ async fn main() -> ballista_core::error::Result<()> {
             .ok()
             .filter(|s| !s.is_empty()),
         override_session_builder: Some(Arc::new(chaos_session_state)),
+        // The harness runs several schedulers on one machine and doesn't use it.
+        disable_rest_api: true,
         ..Default::default()
     };
 
