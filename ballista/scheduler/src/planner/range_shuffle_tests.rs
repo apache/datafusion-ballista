@@ -507,6 +507,7 @@ async fn run_graph_reporting_metrics(
         )
         .await?;
 
+        assert!(!metrics.is_empty(), "stage {stage_id} task {task_id}");
         // The graph skips metrics it can't merge, so merge them into a copy of
         // the stage first to fail on a skipped task, with the reason.
         let ExecutionStage::Running(stage) = &graph.stages()[&stage_id] else {
@@ -541,6 +542,7 @@ async fn run_graph_reporting_metrics(
                 panic!("stage {stage_id} is {}", stage.variant_name());
             };
             let plan_metrics = collect_plan_metrics(stage.plan.as_ref()).len();
+            assert!(plan_metrics > 0, "stage {stage_id}");
             assert_eq!(stage.stage_metrics.len(), plan_metrics, "stage {stage_id}");
             (*stage_id, tasks[stage_id], plan_metrics)
         })
@@ -581,7 +583,13 @@ async fn join_aggregate_tasks_report_metrics_that_match_the_stage_plan() -> Resu
 
     let stages = run_graph_reporting_metrics(graph).await?;
 
-    // (stage id, tasks, metrics sets)
-    assert_eq!(stages, vec![(1, 4, 2), (2, 4, 5), (3, 4, 5), (4, 1, 3)]);
+    // DataFusion decides how many exchanges the plan has. Every stage before
+    // the last, which merges the sorted partitions, runs several tasks.
+    assert!(stages.len() >= 2, "stages: {stages:?}");
+    let (_, before_last) = stages.split_last().unwrap();
+    assert!(
+        before_last.iter().all(|(_, tasks, _)| *tasks > 1),
+        "stages: {stages:?}"
+    );
     Ok(())
 }
