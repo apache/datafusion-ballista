@@ -16,6 +16,7 @@
 // under the License.
 
 use axum::extract::ConnectInfo;
+use ballista_core::JobId;
 use ballista_core::config::BALLISTA_JOB_NAME;
 use ballista_core::error::{BallistaError, Result as BResult};
 use ballista_core::extension::SessionConfigHelperExt;
@@ -32,7 +33,7 @@ use ballista_core::serde::protobuf::{
     RegisterExecutorParams, RegisterExecutorResult, RemoveSessionParams,
     RemoveSessionResult, TaskDefinition, TaskStatus, UpdateTaskStatusParams,
     UpdateTaskStatusResult, execute_query_failure_result, execute_query_result,
-    executor_metric::Metric, task_status,
+    executor_metric::Metric, job_status, task_status,
 };
 use ballista_core::serde::scheduler::ExecutorMetadata;
 use ballista_core::version;
@@ -60,12 +61,90 @@ use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan};
 use datafusion::prelude::SessionContext;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
 
 use crate::metrics::record_protocol_mismatch;
 use crate::scheduler_server::SchedulerServer;
+
+/// How long a push client's job is left alone after its status stream is
+/// dropped. A pipelined client drops it as soon as it has read every result,
+/// which can be before the scheduler hears that the last task succeeded.
+const CLIENT_GONE_GRACE: Duration = Duration::from_secs(5);
+
+/// How often an abandoned job that can't be cancelled yet is looked at again.
+const CLIENT_GONE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Cancels a push client's job after its status stream was dropped, unless the
+/// job ends within [`CLIENT_GONE_GRACE`]. Returns once the job has ended.
+async fn cancel_abandoned_job<
+    T: 'static + AsLogicalPlan,
+    U: 'static + AsExecutionPlan,
+>(
+    server: SchedulerServer<T, U>,
+    job_id: JobId,
+) {
+    tokio::time::sleep(CLIENT_GONE_GRACE).await;
+    loop {
+        match server.state.task_manager.get_job_status(&job_id).await {
+            // A job still being planned would ignore a cancel, so wait.
+            Ok(Some(JobStatus {
+                status: Some(job_status::Status::Queued(_)),
+                ..
+            })) => {}
+            Ok(Some(JobStatus {
+                status: Some(job_status::Status::Running(_)),
+                ..
+            })) => {
+                info!("Client of job {job_id} is gone, cancelling it");
+                if let Err(e) = server.cancel_job(job_id.clone()).await {
+                    warn!("Failed to cancel job {job_id}: {e}");
+                    return;
+                }
+            }
+            // Succeeded, failed or already removed.
+            Ok(_) => return,
+            Err(e) => {
+                warn!("Failed to read the status of job {job_id}: {e}");
+                return;
+            }
+        }
+        tokio::time::sleep(CLIENT_GONE_POLL_INTERVAL).await;
+    }
+}
+
+/// Lives inside a push client's status stream. If the stream is dropped before
+/// it delivered the job's outcome, the client is taken to be gone.
+/// [`cancel_abandoned_job`] then decides whether to cancel.
+struct CancelOnClientGone<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> {
+    /// Cleared once the job has nothing left to cancel.
+    server: Option<SchedulerServer<T, U>>,
+    job_id: JobId,
+    runtime: tokio::runtime::Handle,
+}
+
+impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> CancelOnClientGone<T, U> {
+    fn observe(&mut self, status: &JobStatus) {
+        if matches!(
+            status.status,
+            Some(job_status::Status::Successful(_) | job_status::Status::Failed(_))
+        ) {
+            self.server = None;
+        }
+    }
+}
+
+impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> Drop
+    for CancelOnClientGone<T, U>
+{
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            self.runtime
+                .spawn(cancel_abandoned_job(server, self.job_id.clone()));
+        }
+    }
+}
 
 /// Rejects an executor RPC whose `ballista_protocol_version` does not match
 /// the scheduler's compiled-in `BALLISTA_PROTOCOL_VERSION`. See the constant
@@ -502,12 +581,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
             let flight_endpoint = self.advertised_flight_endpoint();
 
             let (subscriber, rx) = tokio::sync::mpsc::channel::<JobStatus>(16);
-            let stream = ReceiverStream::new(rx).map(move |status| {
-                Ok::<_, tonic::Status>(GetJobStatusResult {
-                    status: Some(status),
-                    flight_endpoint: flight_endpoint.clone(),
-                })
-            });
 
             let job_id = self
                 .submit_plan(&job_name, session_ctx, &plan, Some(subscriber))
@@ -517,6 +590,21 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
             debug!(
                 "execution query (PUSH) job submitted - session_id: {session_id}, operation_id: {operation_id}, job_name: {job_name}, job_id: {job_id}"
             );
+
+            // There must be no `.await` between the submission and this guard,
+            // or a client that leaves in between would be missed.
+            let mut guard = CancelOnClientGone {
+                server: Some(self.clone()),
+                job_id,
+                runtime: tokio::runtime::Handle::current(),
+            };
+            let stream = ReceiverStream::new(rx).map(move |status| {
+                guard.observe(&status);
+                Ok::<_, tonic::Status>(GetJobStatusResult {
+                    status: Some(status),
+                    flight_endpoint: flight_endpoint.clone(),
+                })
+            });
 
             Ok(versioned_response(Box::pin(stream)))
         } else {
@@ -1025,8 +1113,11 @@ fn split_tasks_to_fit(
 
 #[cfg(test)]
 mod test {
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use ballista_core::JobId;
+    use ballista_core::serde::protobuf::job_status;
     use datafusion::prelude::SessionContext;
     use datafusion_proto::logical_plan::{AsLogicalPlan, DefaultLogicalExtensionCodec};
     use datafusion_proto::protobuf::LogicalPlanNode;
@@ -1044,6 +1135,8 @@ mod test {
     use ballista_core::error::BallistaError;
     use ballista_core::serde::BallistaCodec;
     use ballista_core::serde::protobuf::execute_query_params::Query;
+    use ballista_core::serde::protobuf::scheduler_grpc_client::SchedulerGrpcClient;
+    use ballista_core::serde::protobuf::scheduler_grpc_server::SchedulerGrpcServer;
     use ballista_core::serde::protobuf::{
         ExecuteQueryParams, ExecutorMetric, ExecutorStatus, ExecutorStoppedParams,
         HeartBeatParams, PollWorkParams, PollWorkResult, RegisterExecutorParams,
@@ -1051,11 +1144,14 @@ mod test {
     };
     use ballista_core::{BALLISTA_PROTOCOL_VERSION, BALLISTA_VERSION};
 
+    use crate::scheduler_server::event::SubmitPlan;
     use crate::state::SchedulerState;
     use crate::test_utils::{
-        await_condition, executor_registration, test_cluster_context,
-        test_scheduler_server, test_scheduler_server_uninit,
+        MetricEventKind, TestMetricsCollector, assert_event, assert_no_event,
+        await_condition, executor_registration, successful_task_status,
+        test_cluster_context, test_scheduler_server, test_scheduler_server_uninit,
     };
+    use futures::StreamExt;
 
     use super::{SchedulerGrpc, SchedulerServer, executor_registration_error};
 
@@ -1539,6 +1635,8 @@ mod test {
         );
     }
 
+    type PushStream = <SchedulerServer<LogicalPlanNode, PhysicalPlanNode> as SchedulerGrpc>::ExecuteQueryPushStream;
+
     /// Bytes that don't decode as a plan. A submission carrying them fails in
     /// plan parsing, unless the version check rejects it first.
     const UNPARSEABLE_PLAN: [u8; 4] = [0xFF; 4];
@@ -1741,6 +1839,296 @@ mod test {
             .result
             .expect("Received error response");
 
+        Ok(())
+    }
+
+    /// A scheduler with no executors of its own, and the collector that
+    /// records which jobs it cancels.
+    async fn scheduler_with_metrics() -> Result<
+        (
+            SchedulerServer<LogicalPlanNode, PhysicalPlanNode>,
+            TestMetricsCollector,
+        ),
+        BallistaError,
+    > {
+        let metrics = TestMetricsCollector::default();
+        let mut scheduler = SchedulerServer::new(
+            "localhost:50050".to_owned(),
+            test_cluster_context(),
+            BallistaCodec::default(),
+            // Pull-staged, so that a test can act as the executor.
+            Arc::new(SchedulerConfig::default().with_scheduler_policy(
+                ballista_core::config::TaskSchedulingPolicy::PullStaged,
+            )),
+            Arc::new(metrics.clone()),
+        );
+        scheduler.init().await?;
+        Ok((scheduler, metrics))
+    }
+
+    /// Submits `SELECT 1` in push mode, returning the job's status stream and
+    /// its id.
+    async fn submit_push(
+        scheduler: &SchedulerServer<LogicalPlanNode, PhysicalPlanNode>,
+    ) -> Result<(PushStream, JobId), BallistaError> {
+        let request = job_submission(select_one().await, BALLISTA_VERSION);
+        let stream = scheduler
+            .execute_query_push(request)
+            .await
+            .unwrap()
+            .into_inner();
+        // The job is queued by the event loop, which may not have run yet.
+        for _ in 0..100 {
+            if let Some(job) = scheduler.state.task_manager.get_all_jobs().await?.pop() {
+                return Ok((stream, job.job_id));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the job was never queued")
+    }
+
+    async fn job_status(
+        scheduler: &SchedulerServer<LogicalPlanNode, PhysicalPlanNode>,
+        job_id: &JobId,
+    ) -> Option<job_status::Status> {
+        scheduler
+            .state
+            .task_manager
+            .get_job_status(job_id)
+            .await
+            .unwrap()
+            .and_then(|job| job.status)
+    }
+
+    async fn await_cancelled(
+        scheduler: &SchedulerServer<LogicalPlanNode, PhysicalPlanNode>,
+        job_id: &JobId,
+    ) {
+        for _ in 0..200 {
+            if let Some(job_status::Status::Failed(failed)) =
+                job_status(scheduler, job_id).await
+            {
+                assert_eq!(failed.error, "Cancelled");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "job {job_id} was not cancelled, it is {:?}",
+            job_status(scheduler, job_id).await
+        )
+    }
+
+    /// Acts as a polling executor that succeeds every task, until the job is
+    /// successful.
+    async fn run_to_success(
+        scheduler: &SchedulerServer<LogicalPlanNode, PhysicalPlanNode>,
+        job_id: &JobId,
+    ) {
+        let mut task_status = vec![];
+        for _ in 0..200 {
+            if matches!(
+                job_status(scheduler, job_id).await,
+                Some(job_status::Status::Successful(_))
+            ) {
+                return;
+            }
+            let tasks = scheduler
+                .poll_work(Request::new(PollWorkParams {
+                    metadata: Some(executor_registration(
+                        "abc",
+                        BALLISTA_PROTOCOL_VERSION,
+                    )),
+                    num_free_vcores: 1,
+                    task_status: std::mem::take(&mut task_status),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .tasks;
+            task_status = tasks
+                .iter()
+                .map(|task| {
+                    successful_task_status(
+                        &task.job_id,
+                        task.stage_id,
+                        task.stage_attempt_num,
+                        task.task_id,
+                        "abc",
+                        1,
+                        1,
+                    )
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("job {job_id} did not succeed")
+    }
+
+    #[tokio::test]
+    async fn execute_query_push_cancels_job_when_client_drops_stream()
+    -> Result<(), BallistaError> {
+        let (scheduler, metrics) = scheduler_with_metrics().await?;
+        let (stream, job_id) = submit_push(&scheduler).await?;
+
+        drop(stream);
+
+        await_cancelled(&scheduler, &job_id).await;
+        assert_event("client gone", &job_id, &metrics, MetricEventKind::Cancelled);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_query_push_does_not_cancel_a_completed_job()
+    -> Result<(), BallistaError> {
+        let (scheduler, metrics) = scheduler_with_metrics().await?;
+        // One client reads its stream to the end, the other never reads.
+        let (mut read, read_id) = submit_push(&scheduler).await?;
+        run_to_success(&scheduler, &read_id).await;
+        let mut last = None;
+        while let Some(update) = tokio::time::timeout(Duration::from_secs(5), read.next())
+            .await
+            .expect("the stream ends once the job has finished")
+        {
+            last = update.unwrap().status.and_then(|job| job.status);
+        }
+        assert!(matches!(last, Some(job_status::Status::Successful(_))));
+
+        let request = job_submission(select_one().await, BALLISTA_VERSION);
+        let unread = scheduler.execute_query_push(request).await.unwrap();
+        let mut unread_id = None;
+        for _ in 0..100 {
+            unread_id = scheduler
+                .state
+                .task_manager
+                .get_all_jobs()
+                .await?
+                .into_iter()
+                .map(|job| job.job_id)
+                .find(|id| *id != read_id);
+            if unread_id.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let unread_id = unread_id.expect("the job was never queued");
+        run_to_success(&scheduler, &unread_id).await;
+
+        drop(read);
+        drop(unread);
+        // Longer than the scheduler waits before it cancels.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+
+        for job_id in [&read_id, &unread_id] {
+            assert_no_event("completed", job_id, &metrics, MetricEventKind::Cancelled);
+            assert!(matches!(
+                job_status(&scheduler, job_id).await,
+                Some(job_status::Status::Successful(_))
+            ));
+        }
+        Ok(())
+    }
+
+    /// A pipelined client can drop the stream as soon as it has read every
+    /// result, just before the scheduler hears that the last task succeeded.
+    #[tokio::test]
+    async fn execute_query_push_lets_a_job_that_is_just_finishing_succeed()
+    -> Result<(), BallistaError> {
+        let (scheduler, metrics) = scheduler_with_metrics().await?;
+        let (stream, job_id) = submit_push(&scheduler).await?;
+
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        run_to_success(&scheduler, &job_id).await;
+
+        assert_no_event("finishing", &job_id, &metrics, MetricEventKind::Cancelled);
+        Ok(())
+    }
+
+    /// A cancel is lost on a job that is still being planned, which would then
+    /// run with nobody waiting for it.
+    #[tokio::test]
+    async fn abandoned_job_is_cancelled_once_it_is_planned() -> Result<(), BallistaError>
+    {
+        let (scheduler, metrics) = scheduler_with_metrics().await?;
+        let job_id: JobId = "slow-to-plan".to_owned().into();
+        let task_manager = &scheduler.state.task_manager;
+        task_manager.queue_job(&job_id, "", 0)?;
+
+        let watcher = tokio::spawn(super::cancel_abandoned_job(
+            scheduler.clone(),
+            job_id.clone(),
+        ));
+        // Longer than the scheduler waits before it cancels.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(!watcher.is_finished(), "gave up on a queued job");
+        assert_no_event("queued", &job_id, &metrics, MetricEventKind::Cancelled);
+
+        let ctx = Arc::new(SessionContext::new());
+        let plan = ctx.sql("SELECT 1").await.unwrap().into_unoptimized_plan();
+        task_manager
+            .submit_plan(&job_id, "", ctx, &SubmitPlan::Logical(plan), 0, None)
+            .await?;
+
+        await_cancelled(&scheduler, &job_id).await;
+        tokio::time::timeout(Duration::from_secs(5), watcher)
+            .await
+            .expect("the watcher ends once the job has")
+            .unwrap();
+        Ok(())
+    }
+
+    /// Over a real connection, which closes without the client saying anything
+    /// about the stream, as when its process is killed.
+    #[tokio::test]
+    async fn job_is_cancelled_when_the_client_connection_closes()
+    -> Result<(), BallistaError> {
+        let (scheduler, _) = scheduler_with_metrics().await?;
+        let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(SchedulerGrpcServer::new(scheduler.clone()))
+                .serve(address),
+        );
+        let request = job_submission(select_one().await, BALLISTA_VERSION);
+
+        // The client has a runtime of its own. Dropping it closes the socket.
+        tokio::task::spawn_blocking(move || {
+            let client_runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            client_runtime.block_on(async move {
+                let url = format!("http://{address}");
+                let mut client = loop {
+                    match SchedulerGrpcClient::connect(url.clone()).await {
+                        Ok(client) => break client,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                };
+                let stream = client.execute_query_push(request).await.unwrap();
+                // Keeps the client from cancelling the stream itself.
+                std::mem::forget(stream);
+            });
+        })
+        .await
+        .unwrap();
+
+        let mut job_id = None;
+        for _ in 0..100 {
+            job_id = scheduler
+                .state
+                .task_manager
+                .get_all_jobs()
+                .await?
+                .pop()
+                .map(|job| job.job_id);
+            if job_id.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        await_cancelled(&scheduler, &job_id.expect("the job was never queued")).await;
         Ok(())
     }
 }
