@@ -42,6 +42,30 @@ mod supported {
     #[rstest]
     #[case::standalone(standalone_context())]
     #[case::remote(remote_context())]
+    #[tokio::test]
+    async fn should_report_the_original_runtime_error(
+        #[future(awt)]
+        #[case]
+        ctx: SessionContext,
+    ) {
+        let err = ctx
+            .sql("SELECT 1/0")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.trim_end()
+                .ends_with("runtime execution error: Arrow error: Divide by zero error"),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::standalone(standalone_context())]
+    #[case::remote(remote_context())]
     #[case::standalone_push(standalone_push_context())]
     #[case::remote_push(remote_push_context())]
     #[tokio::test]
