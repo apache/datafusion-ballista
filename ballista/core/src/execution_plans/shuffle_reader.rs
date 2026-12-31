@@ -1064,7 +1064,7 @@ fn is_retriable_fetch_error(e: &BallistaError) -> bool {
 
 /// A shuffle fetch failure for `location`, which the scheduler turns into a
 /// re-run of the map stage that produced it.
-fn fetch_failed(location: &PartitionLocation, desc: String) -> BallistaError {
+pub(crate) fn fetch_failed(location: &PartitionLocation, desc: String) -> BallistaError {
     BallistaError::FetchFailed(
         location.executor_meta.id.clone(),
         location.partition_id.stage_id,
@@ -1282,7 +1282,9 @@ async fn fetch_ranges_with(
             None,
         )
         .await?;
-    let index = crate::utils::collect_stream(&mut index_stream).await?;
+    let index = crate::utils::collect_stream(&mut index_stream)
+        .await
+        .map_err(|e| fetch_failed(location, e.to_string()))?;
     let [index] = index.as_slice() else {
         return Err(BallistaError::General(format!(
             "range shuffle index for {partition_id:?} came back as {} batches",

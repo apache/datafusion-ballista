@@ -175,9 +175,9 @@ cache is rebuilt, and the stage resumes:
   It fails cleanly instead, and the retry reads one build throughout. A query
   reading only the outer cache of a nested chain still recovers: the rebuild
   brings back the inner caches it needs.
-- **The adaptive planner** cannot yet re-resolve a stage it rolls back (for any
-  job), so under it a job that loses cache data fails cleanly, and the retry
-  rebuilds the cache.
+- **The adaptive planner** reruns a job's own lost output, but cannot yet wait
+  for a cache to be rebuilt, so under it a job that loses cache data fails
+  cleanly, and the retry rebuilds the cache.
 - **A pipelined job** (`ballista.execution.mode = pipelined`) reads a cache
   built by an ordinary staged job. If the cache is lost **before the job is
   placed**, nothing has run yet, so the job waits for the rebuild and is placed

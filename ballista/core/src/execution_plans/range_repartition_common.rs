@@ -45,6 +45,7 @@ use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::compute::take_arrays;
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::{Result, ScalarValue, internal_datafusion_err};
+use datafusion::error::DataFusionError;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::FutureExt;
@@ -216,20 +217,15 @@ pub(super) fn split_batch_by_range(
 }
 
 /// Best-effort broadcast of a terminal error to every output channel.
-/// `DataFusionError` isn't `Clone`; serialize via `to_string` and re-wrap as
-/// `Internal` on replicas beyond the first.
+/// `DataFusionError` isn't `Clone`, so they share it: whichever output reports a
+/// failed fetch, the scheduler has to see that it is one.
 pub(super) async fn broadcast_error(
     senders: &[mpsc::Sender<Result<RecordBatch>>],
-    err: datafusion::error::DataFusionError,
+    err: DataFusionError,
 ) {
-    let message = err.to_string();
-    let mut first = Some(err);
+    let shared = Arc::new(err);
     for sender in senders.iter() {
-        let payload = match first.take() {
-            Some(original) => Err(original),
-            None => Err(internal_datafusion_err!("{}", message)),
-        };
-        let _ = sender.send(payload).await;
+        let _ = sender.send(Err(DataFusionError::from(&shared))).await;
     }
 }
 
@@ -482,11 +478,31 @@ pub(super) mod test_util {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::BallistaError;
     use crate::execution_plans::test_util::cuts;
+    use crate::serde::protobuf::FailedTask;
+    use crate::serde::protobuf::failed_task::FailedReason;
     use datafusion::arrow::array::{Float64Array, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::physical_expr::expressions::col;
     use std::sync::Arc;
+
+    /// The scheduler recovers from a failed fetch only if it sees that it is one.
+    #[tokio::test]
+    async fn a_failed_fetch_reaches_every_output_as_one() {
+        let (senders, receivers): (Vec<_>, Vec<_>) =
+            (0..3).map(|_| mpsc::channel(1)).unzip();
+        let lost = BallistaError::FetchFailed("lost".into(), 1, 2, "gone".into());
+        broadcast_error(&senders, lost.into_datafusion()).await;
+        for mut receiver in receivers {
+            let error = receiver.recv().await.unwrap().unwrap_err();
+            let reason = FailedTask::from(BallistaError::from(error)).failed_reason;
+            assert!(
+                matches!(&reason, Some(FailedReason::FetchPartitionError(failure)) if failure.executor_id == "lost"),
+                "{reason:?}"
+            );
+        }
+    }
 
     fn asc(nulls_first: bool) -> SortOptions {
         SortOptions {
