@@ -95,9 +95,9 @@ jobs:
       - name: Run tests
         run: |
           export PATH=$PATH:$HOME/d/protoc/bin
-          # The Flight SQL frontend is a non-default feature; enable it here so
-          # its end-to-end tests are not compiled away.
-          cargo test --profile ci --features=testcontainers,ballista-scheduler/flight-sql,ballista-result-service/prometheus-metrics
+          # The Flight SQL frontend and Substrait support are non-default
+          # features; enable them here so their tests are not compiled away.
+          cargo test --profile ci --features=testcontainers,ballista-scheduler/flight-sql,ballista-scheduler/substrait,ballista-result-service/prometheus-metrics
 
   # Run `cargo doc` to ensure the rustdoc is clean
   rustdoc:
