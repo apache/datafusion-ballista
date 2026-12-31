@@ -45,7 +45,7 @@ jobs:
             planner_args: ""
             slug: "aqe-off"
           - label: "AQE on"
-            planner_args: "-c ballista.planner.adaptive.enabled=true"
+            planner_args: "-c ballista.planner.adaptive.enabled=true -c ballista.scheduler.max_partitions_per_task=1"
             slug: "aqe-on"
           - label: "AQE on, multi-partition tasks"
             planner_args: "-c ballista.planner.adaptive.enabled=true -c ballista.scheduler.max_partitions_per_task=0"
