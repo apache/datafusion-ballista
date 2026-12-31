@@ -49,8 +49,8 @@ use datafusion::common::DataFusionError;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::windows::WindowExpr;
+use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::SessionConfig;
 use datafusion::scalar::ScalarValue;
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
@@ -151,6 +151,10 @@ pub(crate) struct AdaptiveExecutionGraph {
     session_config: Arc<SessionConfig>,
     /// Logical plan as a human-readable string, captured at submission time.
     logical_plan: Option<String>,
+    /// Physical plan as a human-readable string, captured at submission time
+    /// before any stage is planned to run. A string rather than the plan,
+    /// because the plan's exchanges change state as its stages run.
+    submitted_physical_plan: String,
 }
 
 /// What the scheduler, rather than the job's session, adds to planning a job
@@ -252,6 +256,8 @@ impl AdaptiveExecutionGraph {
         let session_id = ctx.session_id();
         let session_config = Arc::new(ctx.copied_config());
         let started_at = timestamp_millis();
+        let submitted_physical_plan =
+            displayable(planner.plan.as_ref()).indent(false).to_string();
 
         // initial plans should have at least one stage to run,
         // also, there should be no stages to cancel at this point
@@ -320,6 +326,7 @@ impl AdaptiveExecutionGraph {
             failed_stage_attempts: HashMap::new(),
             session_config,
             logical_plan,
+            submitted_physical_plan,
         })
     }
 }
@@ -957,6 +964,18 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
 
     fn physical_plan(&self) -> Arc<dyn ExecutionPlan> {
         self.planner.plan.clone()
+    }
+
+    fn submitted_physical_plan(&self) -> Option<&str> {
+        Some(&self.submitted_physical_plan)
+    }
+
+    fn is_adaptive(&self) -> bool {
+        true
+    }
+
+    fn replan_count(&self) -> u32 {
+        self.planner.replans
     }
 
     fn start_time(&self) -> u64 {

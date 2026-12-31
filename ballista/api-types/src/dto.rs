@@ -48,12 +48,28 @@ pub struct JobResponse {
     /// Rendered logical plan. Absent in the job list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logical_plan: Option<String>,
-    /// Rendered physical plan. Absent in the job list.
+    /// Rendered physical plan. Absent in the job list. For an adaptive job
+    /// this is the plan as last replanned; the `stage_plan` of each
+    /// [`QueryStageSummary`] records what that stage actually ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub physical_plan: Option<String>,
     /// Rendered stage DAG. Absent in the job list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage_plan: Option<String>,
+    /// Physical plan the job was first planned with, before any adaptive
+    /// replan, rendered as when it was planned (indented, whatever the
+    /// requested plan format). Absent in the job list and for a job that is
+    /// not adaptive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submitted_physical_plan: Option<String>,
+    /// Whether the job ran under the adaptive planner. Absent in the job list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adaptive: Option<bool>,
+    /// Number of adaptive replan passes after the first plan, whether or not
+    /// they changed it; 0 for a job that is not adaptive. Absent in the job
+    /// list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replans: Option<u32>,
 }
 
 /// Terminal or in-flight state of a single task.
@@ -246,6 +262,28 @@ mod tests {
         assert_eq!(
             get_schema_property_names::<Percentiles>(),
             get_json_property_names(&percentiles)
+        );
+
+        let job = JobResponse {
+            job_id: "j".into(),
+            job_name: "q".into(),
+            job_status: "Completed".into(),
+            status: "Completed".into(),
+            num_stages: 1,
+            completed_stages: 1,
+            percent_complete: 100,
+            start_time: 1,
+            end_time: 2,
+            logical_plan: Some("Projection".into()),
+            physical_plan: Some("ProjectionExec".into()),
+            stage_plan: Some("stage".into()),
+            submitted_physical_plan: Some("ProjectionExec".into()),
+            adaptive: Some(true),
+            replans: Some(1),
+        };
+        assert_eq!(
+            get_schema_property_names::<JobResponse>(),
+            get_json_property_names(&job)
         );
 
         let query_stages = QueryStagesResponse { stages: vec![] };

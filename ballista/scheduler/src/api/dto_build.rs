@@ -70,6 +70,9 @@ pub fn job_overview_to_response(job: &JobOverview) -> JobResponse {
         logical_plan: None,
         physical_plan: None,
         stage_plan: None,
+        submitted_physical_plan: None,
+        adaptive: None,
+        replans: None,
     }
 }
 
@@ -114,6 +117,9 @@ pub fn graph_to_job_response(
         logical_plan: job.logical_plan().map(str::to_owned),
         physical_plan: Some(physical_plan),
         stage_plan: Some(stage_plan),
+        submitted_physical_plan: job.submitted_physical_plan().map(str::to_owned),
+        adaptive: Some(job.is_adaptive()),
+        replans: Some(job.replan_count()),
     }
 }
 

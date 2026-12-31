@@ -461,6 +461,9 @@ fn list_entry(index: &JobIndex) -> JobResponse {
         logical_plan: None,
         physical_plan: None,
         stage_plan: None,
+        submitted_physical_plan: None,
+        adaptive: None,
+        replans: None,
     }
 }
 
@@ -586,6 +589,9 @@ mod tests {
             logical_plan: Some("Projection".into()),
             physical_plan: Some("ProjectionExec".into()),
             stage_plan: Some("stage".into()),
+            submitted_physical_plan: None,
+            adaptive: None,
+            replans: None,
         };
         let stages = QueryStagesResponse {
             stages: vec![QueryStageSummary {

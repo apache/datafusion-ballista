@@ -239,10 +239,16 @@ const CANCELLED_STATUS: &str = "Cancelled";
 #[cfg(test)]
 mod tests {
     use crate::scheduler_server::event_log::*;
-    use crate::state::execution_graph::ExecutionGraphBox;
+    use crate::state::aqe::{AdaptiveExecutionGraph, SchedulerExtensions};
+    use crate::state::execution_graph::{ExecutionGraph, ExecutionGraphBox};
     use crate::state::execution_graph_dot::tests::test_graph;
+    use crate::test_utils::revive_graph_and_complete_next_stage;
     use ballista_core::serde::protobuf::{SuccessfulTask, TaskStatus, task_status};
     use ballista_history::writer::EventLogWriter;
+    use datafusion::arrow::array::{ArrayRef, Int32Array};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use std::sync::Arc;
 
     #[test]
     fn task_end_events_map_one_per_finished_task() {
@@ -357,6 +363,72 @@ mod tests {
         assert!(
             json.contains("digraph"),
             "expected a dot graph in JobEnd event, got: {json}"
+        );
+    }
+
+    /// A static job is never replanned, so its `JobEnd` says so and carries
+    /// no separate submitted plan.
+    #[tokio::test]
+    async fn job_end_event_marks_a_static_job_not_adaptive() {
+        let graph: ExecutionGraphBox = Box::new(test_graph().await.unwrap());
+
+        let event = job_end_event(&graph, JobEndStatus::Succeeded, 1, 2);
+        let json = serde_json::to_string(&event.to_record().unwrap()).unwrap();
+
+        assert!(json.contains("\"adaptive\":false"), "{json}");
+        assert!(json.contains("\"replans\":0"), "{json}");
+        assert!(!json.contains("submitted_physical_plan"), "{json}");
+    }
+
+    /// An adaptive job's `JobEnd` carries the plan it was submitted with and
+    /// how many times it was replanned, next to the plan as last replanned.
+    #[tokio::test]
+    async fn job_end_event_records_an_adaptive_job() {
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_target_partitions(2)
+                .with_round_robin_repartition(false),
+        );
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+        let keys: ArrayRef = Arc::new(Int32Array::from(vec![1, 1, 2]));
+        let batch = RecordBatch::try_from_iter([("a", values), ("c", keys)]).unwrap();
+        ctx.register_batch("t", batch).unwrap();
+        let plan = ctx
+            .sql("select min(a), c from t group by c")
+            .await
+            .unwrap()
+            .logical_plan()
+            .clone();
+        let mut graph = AdaptiveExecutionGraph::try_new(
+            "localhost:50050",
+            &"job".into(),
+            "",
+            &ctx,
+            &plan,
+            0,
+            SchedulerExtensions::default(),
+        )
+        .await
+        .unwrap();
+        while !graph.is_successful() {
+            revive_graph_and_complete_next_stage(&mut graph).unwrap();
+        }
+        let graph: ExecutionGraphBox = Box::new(graph);
+
+        let event = job_end_event(&graph, JobEndStatus::Succeeded, 1, 2);
+        let json = serde_json::to_string(&event.to_record().unwrap()).unwrap();
+
+        assert!(json.contains("\"adaptive\":true"), "{json}");
+        assert!(json.contains("\"replans\":1"), "{json}");
+        assert!(
+            json.contains(
+                "\"submitted_physical_plan\":\"AdaptiveDatafusionExec: is_final=false"
+            ),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"physical_plan\":\"AdaptiveDatafusionExec: is_final=true"),
+            "{json}"
         );
     }
 

@@ -136,6 +136,25 @@ pub trait ExecutionGraph: Debug {
     /// Returns the physical plan as a string, if captured at submission time.
     fn physical_plan(&self) -> Arc<dyn ExecutionPlan>;
 
+    /// Returns the physical plan the job was first planned with, rendered
+    /// when it was planned, if the graph may replan it so that
+    /// [`Self::physical_plan`] differs from it. A string rather than the plan,
+    /// because the plan's nodes change state as its stages run.
+    fn submitted_physical_plan(&self) -> Option<&str> {
+        None
+    }
+
+    /// Whether the graph replans the job as its stages finish.
+    fn is_adaptive(&self) -> bool {
+        false
+    }
+
+    /// Number of replan passes after the first plan, whether or not they
+    /// changed it.
+    fn replan_count(&self) -> u32 {
+        0
+    }
+
     /// Returns the timestamp when this job started execution.
     fn start_time(&self) -> u64;
 
