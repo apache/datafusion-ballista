@@ -70,6 +70,7 @@ Although some tasks can only be performed by a PMC member, many tasks can be per
 
 | Task                                                                                     | Role Required |
 | ---------------------------------------------------------------------------------------- | ------------- |
+| Create PR against apache/datafusion to update the download page                          | None          |
 | Create PR against datafusion-site with updated documentation                             | None          |
 | Release the Python client, see [its release process](../../python/dev/release/README.md) | PMC           |
 
@@ -400,6 +401,22 @@ Sample announcement template:
 The vote has passed with <NUMBER> +1 votes. Thank you to all who helped
 with the release verification.
 ```
+
+### Update the DataFusion download page
+
+Wait at least an hour after publishing the release tarball with `release-tarball.sh`, as the
+[ASF release policy](https://www.apache.org/legal/release-policy.html#release-announcements) requires.
+
+Open a pull request against [apache/datafusion](https://github.com/apache/datafusion) that updates the DataFusion
+Ballista entry in `docs/source/download.md`, replacing the previous release with the new release's links (for example,
+for `56.0.0`):
+
+- `https://www.apache.org/dyn/closer.lua/datafusion/datafusion-ballista-56.0.0/apache-datafusion-ballista-56.0.0.tar.gz?action=download`
+- `https://downloads.apache.org/datafusion/datafusion-ballista-56.0.0/apache-datafusion-ballista-56.0.0.tar.gz.asc`
+- `https://downloads.apache.org/datafusion/datafusion-ballista-56.0.0/apache-datafusion-ballista-56.0.0.tar.gz.sha512`
+
+Wait for the pull request to merge and the site to deploy, then check that https://datafusion.apache.org/download shows
+the release and that its links work.
 
 ### Add the release to Apache Reporter
 
