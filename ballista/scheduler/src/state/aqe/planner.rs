@@ -25,9 +25,8 @@ use crate::state::aqe::execution_plan::{
 use crate::state::aqe::optimizer_rule::chaos_exec::ChaosCreatingRule;
 use crate::state::aqe::optimizer_rule::{
     CoalescePartitionsRule, DelayJoinSelectionRule, DemoteUnsafeBroadcastJoinRule,
-    DistributedExchangeRule, NormalizeInterleaveRule, OptimizeSkewedJoinRule,
-    ParallelWindowRule, PinSubmittedShufflesRule, PrefixWindowRule,
-    PropagateEmptyExecRule, SelectJoinRule,
+    DistributedExchangeRule, OptimizeSkewedJoinRule, ParallelWindowRule,
+    PinSubmittedShufflesRule, PrefixWindowRule, PropagateEmptyExecRule, SelectJoinRule,
 };
 use crate::state::aqe::plan_change_log::{Pass, PlanChangeLog};
 use crate::state::aqe::reuse_exchange::{ReuseKey, reuse_key};
@@ -887,11 +886,6 @@ impl AdaptivePlanner {
     ) -> Vec<PhysicalOptimizerRuleRef> {
         let mut physical_optimizers: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> =
             vec![];
-
-        // Must run first: the rules below rewrite union branches independently,
-        // which an InterleaveExec cannot survive. EnforceDistribution re-forms
-        // the interleave later in this same chain when it is still valid.
-        physical_optimizers.push(Arc::new(NormalizeInterleaveRule::default()));
 
         // changing plan before other built in optimizers kick in
         physical_optimizers.push(Arc::new(PropagateEmptyExecRule::default()));

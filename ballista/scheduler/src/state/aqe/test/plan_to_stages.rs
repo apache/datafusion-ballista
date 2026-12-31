@@ -21,15 +21,19 @@ use crate::state::aqe::execution_plan::ExchangeExec;
 use crate::state::aqe::planner::AdaptivePlanner;
 use crate::state::aqe::test::{
     mock_batch, mock_context, mock_memory_table, mock_partitions_with_statistics,
+    mock_partitions_with_statistics_no_data, mock_schema, partitions_with_byte_sizes,
     unknown_statistics_exec,
 };
 use crate::state::execution_graph::ExecutionGraph;
 use ballista_core::JobId;
 use ballista_core::assert_plan;
 use ballista_core::execution_plans::SortShuffleWriterExec;
+use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::protobuf::job_status::Status;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion::physical_plan::{ExecutionPlan, displayable};
+use datafusion::physical_expr::expressions::col;
+use datafusion::physical_plan::union::InterleaveExec;
+use datafusion::physical_plan::{ExecutionPlan, Partitioning, displayable};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -509,6 +513,62 @@ async fn stages_of(sql: &str) -> datafusion::error::Result<String> {
         }
     }
     Ok(stages.join("\n"))
+}
+
+/// An empty stage loses its hash partitioning when `PropagateEmptyExecRule`
+/// replaces its exchange with an `EmptyExec`. Rebuilding the interleave used
+/// to fail before DataFusion could turn it back into a union (#2047).
+#[tokio::test]
+async fn replan_interleave_after_empty_stage() -> datafusion::error::Result<()> {
+    let schema = mock_schema();
+    let hash = Partitioning::Hash(vec![col("a", &schema)?], 2);
+    let branch = |id| -> Arc<dyn ExecutionPlan> {
+        Arc::new(ExchangeExec::new(
+            unknown_statistics_exec(&schema),
+            Some(hash.clone()),
+            id,
+        ))
+    };
+    let plan = InterleaveExec::try_new(vec![branch(1), branch(2)])?;
+    // The two identical inputs need independent stage results.
+    let config = mock_context()
+        .copied_config()
+        .with_ballista_reuse_exchange_enabled(false)
+        .with_ballista_coalesce_enabled(false);
+    let mut planner =
+        AdaptivePlanner::try_from_plan(&config, Arc::new(plan), "test_job".into())?;
+
+    let stages = planner.runnable_stages()?.unwrap();
+    assert_eq!(stages.len(), 2);
+    let live = stages[0].plan.stage_id();
+    let empty = stages[1].plan.stage_id();
+    planner.finalise_stage_internal(live, partitions_with_byte_sizes(&[10, 10]))?;
+    assert_plan!(planner.current_plan(), @r"
+    AdaptiveDatafusionExec: is_final=false, plan_id=0, stage_id=pending, stage_resolved=false
+      InterleaveExec
+        ExchangeExec: partitioning=Hash([a@0], 2), plan_id=1, stage_id=0, stage_resolved=true
+          CooperativeExec
+            StatisticsExec: col_count=3, row_count=Absent
+        ExchangeExec: partitioning=Hash([a@0], 2), plan_id=2, stage_id=1, stage_resolved=false
+          CooperativeExec
+            StatisticsExec: col_count=3, row_count=Absent
+    ");
+
+    planner.finalise_stage_internal(empty, mock_partitions_with_statistics_no_data())?;
+    let stages = planner.runnable_stages()?.unwrap();
+    assert_eq!(stages.len(), 1);
+    assert_plan!(stages[0].plan.as_ref(), @r"
+    ShuffleWriterExec: partitioning: UnknownPartitioning(4)
+      UnionExec
+        ShuffleReaderExec: upstream_stage: 0, partitioning: Hash([a@0], 2)
+        EmptyExec
+    ");
+    planner.finalise_stage_internal(
+        stages[0].plan.stage_id(),
+        mock_partitions_with_statistics(),
+    )?;
+    assert!(planner.runnable_stages()?.is_none());
+    Ok(())
 }
 
 /// Each branch of a `UNION ALL` of global aggregates merges its input into one
