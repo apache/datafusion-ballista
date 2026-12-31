@@ -58,7 +58,7 @@ ballista-scheduler = { version = "=56.0.0", default-features = false }
 # Remove once `datafusion-ffi` delegates file formats to
 # `DefaultLogicalExtensionCodec` in `ForeignLogicalExtensionCodec`.
 
-datafusion = { version = "=56.0.0", features = ["avro"] }
+datafusion = { version = "=56.1.0", features = ["avro"] }
 datafusion-ffi = { version = "=56.0.0" }
 datafusion-proto = { version = "=56.0.0" }
 datafusion-python = { version = "=56.0.0", default-features = false }
