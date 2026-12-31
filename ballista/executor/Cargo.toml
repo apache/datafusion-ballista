@@ -80,6 +80,7 @@ tokio = { workspace = true, features = ["full"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 tonic = { workspace = true }
+tracing = { workspace = true }
 tracing-appender = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 uuid = { workspace = true }
@@ -90,3 +91,5 @@ version = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# The tests format logs, including without the `build-binary` feature.
+tracing-subscriber = { workspace = true }
