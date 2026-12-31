@@ -75,6 +75,18 @@ mod null_aware {
             "select a % 3, count(*) from t1 where a not in (select b from t2) \
              group by a % 3 order by 1",
         ),
+        // Joins whose inputs are both already partitioned on the join key.
+        (
+            "mark_over_group_by",
+            "select a from (select a from t1 group by a) \
+             where a not in (select b from t2 group by b) or a > 15 order by a",
+        ),
+        // No `order by`: the adaptive planner can lose it here (#3016).
+        (
+            "anti_over_group_by",
+            "select count(*), sum(a) from (select a from t1 group by a) \
+             where a not in (select b from t2 group by b)",
+        ),
     ];
 
     async fn run_case(case: &str, t2_has_null: bool) {

@@ -21,7 +21,6 @@ use datafusion::physical_plan::statistics::StatisticsContext;
 use datafusion::{
     catalog::memory::DataSourceExec,
     common::tree_node::{Transformed, TreeNode},
-    error::DataFusionError,
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ChildrenPropertiesMode, ExecutionPlan, Partitioning, ReplaceChildrenOptions,
@@ -209,21 +208,6 @@ impl SelectJoinRule {
             && Self::supports_swap_join_order(join.left.as_ref(), join.right.as_ref())?)
     }
 
-    /// Converts `plan`, which has to be an `ExchangeExec`, into a broadcast
-    /// exchange. `side` only names the join input in the error message.
-    fn broadcast_exchange(
-        &self,
-        plan: &Arc<dyn ExecutionPlan>,
-        side: &str,
-    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        let exchange = plan.downcast_ref::<ExchangeExec>().ok_or_else(|| {
-            DataFusionError::Execution(format!(
-                "ExchangeExec is expected at this point ({side})"
-            ))
-        })?;
-        Ok(Arc::new(exchange.to_broadcast(self.plan_id())))
-    }
-
     /// Picks the join for a resolved `DynamicJoinSelectionExec` (`node`).
     /// Any other node, or a dynamic join whose inputs are not resolved yet, is
     /// left untouched.
@@ -240,9 +224,6 @@ impl SelectJoinRule {
         }
 
         let plan = match dynamic_join.to_actual_join(config)? {
-            JoinSelectionAction::LateCollectLeft(hash_join_exec) => {
-                self.late_collect_left(hash_join_exec)?
-            }
             JoinSelectionAction::CollectLeft(hash_join_exec) => {
                 self.collect_left(hash_join_exec, config)?
             }
@@ -256,30 +237,6 @@ impl SelectJoinRule {
             JoinSelectionAction::Sort(sort_merge_join_exec) => sort_merge_join_exec,
         };
         Ok(Transformed::yes(plan))
-    }
-
-    /// Broadcasts the build side of a join whose inputs are both exchanges
-    /// already (added beforehand), swapping the inputs first when the right
-    /// side is the smaller one.
-    fn late_collect_left(
-        &self,
-        hash_join_exec: Arc<HashJoinExec>,
-    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        if Self::should_swap(&hash_join_exec)? {
-            let left = hash_join_exec.left.clone();
-            let right = self.broadcast_exchange(&hash_join_exec.right, "right")?;
-            let join = with_children(hash_join_exec, left, right)?;
-            let join =
-                join.downcast_ref::<HashJoinExec>()
-                    .ok_or(DataFusionError::Execution(
-                        "HashJoinExec is expected at this point (right)".to_owned(),
-                    ))?;
-            join.swap_inputs(PartitionMode::CollectLeft)
-        } else {
-            let left = self.broadcast_exchange(&hash_join_exec.left, "left")?;
-            let right = hash_join_exec.right.clone();
-            with_children(hash_join_exec, left, right)
-        }
     }
 
     /// Plans a `CollectLeft` join, swapping the inputs when the right side is
