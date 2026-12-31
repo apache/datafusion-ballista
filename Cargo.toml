@@ -70,7 +70,7 @@ ctor = { version = "1.0" }
 datasketches = { version = "0.6", default-features = false, features = ["hll"] }
 insta = "1.47"
 itertools = "0.16"
-mimalloc = { version = "0.1" }
+mimalloc = { version = "3.7" }
 object_store = "0.14.2"
 ordered-float = "5"
 pastey = "0.2.3"
