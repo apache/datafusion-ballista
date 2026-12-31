@@ -60,7 +60,7 @@ ballista-scheduler = { version = "=56.0.0", default-features = false }
 
 datafusion = { version = "=56.0.0", features = ["avro"] }
 datafusion-ffi = { version = "=56.0.0" }
-datafusion-proto = { version = "=56.0.0" }
+datafusion-proto = { version = "=56.1.0" }
 datafusion-python = { version = "=56.0.0", default-features = false }
 futures = { version = "0.3" }
 log = { version = "0.4" }
