@@ -98,10 +98,12 @@ async fn cancel_abandoned_job<
                 ..
             })) => {
                 info!("Client of job {job_id} is gone, cancelling it");
+                // Ask once. The status stays `Running` until the event loop
+                // gets to the request, and each request counts as a cancel.
                 if let Err(e) = server.cancel_job(job_id.clone()).await {
                     warn!("Failed to cancel job {job_id}: {e}");
-                    return;
                 }
+                return;
             }
             // Succeeded, failed or already removed.
             Ok(_) => return,
@@ -1147,8 +1149,8 @@ mod test {
     use crate::scheduler_server::event::SubmitPlan;
     use crate::state::SchedulerState;
     use crate::test_utils::{
-        MetricEventKind, TestMetricsCollector, assert_event, assert_no_event,
-        await_condition, executor_registration, successful_task_status,
+        MetricEvent, MetricEventKind, TestMetricsCollector, assert_event,
+        assert_no_event, await_condition, executor_registration, successful_task_status,
         test_cluster_context, test_scheduler_server, test_scheduler_server_uninit,
     };
     use futures::StreamExt;
@@ -2075,6 +2077,53 @@ mod test {
             .await
             .expect("the watcher ends once the job has")
             .unwrap();
+        Ok(())
+    }
+
+    /// The watcher must not ask again while its cancel is still waiting in the
+    /// event loop, or one job is counted as cancelled several times.
+    #[tokio::test]
+    async fn abandoned_job_is_cancelled_only_once_by_a_busy_scheduler()
+    -> Result<(), BallistaError> {
+        let (scheduler, metrics) = scheduler_with_metrics().await?;
+        let task_manager = &scheduler.state.task_manager;
+        let abandoned: JobId = "abandoned".to_owned().into();
+        let other: JobId = "other".to_owned().into();
+        for job_id in [&abandoned, &other] {
+            let ctx = Arc::new(SessionContext::new());
+            let plan = ctx.sql("SELECT 1").await.unwrap().into_unoptimized_plan();
+            task_manager.queue_job(job_id, "", 0)?;
+            task_manager
+                .submit_plan(job_id, "", ctx, &SubmitPlan::Logical(plan), 0, None)
+                .await?;
+        }
+
+        // The event loop stalls while it cancels `other`.
+        let graph = task_manager.get_active_execution_graph(&other).unwrap();
+        let stall = graph.read().await;
+        scheduler.cancel_job(other.clone()).await?;
+
+        let watcher = tokio::spawn(super::cancel_abandoned_job(
+            scheduler.clone(),
+            abandoned.clone(),
+        ));
+        // Longer than the scheduler waits before it cancels.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        drop(stall);
+
+        await_cancelled(&scheduler, &abandoned).await;
+        tokio::time::timeout(Duration::from_secs(5), watcher)
+            .await
+            .expect("the watcher ends once the job has")
+            .unwrap();
+        // Let the event loop drain anything queued behind the first cancel.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let cancels = metrics
+            .job_events(&abandoned)
+            .iter()
+            .filter(|event| matches!(event, MetricEvent::Cancelled(_)))
+            .count();
+        assert_eq!(cancels, 1);
         Ok(())
     }
 
