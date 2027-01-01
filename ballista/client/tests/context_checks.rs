@@ -305,6 +305,60 @@ mod supported {
         SessionContext::standalone_with_state(state).await.unwrap()
     }
 
+    /// A repartition of a single input partition keeps its input's order, so
+    /// DataFusion plans the second window here without a sort of its own. The
+    /// static planner turns that repartition into a shuffle, which must sort
+    /// again or the window fails its ordering check (#2957).
+    #[rstest]
+    #[case::standalone(standalone_context())]
+    #[case::standalone_static(standalone_static_context())]
+    #[tokio::test]
+    async fn should_keep_repartition_order_for_window(
+        #[future(awt)]
+        #[case]
+        ctx: SessionContext,
+    ) -> datafusion::error::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rows = (0..20)
+            .map(|i| format!("{},{},{}", i % 5, i * 7 % 11, i % 4))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join("t.csv"), format!("a,b,k\n{rows}\n"))?;
+        ctx.register_csv(
+            "t",
+            dir.path().join("t.csv").to_str().unwrap(),
+            CsvReadOptions::new(),
+        )
+        .await?;
+
+        let result = ctx
+            .sql(
+                "SELECT k, \
+                 sum(b) OVER (ORDER BY k RANGE UNBOUNDED PRECEDING) AS running, \
+                 sum(a) OVER (PARTITION BY k ORDER BY k \
+                   RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS per_k \
+                 FROM t ORDER BY k, running, per_k LIMIT 6",
+            )
+            .await?
+            .collect()
+            .await?;
+
+        let expected = [
+            "+---+---------+-------+",
+            "| k | running | per_k |",
+            "+---+---------+-------+",
+            "| 0 | 16      | 10    |",
+            "| 0 | 16      | 10    |",
+            "| 0 | 16      | 10    |",
+            "| 0 | 16      | 10    |",
+            "| 0 | 16      | 10    |",
+            "| 1 | 45      | 10    |",
+            "+---+---------+-------+",
+        ];
+        assert_batches_eq!(expected, &result);
+        Ok(())
+    }
+
     /// `datafusion.execution.time_zone` set with `SET` reaches the scheduler and
     /// the executors, so `to_timestamp` returns timestamps in that zone, as
     /// planned (#2965).
