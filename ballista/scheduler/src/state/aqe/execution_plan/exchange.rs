@@ -21,7 +21,7 @@ use ballista_core::execution_plans::{
 };
 use ballista_core::serde::scheduler::PartitionLocation;
 use datafusion::common::{ColumnStatistics, ScalarValue};
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::{OrderingRequirements, PhysicalExpr};
 use datafusion::physical_plan::Statistics;
 use datafusion::{
     common::tree_node::TreeNodeRecursion,
@@ -562,6 +562,23 @@ impl ExecutionPlan for ExchangeExec {
             Some(_) => vec![false; self.children().len()],
             None => vec![true; self.children().len()],
         }
+    }
+
+    /// An exchange that keeps its input's partitioning also keeps its order, and
+    /// consumers such as `SortPreservingMergeExec` rely on that, so require the
+    /// order the input has.
+    ///
+    /// Without it `EnsureRequirements` treats a sort below the exchange as
+    /// redundant on every replan and moves it above, although the stage may have
+    /// already run with it. It pushes the sort back only when all of its keys are
+    /// plain columns. For an expression such as `ORDER BY a + 1` the sort would
+    /// stay above, get an exchange of its own, and replanning would never finish.
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        let ordering = match self.partitioning {
+            None if !self.broadcast => self.input.output_ordering(),
+            _ => None,
+        };
+        vec![ordering.cloned().map(OrderingRequirements::from)]
     }
 
     fn with_new_children(
