@@ -53,7 +53,9 @@ mod flight_sql {
         let dir = tempfile::tempdir()?;
         let catalog = memory_catalog(dir.path()).await;
         insert(&catalog, "(1, 'a'), (2, NULL)").await;
-        let mount = IcebergCatalogProvider::try_new(catalog.clone()).await?;
+        let mount = IcebergCatalogProvider::catalog_builder(catalog.clone())
+            .build()
+            .await?;
         let mut client =
             start_cluster(vec![("iceberg".to_string(), Arc::new(mount) as _)]).await?;
 

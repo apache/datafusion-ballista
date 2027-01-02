@@ -35,10 +35,8 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
-use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
-use iceberg_datafusion::{
-    IcebergCatalogTableProvider, IcebergStaticTableProvider, to_datafusion_error,
-};
+use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
+use iceberg_datafusion::{IcebergTableProvider, to_datafusion_error};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -82,8 +80,9 @@ async fn main() -> Result<()> {
     // A catalog-backed table reads the table's latest version in every query,
     // so it sees commits made after it was registered: a live read. Ballista
     // can't write to Iceberg yet, so plain DataFusion commits through it.
+    let ident = TableIdent::new(namespace, "trips".to_string());
     let trips = Arc::new(
-        IcebergCatalogTableProvider::try_new(catalog, namespace, "trips").await?,
+        IcebergTableProvider::from_catalog(catalog.clone(), ident.clone()).await?,
     );
     let writer = SessionContext::new();
     writer.register_table("trips", trips.clone())?;
@@ -103,12 +102,11 @@ async fn main() -> Result<()> {
     ctx.register_table("trips", trips.clone())?;
 
     // A static table always reads the version it was made from: time travel.
-    let table = trips
-        .catalog()
-        .load_table(trips.table_ident())
+    let table = catalog
+        .load_table(&ident)
         .await
         .map_err(to_datafusion_error)?;
-    let v1 = IcebergStaticTableProvider::try_new_from_table(table).await?;
+    let v1 = IcebergTableProvider::from_table(table, None)?;
     ctx.register_table("trips_v1", Arc::new(v1))?;
 
     ctx.sql("SELECT * FROM trips ORDER BY id")
